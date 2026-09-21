@@ -1,0 +1,27 @@
+{
+    "files.associations": {
+        "*.m": "matlab",
+        "can_receive.h": "c",
+        "main.h": "c",
+        "ins.h": "c",
+        "chassis.h": "c",
+        "data.h": "c",
+        "c2c.h": "c",
+        "status.h": "c",
+        "motor.h": "c",
+        "pid.h": "c",
+        "uart_minipc.h": "c",
+        "usart.h": "c",
+        "fifo.h": "c",
+        "remote_control.h": "c",
+        "bmi088.h": "c",
+        "gimbal.h": "c",
+        "ammo.h": "c",
+        "referee.h": "c",
+        "stdio.h": "c"
+    },
+    "cortex-debug.variableUseNaturalFormat": true,
+    "python-envs.defaultEnvManager": "ms-python.python:conda",
+    "python-envs.defaultPackageManager": "ms-python.python:conda",
+    "python-envs.pythonProjects": []
+}

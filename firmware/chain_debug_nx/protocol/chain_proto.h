@@ -1,0 +1,21 @@
+#ifndef CHAIN_PROTO_H
+#define CHAIN_PROTO_H
+
+#define CHAIN_AIM_SOF 0x43u
+#define CHAIN_AIM_EOF 0xFFu
+#define CHAIN_AIM_SIZE 16u
+#define CHAIN_RXA_SOF 0xAAu
+#define CHAIN_RXA_EOF 0xBBu
+#define CHAIN_RXA_SIZE 8u
+#define CHAIN_RXB_SOF 0xACu
+#define CHAIN_RXB_VER 0x01u
+#define CHAIN_RXB_EOF 0xCAu
+#define CHAIN_RXB_SIZE 16u
+#define CHAIN_AD_SOF 0xADu
+#define CHAIN_AD_VER 0x02u
+#define CHAIN_AD_EOF 0xDAu
+#define CHAIN_AD_SIZE 58u
+#define CHAIN_YAW_SETPOINT_NONE 0xFFFFu
+#define CHAIN_ANGLE_SCALE 100.0
+
+#endif

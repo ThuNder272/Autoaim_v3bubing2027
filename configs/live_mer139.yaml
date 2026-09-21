@@ -1,0 +1,183 @@
+runtime:
+  show_window: true
+  window_name: "specific_fire_2_cpp_live_mer139"
+  show_tx: true
+  show_debug_text: true
+  profile_timing: false
+  invert_yaw: true
+  invert_pitch: false
+
+camera:
+  driver: "daheng"
+  source: ""
+  daheng_config_path: ../assets/MER-139-210U3C(KE0210010002).txt
+  daheng_sn: ""
+  allow_opencv_fallback: false
+  opencv_id: 0
+  image_width: 640
+  image_height: 640
+  frame_rate: 210
+
+serial:
+  # NX 实车走板载串口;开发机台架用 USB 转串口时临时改回 /dev/ttyUSB0
+  port: /dev/ttyTHS1
+  baud: 115200
+  send_rate_hz: 210
+  angle_scale: 100.0
+  # 视觉发相机相对 yaw；EC 用当前编码器 + 相对角生成内部位置目标。
+  yaw_control_mode: relative_position
+  # 2026-09-13 定稿:回退到 284bb21(新代码实车验证,20:4x 打中装甲板)的串口
+  # 组合——tx_invert false/true + prefer_quaternion false;a825a59 误参照了
+  # 老代码时代的开关值。EC PID 调稳后以此为准。
+  tx_invert_yaw: false
+  tx_invert_pitch: true
+  rx_invert_yaw: false
+  rx_invert_pitch: false
+  # 电控机械角度为抬头正,而视觉坐标解算采用低头正。只反转进入 EKF 的
+  # legacy pitch 姿态；反馈显示、软限位和开火判断仍保留电控原始符号。
+  pose_invert_pitch: true
+  simulate_feedback: false
+  feedback_timeout_ms: 200
+  pose_time_offset_ms: 0.0
+  pose_history_ms: 1000
+  pose_timeout_ms: 200
+  pose_max_lookup_gap_ms: 12.0
+  pose_transport_delay_ms: 5.0
+  pose_clock_alpha: 0.1
+  pose_prefer_quaternion: false
+  # 允许带启动补偿的连续 yaw 指令一帧到位；输出本身在 aim 段限到 8°。
+  uart_max_step_yaw_deg: 8.0
+  # 2026-09-13:0.2° 小步低于俯仰静摩擦(~1.9°)会整轴冻住;PID 调稳前放大步长,
+  # 调稳后可收紧到 0.5~1.0
+  uart_max_step_pitch_deg: 4.0
+  uart_deadzone_yaw_deg: 0.0
+  uart_deadzone_pitch_deg: 0.12
+  fixed_bullet_speed: 23.0
+
+detector:
+  backend: "tensorrt"
+  model_path: ../assets/rm4pt_best.onnx
+  # NX 本地 TRT 引擎;仓库版 rm4pt_best.engine 是开发机 TRT 序列化的,
+  # NX 反序列化失败会退化到 OpenCV CPU 推理,帧率掉到 ~5fps(2026-09-13 实测)
+  engine_path: ../assets/rm4pt_best_nx_local.engine
+  device: CPU
+  prefer_fp16_target: false
+  enemy_color: "blue"
+  input_size: 640
+  score_threshold: 0.08
+  nms_threshold: 0.45
+  min_confidence: 0.12
+  use_roi: false
+  roi:
+    x: 0
+    y: 0
+    width: -1
+    height: -1
+
+pnp:
+  profile: "mer_139_210u3c"
+  camera_matrix: [1268.96780, 0.0, 339.144101, 0.0, 1273.14367, 326.158114, 0.0, 0.0, 1.0]
+  dist_coeffs: [-0.08101801, 0.14113087, 0.00065719, 0.00381671, -0.02366227]
+  scale_intrinsics: false
+  auto_target_type: true
+  target_type: "armor_small"
+  use_detector_corners: true
+  use_corners: false
+  bbox_shrink: 0.85
+  max_pnp_error: 5.0
+
+aim:
+  # 2026-09-14 定幅脉冲模式:稳态小指令(≤1.5°)低于云台静摩擦死区执行不动,
+  # 脉冲以 ±3° 定幅冲过死区。注意:yaml 重复键取第一个,本键必须放这个 aim: 段
+  pulse_modulation_enable: true
+  pulse_cmd_on_yaw_deg: 3.0
+  pulse_cmd_max_yaw_deg: 8.0
+  pulse_yaw_proportional_gain: 0.6
+  # EC pitch reapplies the latest relative correction each control cycle;
+  # use a smooth command and normalize its gain for repeated ~17 ms updates.
+  pitch_pulse_mode: false
+  pitch_continuous_gain: 0.6
+  pitch_continuous_max_deg: 4.0
+  # 不对称幅度:向上静摩擦~2.7°需大脉冲拉入;向下~1.5°用温和幅度防过冲打摆。
+  # 静止带0.8°:带内停发脉冲,牺牲少量压靶精度换云台静止(2026-09-14 实车)
+  pulse_cmd_on_pitch_up_deg: 3.0
+  pulse_cmd_on_pitch_down_deg: 1.8
+  pulse_settle_band_pitch_deg: 0.8
+  pulse_settle_band_yaw_deg: 0.8
+  aim_max_step_yaw_deg: 20.0
+  aim_max_step_pitch_deg: 20.0
+  lost_threshold: 8
+  preview_tracker_bonus_px: 35.0
+  aim_tracker_bonus_px: 60.0
+  aim_preview_consensus_bonus_px: 45.0
+  aim_pending_switch_penalty_px: 60.0
+
+fire:
+  # 2026-09-13 应车组要求开启视觉火控:瞄准就绪(跟踪态+误差门持续3帧+
+  # PnP误差<1.0+反馈新鲜)时 TX 置 fire 位,由 EC 决定是否执行拨弹
+  enabled: true
+  require_fresh_feedback: true
+  stable_frames: 3
+  yaw_tolerance_deg: 1.0
+  pitch_tolerance_deg: 1.0
+  # 真正读的是这个键,不是上面的 yaw_tolerance。偏置改到 1.2° 后稳态
+  # yaw 指令约 1.8°,默认 1° 会永久 TRACKING/cmd_active(2026-09-14 01:21 trace)
+  on_target_max_cmd_deg: 2.5
+  # 脉冲模式下指令为 0/±3°,原 1.5/1.0 的跳变门会永久拦截 SHOOT_NOW(2026-09-13)
+  max_command_step_yaw_deg: 4.0
+  max_command_step_pitch_deg: 4.0
+  max_pnp_error: 1.0
+
+trace:
+  enabled: true
+  output_path: ../build/live_mer139_trace.csv
+  flush_interval: 30
+
+latency_viz:
+  enabled: true          # draw target-vs-real yaw/pitch overlay curves
+  window_seconds: 5.0
+  csv_enabled: false
+  csv_path: ../build/latency_viz.csv
+
+auto_aim:
+  enabled: true
+  # EKF 过程噪声:越大越信量测(红框贴黄框更紧);历史默认 4/8/0.4
+  ekf_process_noise_xy: 8.0
+  ekf_process_noise_yaw: 16.0
+  ekf_process_noise_z: 0.4
+  enemy_color: "blue"
+  min_detect_count: 2
+  max_temp_lost_count: 8
+  outpost_max_temp_lost_count: 12
+  # 2026-09-14: yaw 1.2 把 20cm 右打成 20cm 左(4.5m 上 2.5° 整档过冲),取中点 0
+  yaw_offset_deg: 0.0
+  pitch_offset_deg: 0.3
+  comming_angle_deg: 60.0
+  leaving_angle_deg: 30.0
+  high_speed_delay_time: 0.02
+  low_speed_delay_time: 0.008
+  ballistics:
+    enable_air_resistance_compensation: false
+    resistance_k: 0.022928514188
+    gravity_mps2: 9.7833
+  decision_speed: 2.0
+  spin_enter_speed: 2.0
+  spin_exit_speed: 1.5
+  tracker_keep_last_id_area_ratio: 0.90
+  tracker_keep_last_score_margin_rad: 0.18
+  tracker_keep_last_distance_margin_m: 0.15
+  target_switch_hold_margin_rad: 0.18
+  target_switch_confirm_frames: 2
+  max_prediction_detection_delta_px: 220.0
+  min_prediction_detection_delta_px: 120.0
+  max_prediction_detection_cap_px: 220.0
+  prediction_detection_nominal_scale_px: 56.0
+  max_prediction_jump_delta_px: 220.0
+  preview_max_jump_delta_px: 220.0
+  aim_stickiness_bonus_px: 50.0
+  aim_reuse_timeout_s: 0.06
+  preview_reuse_timeout_s: 0.12
+  preview_dt_ms: 40.0
+  preview_observed_gate_px: 180.0
+  preview_smooth_guard_px: 80.0
+  preview_smooth_alpha: 0.75

@@ -1,0 +1,177 @@
+runtime:
+  show_window: true
+  window_name: "specific_fire_2_cpp_sentry_mer139"
+  show_tx: true
+  show_debug_text: true
+  invert_yaw: true
+  invert_pitch: false
+
+camera:
+  driver: "daheng"
+  source: ""
+  # Fixed hardware ROI from MER-139 config:
+  # Width=640 Height=640 OffsetX=320 OffsetY=192
+  daheng_config_path: ../assets/MER-139-210U3C(KE0210010002).txt
+  daheng_sn: ""
+  allow_opencv_fallback: true
+  opencv_id: 0
+  image_width: 640
+  image_height: 640
+  frame_rate: 210
+
+serial:
+  port: /dev/ttyUSB0
+  baud: 115200
+  send_rate_hz: 210
+  angle_scale: 100.0
+  tx_invert_yaw: false
+  tx_invert_pitch: true
+  rx_invert_yaw: false
+  rx_invert_pitch: false
+  simulate_feedback: false
+  feedback_timeout_ms: 200
+  pose_time_offset_ms: 0.0
+  pose_history_ms: 1000
+  pose_timeout_ms: 200
+  pose_max_lookup_gap_ms: 12.0
+  pose_transport_delay_ms: 5.0
+  pose_clock_alpha: 0.1
+  pose_prefer_quaternion: true
+  fixed_bullet_speed: 23.0
+
+detector:
+  backend: "tensorrt"
+  model_path: ../assets/rm4pt_best.onnx
+  engine_path: ../assets/rm4pt_best.engine
+  device: CPU
+  prefer_fp16_target: true
+  enemy_color: "blue"
+  input_size: 640
+  score_threshold: 0.25
+  nms_threshold: 0.45
+  min_confidence: 0.50
+  use_roi: false
+  roi:
+    x: 0
+    y: 0
+    width: -1
+    height: -1
+
+pnp:
+  profile: "mer_139_210u3c"
+  # This intrinsic matrix matches the fixed 640x640 ROI above.
+  # If Width/Height/OffsetX/OffsetY changes in the Daheng .txt,
+  # this camera_matrix must be updated together.
+  camera_matrix: [1268.96780, 0.0, 339.144101, 0.0, 1273.14367, 326.158114, 0.0, 0.0, 1.0]
+  dist_coeffs: [-0.08101801, 0.14113087, 0.00065719, 0.00381671, -0.02366227]
+  scale_intrinsics: false
+  # PnP 距离校准:实测 2.15m 测成 2.36m(偏大约 9.8%)→ 按比例缩模型。
+  # 换靶车/场地后用卷尺重标:scale = 实际距离 / HUD显示dist。
+  model_scale: 0.911
+  auto_target_type: true
+  target_type: "armor_small"
+  use_detector_corners: true
+  use_corners: false
+  bbox_shrink: 0.85
+  max_pnp_error: 5.0
+
+aim:
+  lost_threshold: 30
+  # 脉冲模式(2026-09-12 台架验证):3° 脉冲 > 俯仰静摩擦死区(~1.9°),
+  # 连续模式 0.55 增益压不过死区,pitch 小误差趴住 → 跟随不灵敏+瞄高
+  pulse_modulation_enable: true
+  pulse_cmd_on_yaw_deg: 3.0
+  pulse_cmd_on_pitch_up_deg: 3.3
+  pulse_cmd_on_pitch_down_deg: 2.4
+  pulse_rate_on_yaw_dps: 12.0
+  pulse_rate_on_pitch_dps: 20.0
+  # 静止带:带内不发脉冲、云台刹停;抖→调大,压靶不准→调小
+  pulse_settle_band_yaw_deg: 0.6
+  pulse_settle_band_pitch_deg: 0.6
+  preview_tracker_bonus_px: 35.0
+  aim_tracker_bonus_px: 60.0
+  aim_preview_consensus_bonus_px: 45.0
+  aim_pending_switch_penalty_px: 60.0
+
+fire:
+  enabled: false
+  require_fresh_feedback: true
+  stable_frames: 3
+  # 「已压靶」判据:剩余修正指令幅度 + 云台角速度(方案 B, 2026-09-12)
+  on_target_max_cmd_deg: 1.0
+  max_gimbal_rate_dps: 10.0
+  # 脉冲幅 3°,步进限幅必须大于脉冲幅,否则脉冲被削到俯仰死区内失效
+  max_command_step_yaw_deg: 6.0
+  max_command_step_pitch_deg: 4.0
+  max_pnp_error: 1.0
+
+trace:
+  enabled: true
+  output_path: ../build/sentry_mer139_trace.csv
+  flush_interval: 30
+
+latency_viz:
+  enabled: true          # draw target-vs-real yaw/pitch overlay curves
+  window_seconds: 5.0
+  csv_enabled: false
+  csv_path: ../build/latency_viz.csv
+
+auto_aim:
+  enabled: true
+  # EKF 过程噪声:越大越信量测(红框贴黄框更紧);历史默认 4/8/0.4
+  ekf_process_noise_xy: 8.0
+  ekf_process_noise_yaw: 16.0
+  ekf_process_noise_z: 0.4
+  enemy_color: "blue"
+  min_detect_count: 2
+  max_temp_lost_count: 8
+  outpost_max_temp_lost_count: 12
+  # yaw 静态偏置,正=瞄左(2026-09-13 起进入 TX 发令路径);旧值 -2.8 是像素
+  # 闭环之前的调参,归零重测,打偏左填负值
+  yaw_offset_deg: 0.0
+  # pitch 静态偏置,正=压低枪口(修正打高)。2026-09-13 起真正进入 TX 发令路径;
+  # 设为实测恒定偏高角(固定靶、弹速实验已排除弹道补偿因素)
+  pitch_offset_deg: 0.0
+  comming_angle_deg: 60.0
+  leaving_angle_deg: 30.0
+  high_speed_delay_time: 0.10
+  low_speed_delay_time: 0.05
+  ballistics:
+    enable_air_resistance_compensation: false
+    resistance_k: 0.022928514188
+    gravity_mps2: 9.7833
+  decision_speed: 2.0
+  spin_enter_speed: 2.0
+  spin_exit_speed: 1.5
+  tracker_keep_last_id_area_ratio: 0.90
+  tracker_keep_last_score_margin_rad: 0.18
+  tracker_keep_last_distance_margin_m: 0.15
+  target_switch_hold_margin_rad: 0.18
+  target_switch_confirm_frames: 2
+  max_prediction_detection_delta_px: 220.0
+  min_prediction_detection_delta_px: 120.0
+  max_prediction_detection_cap_px: 220.0
+  prediction_detection_nominal_scale_px: 56.0
+  max_prediction_jump_delta_px: 220.0
+  preview_max_jump_delta_px: 220.0
+  aim_stickiness_bonus_px: 50.0
+  aim_reuse_timeout_s: 0.18
+  preview_reuse_timeout_s: 0.45
+  preview_dt_ms: 120.0
+  preview_observed_gate_px: 180.0
+  preview_smooth_guard_px: 80.0
+  preview_smooth_alpha: 0.35
+
+# Standard forward-facing camera mount:
+# cam +z -> gimbal +x
+# cam +x -> gimbal -y
+# cam +y -> gimbal -z
+R_gimbal2imubody: [1.0, 0.0, 0.0,
+                   0.0, 1.0, 0.0,
+                   0.0, 0.0, 1.0]
+R_camera2gimbal: [0.0, 0.0, 1.0,
+                  -1.0, 0.0, 0.0,
+                   0.0, -1.0, 0.0]
+# Sentry MER-139:
+# camera optical center is 151.01 mm forward and 45.58 mm above gimbal origin.
+t_camera2gimbal: [0.15101, 0.0, 0.04558]

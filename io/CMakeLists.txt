@@ -1,0 +1,12 @@
+add_library(sf2_io STATIC
+  daheng_camera.cpp
+  uart_link.cpp
+)
+target_link_libraries(sf2_io PUBLIC sf2_common sf2_protocol sf2_tools serial)
+
+if(GALAXYSDK_FOUND)
+  target_include_directories(sf2_io PRIVATE ${GalaxySDK_INCLUDE_DIRS})
+  target_link_directories(sf2_io PRIVATE ${GALAXYSDK_LIBRARY_DIR})
+  target_link_libraries(sf2_io PRIVATE ${GalaxySDK_LIBRARIES})
+  target_compile_definitions(sf2_io PRIVATE SF2_HAVE_GALAXY=1)
+endif()

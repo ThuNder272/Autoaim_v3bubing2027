@@ -100,3 +100,4 @@
   - Completed the cross-task interface and per-task self-consistency scan.
   - Ruled that the new repository starts on `feature/absolute-inertial-v3`, while inherited baseline failures and physical-hardware gates remain explicit evidence rather than being hidden.
   - Repository initialization succeeded, but the first commit exposed a missing Git author identity; resolving it with repository-local identity only.
+  - Created documentation bootstrap commit `3874642` on `feature/absolute-inertial-v3` and dispatched Task 1 snapshot/baseline implementation.

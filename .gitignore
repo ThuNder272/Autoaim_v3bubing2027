@@ -1,1 +1,62 @@
-.superpowers/sdd/
+.DS_Store
+
+# Local build outputs
+build/
+build_local/
+build_check/
+build_macos/
+build_verify/
+build_x86/
+build_x86_v2/
+build_mod/
+
+# Local dependency bundles and runtime state
+.local_cuda/
+.local_tensorrt/
+.local_tensorrt.bak/
+.omx/
+
+# Python cache
+__pycache__/
+tools/__pycache__/
+*.pyc
+
+# Large generated assets
+assets/*.engine
+assets/*.onnx
+assets/*.bin
+
+# Test videos
+test_videos/
+
+# Logs
+*.log
+
+# Local large binaries fetched by setup_local_tensorrt.sh
+/libnvinfer.so
+/libnvinfer_plugin.so
+/assets.zip
+
+# Local video-agent working state
+.video_agent/
+
+# Generated per-color configs from run_video_tests.sh
+configs/.video_suite_*.yaml
+configs/.probe_*.yaml
+
+# Review/skill working area (temporary, must not be committed)
+.superpowers/
+.planning/
+.codex
+.local_cuda.bak/
+.worktrees/
+
+/build*/
+/firmware/gimbal_ec_v3/build/
+/sessions/
+*.csv
+*.bin
+*.elf
+*.hex
+*.engine
+*.onnx

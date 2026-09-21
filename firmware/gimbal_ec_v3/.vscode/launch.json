@@ -1,0 +1,25 @@
+{
+    "configurations": [
+    
+
+        {
+            "showDevDebugOutput": "parsed",
+            "cwd": "${workspaceRoot}",
+            "executable": "./build/shaobing_gimbalchangeul2.elf",
+            "name": "Cboard",
+            "request": "launch",
+            "type": "cortex-debug",
+            "servertype": "openocd",
+            "device": "stm32f407",
+            "configFiles": [
+                //"interface/cmsis-dap.cfg",
+                "interface/stlink-v2.cfg",
+                "target/stm32f4x.cfg"
+            ],
+            "liveWatch": {
+            "enabled": true,
+            "samplesPerSecond": 4  
+        }
+    }
+    ]
+}
