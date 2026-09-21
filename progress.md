@@ -1,0 +1,102 @@
+# Progress Log
+
+## Session: 2026-09-21
+
+### Phase 1: Source Inventory and Constraint Recovery
+
+- **Status:** complete
+- **Started:** 2026-09-21
+- Actions taken:
+  - Received user approval of the v3 protocol.
+  - Activated Superpowers `writing-plans` and persistent file planning.
+  - Recorded approved architecture, known source findings, and open hardware validation question.
+  - Mapped v2 CMake modules and existing GoogleTest coverage.
+  - Mapped the STM32/FreeRTOS EC source boundaries relevant to UART, IMU, data, and gimbal control.
+  - Inspected the legacy command, UART transport, pose-history, target-filter, aimer, and final bridge interfaces.
+  - Identified the pixel-servo and pulse-modulation code as a legacy-only strategy rather than a basis for v3 control.
+  - Inspected the EC UART DMA framing and both available IMU quaternion sources.
+  - Identified the legacy RX buffer and packed-struct parser as incompatible with the 48-byte CRC-protected v3 frame.
+  - Traced current auto-lock through relative command conversion, integer-degree yaw rounding, fixed pitch torque, PID, and motor CAN output.
+  - Confirmed that the existing control task period is delay-driven and that v3 needs a deterministic timed controller.
+  - Checked both Git working trees and found that the robot-tested state includes extensive uncommitted changes.
+  - Decided that v3 bootstrap must snapshot current working trees with provenance instead of copying only committed HEAD files.
+  - Verified the ARM cross-compiler is available and reviewed the existing host-test pattern used by `chain_debug_nx`.
+- Files created/modified:
+  - `task_plan.md` (created)
+  - `findings.md` (created)
+  - `progress.md` (created)
+
+### Phase 2: Target Project Structure
+
+- **Status:** complete
+- Actions taken:
+  - Locked a single repository layout containing the visual application, one shared pure-C wire protocol, and an isolated STM32 firmware snapshot.
+  - Defined exact protocol, time-sync, transport, tracking-output, attitude, and controller interfaces.
+  - Defined explicit legacy/v3 migration configuration with startup validation and no silent fallback.
+- Files created/modified:
+  - `task_plan.md`
+  - `findings.md`
+  - `progress.md`
+
+### Phase 3: Detailed Test-First Implementation Plan
+
+- **Status:** complete
+- Actions taken:
+  - Began converting the locked structure into test-first, reviewable implementation tasks.
+  - Wrote 19 independently testable tasks covering snapshot, shared protocol, visual world tracking, firmware control, shadow mode, calibration, staged tuning, and final acceptance.
+  - Corrected a clock-sync test vector, removed a duplicate visual command type, and phase-shifted state/telemetry DMA scheduling.
+- Files created/modified:
+  - `docs/superpowers/plans/2026-09-21-autoaim-workv3-implementation.md`
+  - `task_plan.md`
+  - `findings.md`
+  - `progress.md`
+
+### Phase 4: Plan Verification and Handoff
+
+- **Status:** complete
+- Actions taken:
+  - Mapped all approved protocol sections to implementation tasks.
+  - Scanned the plan for placeholders and duplicate/inconsistent command types.
+  - Verified 19 task headings, 121 executable checkboxes, balanced Markdown fences, required sections, and clean placeholder scan.
+  - Preserved the execution gate: no visual or firmware business code was changed in this planning phase.
+- Files created/modified:
+  - `docs/superpowers/plans/2026-09-21-autoaim-workv3-implementation.md`
+  - `task_plan.md`
+  - `findings.md`
+  - `progress.md`
+
+## Test Results
+
+| Test | Input | Expected | Actual | Status |
+|---|---|---|---|---|
+| Protocol payload size check | Python `struct.calcsize` for all five payloads | 32, 44, 44, 8, 16 bytes | 32, 44, 44, 8, 16 bytes | Pass |
+| Protocol CRC vector | Fixed `0x01` example | `0x7E3D` | `0x7E3D` | Pass |
+
+## Error Log
+
+| Timestamp | Error | Attempt | Resolution |
+|---|---|---:|---|
+| 2026-09-21 | Final verification one-liner failed with a Python nested-quote `SyntaxError` | 1 | Logged immediately; rerun with simpler `print` arguments rather than repeating the quoted expression |
+| 2026-09-21 | Git bootstrap commit could not infer author identity | 1 | Configure `Codex <codex@local>` in this new repository only, leaving global Git configuration untouched |
+
+## 5-Question Reboot Check
+
+| Question | Answer |
+|---|---|
+| Where am I? | Planning complete; waiting for execution-mode selection |
+| Where am I going? | Execute the approved plan task-by-task after user selection |
+| What's the goal? | A complete implementation plan for a separate v3 project |
+| What have I learned? | See `findings.md` |
+| What have I done? | Approved protocol and persistent planning files are in place |
+
+### Phase 5: Test-First Implementation and Review
+
+- **Status:** in progress
+- **Started:** 2026-09-21
+- Actions taken:
+  - User selected subagent-driven execution mode.
+  - Loaded the subagent-development, isolated-workspace, TDD, and good-test requirements.
+  - Created the plan-specific SDD ledger manually because the new v3 directory is intentionally not a Git repository until Task 1.
+  - Completed the cross-task interface and per-task self-consistency scan.
+  - Ruled that the new repository starts on `feature/absolute-inertial-v3`, while inherited baseline failures and physical-hardware gates remain explicit evidence rather than being hidden.
+  - Repository initialization succeeded, but the first commit exposed a missing Git author identity; resolving it with repository-local identity only.
