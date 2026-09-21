@@ -14,6 +14,32 @@ namespace tracking
 namespace config
 {
 
+enum class SerialProtocol
+{
+  legacy_relative_v1,
+  absolute_inertial_v3,
+};
+
+enum class TrackingFrame
+{
+  gimbal,
+  aim_world,
+};
+
+struct MigrationConfig
+{
+  SerialProtocol serial_protocol;
+  TrackingFrame tracking_frame;
+  bool require_quaternion;
+  bool v3_control_enable;
+  bool enable_velocity_feedforward;
+  bool enable_acceleration_feedforward;
+};
+
+MigrationConfig load_migration_config(const YAML::Node & root);
+
+MigrationConfig load_migration_config(const std::string & config_path);
+
 std::string normalize_enemy_color(std::string raw_color);
 
 std::vector<double> read_vector(

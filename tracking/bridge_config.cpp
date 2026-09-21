@@ -13,6 +13,116 @@ namespace tracking
 {
 namespace config
 {
+namespace
+{
+YAML::Node require_section(const YAML::Node & root, const std::string & section)
+{
+  const auto node = root[section];
+  if (!node || !node.IsMap()) {
+    throw std::runtime_error("missing " + section + " section");
+  }
+  return node;
+}
+
+std::string require_string(
+  const YAML::Node & section, const std::string & section_name, const std::string & key)
+{
+  const auto node = section[key];
+  if (!node || !node.IsScalar()) {
+    throw std::runtime_error("missing " + section_name + "." + key);
+  }
+  try {
+    return node.as<std::string>();
+  } catch (const YAML::Exception &) {
+    throw std::runtime_error("invalid " + section_name + "." + key);
+  }
+}
+
+bool require_bool(
+  const YAML::Node & section, const std::string & section_name, const std::string & key)
+{
+  const auto node = section[key];
+  if (!node || !node.IsScalar()) {
+    throw std::runtime_error("missing " + section_name + "." + key);
+  }
+  try {
+    return node.as<bool>();
+  } catch (const YAML::Exception &) {
+    throw std::runtime_error("invalid " + section_name + "." + key);
+  }
+}
+
+SerialProtocol parse_serial_protocol(const std::string & protocol)
+{
+  if (protocol == "legacy_relative_v1") {
+    return SerialProtocol::legacy_relative_v1;
+  }
+  if (protocol == "absolute_inertial_v3") {
+    return SerialProtocol::absolute_inertial_v3;
+  }
+  throw std::runtime_error("unknown serial.protocol: " + protocol);
+}
+
+TrackingFrame parse_tracking_frame(const std::string & frame)
+{
+  if (frame == "gimbal") {
+    return TrackingFrame::gimbal;
+  }
+  if (frame == "aim_world") {
+    return TrackingFrame::aim_world;
+  }
+  throw std::runtime_error("unknown auto_aim.tracking_frame: " + frame);
+}
+}  // namespace
+
+MigrationConfig load_migration_config(const YAML::Node & root)
+{
+  const auto serial = require_section(root, "serial");
+  const auto auto_aim = require_section(root, "auto_aim");
+  MigrationConfig config{
+    parse_serial_protocol(require_string(serial, "serial", "protocol")),
+    parse_tracking_frame(require_string(auto_aim, "auto_aim", "tracking_frame")),
+    require_bool(serial, "serial", "require_quaternion"),
+    require_bool(serial, "serial", "v3_control_enable"),
+    require_bool(auto_aim, "auto_aim", "enable_velocity_feedforward"),
+    require_bool(auto_aim, "auto_aim", "enable_acceleration_feedforward"),
+  };
+
+  if (config.serial_protocol == SerialProtocol::absolute_inertial_v3 &&
+      config.tracking_frame != TrackingFrame::aim_world) {
+    throw std::runtime_error(
+            "absolute_inertial_v3 requires auto_aim.tracking_frame=aim_world");
+  }
+  if (config.serial_protocol == SerialProtocol::absolute_inertial_v3 &&
+      !config.require_quaternion) {
+    throw std::runtime_error("absolute_inertial_v3 requires serial.require_quaternion=true");
+  }
+  if (config.serial_protocol == SerialProtocol::legacy_relative_v1 &&
+      config.tracking_frame != TrackingFrame::gimbal) {
+    throw std::runtime_error("legacy_relative_v1 requires auto_aim.tracking_frame=gimbal");
+  }
+  if (config.serial_protocol == SerialProtocol::legacy_relative_v1 &&
+      (config.v3_control_enable || config.enable_velocity_feedforward ||
+       config.enable_acceleration_feedforward)) {
+    throw std::runtime_error("legacy_relative_v1 requires all v3 control stages disabled");
+  }
+  if (config.enable_acceleration_feedforward && !config.enable_velocity_feedforward) {
+    throw std::runtime_error(
+            "enable_acceleration_feedforward requires auto_aim.enable_velocity_feedforward=true");
+  }
+  return config;
+}
+
+MigrationConfig load_migration_config(const std::string & config_path)
+{
+  try {
+    return load_migration_config(YAML::LoadFile(config_path));
+  } catch (const YAML::Exception & error) {
+    throw std::runtime_error(
+            "failed to load migration configuration '" + config_path + "': " + error.what());
+  }
+}
+
 std::string normalize_enemy_color(std::string raw_color)
 {
   std::transform(

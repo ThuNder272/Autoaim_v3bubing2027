@@ -43,6 +43,7 @@ add_sf2_test(test_gimbal_frame_ekf sf2_auto_aim)
 add_sf2_test(test_bridge_pose_lifecycle sf2_tracking)
 add_sf2_test(test_aim_pixel_center sf2_tracking)
 add_sf2_test(test_fire_controller sf2_tracking)
+add_sf2_test(test_v3_config sf2_tracking)
 
 # Unit tests are added here as modules are split out (see plan phases 1-4):
 #   add_sf2_test(test_math_tools        sf2_tools)
