@@ -105,7 +105,31 @@ typedef struct {
   uint32_t t3_ec_send_us;
 } gimbal_v3_sync_response_t;
 
+typedef struct {
+  uint8_t bytes[GIMBAL_V3_FRAME_OVERHEAD + GIMBAL_V3_MAX_PAYLOAD];
+  size_t size;
+  uint8_t message_type;
+  uint16_t payload_length;
+  uint16_t sequence;
+  uint32_t sender_time_us;
+} gimbal_v3_frame_t;
+
+typedef struct {
+  uint8_t buffer[GIMBAL_V3_FRAME_OVERHEAD + GIMBAL_V3_MAX_PAYLOAD];
+  size_t size;
+  uint32_t frames_ok;
+  uint32_t length_errors;
+  uint32_t version_errors;
+  uint32_t crc_errors;
+  uint32_t tail_errors;
+} gimbal_v3_parser_t;
+
 uint16_t gimbal_v3_crc16_ccitt_false(const uint8_t *bytes, size_t size);
+
+void gimbal_v3_parser_init(gimbal_v3_parser_t *parser);
+bool gimbal_v3_parser_feed_byte(gimbal_v3_parser_t *parser, uint8_t byte,
+                                gimbal_v3_frame_t *out);
+bool gimbal_v3_sequence_is_newer(uint16_t candidate, uint16_t previous);
 
 size_t gimbal_v3_encode_reference(uint8_t *out, size_t capacity, uint16_t sequence,
                                   uint32_t sender_time_us, const gimbal_v3_reference_t *value);

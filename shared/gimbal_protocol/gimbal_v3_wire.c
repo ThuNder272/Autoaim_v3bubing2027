@@ -62,6 +62,114 @@ static int32_t read_i32_le(const uint8_t *src)
   return -1 - (int32_t)(UINT32_MAX - value);
 }
 
+static void parser_reset_retaining_trailing_sof(gimbal_v3_parser_t *parser)
+{
+  const bool trailing_sof = parser->size != 0u &&
+                            parser->buffer[parser->size - 1u] == GIMBAL_V3_SOF0;
+  parser->size = trailing_sof ? 1u : 0u;
+  if (trailing_sof) {
+    parser->buffer[0] = GIMBAL_V3_SOF0;
+  }
+}
+
+void gimbal_v3_parser_init(gimbal_v3_parser_t *parser)
+{
+  if (parser == NULL) {
+    return;
+  }
+  parser->size = 0u;
+  parser->frames_ok = 0u;
+  parser->length_errors = 0u;
+  parser->version_errors = 0u;
+  parser->crc_errors = 0u;
+  parser->tail_errors = 0u;
+}
+
+bool gimbal_v3_parser_feed_byte(gimbal_v3_parser_t *parser, uint8_t byte,
+                                gimbal_v3_frame_t *out)
+{
+  size_t frame_size;
+  uint16_t payload_length;
+
+  if (parser == NULL) {
+    return false;
+  }
+  if (parser->size == 0u) {
+    if (byte == GIMBAL_V3_SOF0) {
+      parser->buffer[0] = byte;
+      parser->size = 1u;
+    }
+    return false;
+  }
+  if (parser->size == 1u) {
+    if (byte == GIMBAL_V3_SOF1) {
+      parser->buffer[1] = byte;
+      parser->size = 2u;
+    } else if (byte != GIMBAL_V3_SOF0) {
+      parser->size = 0u;
+    }
+    return false;
+  }
+
+  parser->buffer[parser->size++] = byte;
+  if (parser->size == GIMBAL_V3_HEADER_SIZE) {
+    payload_length = read_u16_le(parser->buffer + 4u);
+    if (parser->buffer[2] != GIMBAL_V3_VERSION) {
+      ++parser->version_errors;
+      parser_reset_retaining_trailing_sof(parser);
+      return false;
+    }
+    if (payload_length > GIMBAL_V3_MAX_PAYLOAD) {
+      ++parser->length_errors;
+      parser_reset_retaining_trailing_sof(parser);
+      return false;
+    }
+  }
+
+  if (parser->size < GIMBAL_V3_HEADER_SIZE) {
+    return false;
+  }
+  payload_length = read_u16_le(parser->buffer + 4u);
+  frame_size = GIMBAL_V3_FRAME_OVERHEAD + (size_t)payload_length;
+  if (parser->size < frame_size) {
+    return false;
+  }
+
+  if (parser->buffer[frame_size - 2u] != GIMBAL_V3_TAIL0 ||
+      parser->buffer[frame_size - 1u] != GIMBAL_V3_TAIL1) {
+    ++parser->tail_errors;
+    parser_reset_retaining_trailing_sof(parser);
+    return false;
+  }
+  if (read_u16_le(parser->buffer + frame_size - 4u) !=
+      gimbal_v3_crc16_ccitt_false(parser->buffer + 2u, frame_size - 6u)) {
+    ++parser->crc_errors;
+    parser_reset_retaining_trailing_sof(parser);
+    return false;
+  }
+
+  if (out != NULL) {
+    size_t index;
+    for (index = 0u; index < frame_size; ++index) {
+      out->bytes[index] = parser->buffer[index];
+    }
+    out->size = frame_size;
+    out->message_type = parser->buffer[3];
+    out->payload_length = payload_length;
+    out->sequence = read_u16_le(parser->buffer + 6u);
+    out->sender_time_us = read_u32_le(parser->buffer + 8u);
+  }
+  ++parser->frames_ok;
+  parser->size = 0u;
+  return out != NULL;
+}
+
+bool gimbal_v3_sequence_is_newer(uint16_t candidate, uint16_t previous)
+{
+  const int16_t delta = (int16_t)(candidate - previous);
+  return delta > 0;
+}
+
 uint16_t gimbal_v3_crc16_ccitt_false(const uint8_t *bytes, size_t size)
 {
   uint16_t crc = 0xFFFFu;
