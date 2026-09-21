@@ -618,13 +618,10 @@ TrackResult AutoAimBridge::process_frame(
         result.aim_valid = true;
         result.aim_source = "current";
         result.aim_block_reason = "ready";
-        if (protocol_ == config::SerialProtocol::absolute_inertial_v3) {
-          result.absolute_reference = make_angle_only_reference(
-            *selected->aim_point, pose_epoch_, reference_time_ec_us_, fire_request_);
-        } else {
-          result.legacy_command = build_legacy_relative_command_for_selected(
+        publish_selected_output(result, *selected->aim_point, [&] {
+          return build_legacy_relative_command_for_selected(
             *selected, result.armors, target, timestamp);
-        }
+        });
         has_last_aim_ = true;
         if (selected->aim_point->armor_id != last_aim_armor_id_) {
           last_command_switch_timestamp_ = timestamp;
@@ -693,6 +690,18 @@ TrackResult AutoAimBridge::process_frame(
   prev_frame_timestamp_ = timestamp;
   has_gimbal_pose_ = false;
   return result;
+}
+
+void AutoAimBridge::publish_selected_output(
+  TrackResult & result, const auto_aim::AimPoint & point,
+  const std::function<protocol::AimPacketCommand()> & legacy_command_builder)
+{
+  if (protocol_ == config::SerialProtocol::absolute_inertial_v3) {
+    result.absolute_reference =
+      make_angle_only_reference(point, pose_epoch_, reference_time_ec_us_, fire_request_);
+  } else {
+    result.legacy_command = legacy_command_builder();
+  }
 }
 
 protocol::AimPacketCommand AutoAimBridge::build_legacy_relative_command_for_selected(

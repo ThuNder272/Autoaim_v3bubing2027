@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,6 +19,25 @@
 #include "tracking/auto_aim_bridge.hpp"
 #include "tracking/bridge_config.hpp"
 #include "vision/detection_types.hpp"
+
+namespace sf2
+{
+namespace tracking
+{
+
+class AutoAimBridgeTestPeer
+{
+public:
+  static void publish_selected_output(
+    AutoAimBridge & bridge, TrackResult & result, const auto_aim::AimPoint & point,
+    const std::function<protocol::AimPacketCommand()> & legacy_command_builder)
+  {
+    bridge.publish_selected_output(result, point, legacy_command_builder);
+  }
+};
+
+}  // namespace tracking
+}  // namespace sf2
 
 namespace
 {
@@ -76,8 +96,7 @@ std::string bridge_yaml(const std::string & protocol)
 sf2::vision::Detection2D detection_with_bbox_center(
   const auto_aim::Solver & solver, const cv::Point & bbox_center)
 {
-  // Keep the PnP corners (and therefore the world-frame AimPoint) fixed while
-  // moving the independently consumed detector bbox through the bridge.
+  // Deterministic PnP corners make the integration lock repeatable.
   const auto corners = solver.reproject_armor(
     Eigen::Vector3d{2.0, 0.35, 0.08}, 0.0, auto_aim::ArmorType::small,
     auto_aim::ArmorName::three);
@@ -123,6 +142,29 @@ sf2::tracking::TrackResult lock_bridge(
   return result;
 }
 
+struct PublishedSelection
+{
+  sf2::tracking::TrackResult result;
+  bool detection_center_consumed = false;
+};
+
+PublishedSelection publish_with_detection_center(
+  sf2::tracking::AutoAimBridge & bridge, const auto_aim::AimPoint & point,
+  const cv::Point & detection_center)
+{
+  PublishedSelection published;
+  sf2::tracking::AutoAimBridgeTestPeer::publish_selected_output(
+    bridge, published.result, point, [&] {
+      published.detection_center_consumed = true;
+      sf2::protocol::AimPacketCommand command;
+      command.has_target = true;
+      command.armor_x = detection_center.x;
+      command.armor_y = detection_center.y;
+      return command;
+    });
+  return published;
+}
+
 }  // namespace
 
 TEST(AbsoluteAimReference, CenteredTargetKeepsItsNonzeroWorldAngleAndPitchSign)
@@ -148,7 +190,7 @@ TEST(AbsoluteAimReference, CenteredTargetKeepsItsNonzeroWorldAngleAndPitchSign)
   EXPECT_DOUBLE_EQ(ref.pitch_down_acceleration_rad_s2, 0.0);
 }
 
-TEST(AbsoluteAimReference, V3BridgeIgnoresBboxCenterAndPublishesOnlyAbsoluteOutput)
+TEST(AbsoluteAimReference, V3BridgePublishesOnlyAbsoluteOutput)
 {
   const auto yaml_path = write_temp_yaml(bridge_yaml("absolute_inertial_v3"));
   struct TempYaml
@@ -157,26 +199,13 @@ TEST(AbsoluteAimReference, V3BridgeIgnoresBboxCenterAndPublishesOnlyAbsoluteOutp
     ~TempYaml() { remove_if_exists(path); }
   } guard{yaml_path};
 
-  const auto left_bbox = lock_bridge(yaml_path, {130, 180});
-  const auto right_bbox = lock_bridge(yaml_path, {510, 440});
+  const auto result = lock_bridge(yaml_path, {320, 320});
 
-  ASSERT_TRUE(left_bbox.aim_valid);
-  ASSERT_TRUE(right_bbox.aim_valid);
-  ASSERT_FALSE(left_bbox.armors.empty());
-  ASSERT_FALSE(right_bbox.armors.empty());
-  EXPECT_NE(left_bbox.armors.front().box.x, right_bbox.armors.front().box.x);
-  ASSERT_TRUE(left_bbox.absolute_reference.has_value());
-  ASSERT_TRUE(right_bbox.absolute_reference.has_value());
-  EXPECT_TRUE(left_bbox.absolute_reference->target_valid);
-  EXPECT_TRUE(right_bbox.absolute_reference->target_valid);
-  EXPECT_FALSE(left_bbox.legacy_command.has_target);
-  EXPECT_FALSE(right_bbox.legacy_command.has_target);
-  EXPECT_NE(left_bbox.absolute_reference->yaw_rad, 0.0);
-  EXPECT_DOUBLE_EQ(
-    left_bbox.absolute_reference->yaw_rad, right_bbox.absolute_reference->yaw_rad);
-  EXPECT_DOUBLE_EQ(
-    left_bbox.absolute_reference->pitch_down_rad,
-    right_bbox.absolute_reference->pitch_down_rad);
+  ASSERT_TRUE(result.aim_valid);
+  ASSERT_TRUE(result.absolute_reference.has_value());
+  EXPECT_TRUE(result.absolute_reference->target_valid);
+  EXPECT_FALSE(result.legacy_command.has_target);
+  EXPECT_NE(result.absolute_reference->yaw_rad, 0.0);
 }
 
 TEST(AbsoluteAimReference, LegacyBridgePublishesOnlyRelativeOutput)
@@ -188,15 +217,62 @@ TEST(AbsoluteAimReference, LegacyBridgePublishesOnlyRelativeOutput)
     ~TempYaml() { remove_if_exists(path); }
   } guard{yaml_path};
 
-  const auto left_bbox = lock_bridge(yaml_path, {130, 180});
-  const auto right_bbox = lock_bridge(yaml_path, {510, 440});
+  const auto result = lock_bridge(yaml_path, {320, 320});
 
-  ASSERT_TRUE(left_bbox.aim_valid);
-  ASSERT_TRUE(right_bbox.aim_valid);
-  EXPECT_TRUE(left_bbox.legacy_command.has_target);
-  EXPECT_TRUE(right_bbox.legacy_command.has_target);
-  EXPECT_FALSE(left_bbox.absolute_reference.has_value());
-  EXPECT_FALSE(right_bbox.absolute_reference.has_value());
+  ASSERT_TRUE(result.aim_valid);
+  EXPECT_TRUE(result.legacy_command.has_target);
+  EXPECT_FALSE(result.absolute_reference.has_value());
+}
+
+TEST(AbsoluteAimReference, V3OutputBranchDoesNotConsumeLegacyDetectionCenter)
+{
+  const auto yaml_path = write_temp_yaml(bridge_yaml("absolute_inertial_v3"));
+  struct TempYaml
+  {
+    std::string path;
+    ~TempYaml() { remove_if_exists(path); }
+  } guard{yaml_path};
+
+  sf2::tracking::AutoAimBridge bridge(yaml_path);
+  bridge.set_absolute_reference_context(9, 123000, false);
+  const auto point = world_point(0.40, 0.15);
+
+  const auto left = publish_with_detection_center(bridge, point, {110, 220});
+  const auto right = publish_with_detection_center(bridge, point, {530, 410});
+
+  EXPECT_FALSE(left.detection_center_consumed);
+  EXPECT_FALSE(right.detection_center_consumed);
+  EXPECT_FALSE(left.result.legacy_command.has_target);
+  EXPECT_FALSE(right.result.legacy_command.has_target);
+  ASSERT_TRUE(left.result.absolute_reference.has_value());
+  ASSERT_TRUE(right.result.absolute_reference.has_value());
+  EXPECT_DOUBLE_EQ(
+    left.result.absolute_reference->yaw_rad, right.result.absolute_reference->yaw_rad);
+  EXPECT_DOUBLE_EQ(
+    left.result.absolute_reference->pitch_down_rad,
+    right.result.absolute_reference->pitch_down_rad);
+}
+
+TEST(AbsoluteAimReference, LegacyOutputBranchConsumesDetectionCenter)
+{
+  const auto yaml_path = write_temp_yaml(bridge_yaml("legacy_relative_v1"));
+  struct TempYaml
+  {
+    std::string path;
+    ~TempYaml() { remove_if_exists(path); }
+  } guard{yaml_path};
+
+  sf2::tracking::AutoAimBridge bridge(yaml_path);
+  const auto point = world_point(0.40, 0.15);
+  const cv::Point detection_center{110, 220};
+
+  const auto published = publish_with_detection_center(bridge, point, detection_center);
+
+  EXPECT_TRUE(published.detection_center_consumed);
+  EXPECT_TRUE(published.result.legacy_command.has_target);
+  EXPECT_EQ(published.result.legacy_command.armor_x, detection_center.x);
+  EXPECT_EQ(published.result.legacy_command.armor_y, detection_center.y);
+  EXPECT_FALSE(published.result.absolute_reference.has_value());
 }
 
 TEST(AbsoluteAimReference, NormalizesYawIntoProtocolDomain)
