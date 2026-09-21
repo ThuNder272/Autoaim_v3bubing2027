@@ -112,3 +112,5 @@
   - Completed and reviewed Task 6: strict migration configuration, clean shadow-only v3 profile, and exhaustive real-YAML validation cases; runtime consumption remains explicitly scheduled for Task 9.
   - Completed and independently reviewed Task 7: the Target EKF now supports one consistent selected frame, keeps legacy gimbal self-motion compensation as a rollback path, and skips state/covariance rotation in `aim_world`.
   - Fresh Task 7 verification passed the full build and all 8 focused `aim_world_ekf`, `gimbal_frame_ekf`, association, sequential-update, and outpost regressions.
+  - Completed and reviewed Task 8 after three focused test-repair rounds: v3 now emits angle-only absolute references from the world AimPoint, while the complete pixel-servo/pulse path remains isolated to legacy mode.
+  - Task 8 behavioral coverage now traverses the real `AutoAimBridge::process_frame()` path and detects any eager execution of the legacy pixel-servo helper in v3 mode.
