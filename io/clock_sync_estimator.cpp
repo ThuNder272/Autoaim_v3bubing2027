@@ -1,0 +1,104 @@
+#include "io/clock_sync_estimator.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace sf2
+{
+namespace io
+{
+namespace
+{
+
+constexpr std::int64_t kMaxRoundTripUs = 20000;
+constexpr double kMaxOffsetJumpUs = 5000.0;
+constexpr std::int64_t kExpiryUs = 2000000;
+constexpr std::size_t kBestSampleCount = 8;
+
+std::int64_t modular_delta(std::uint32_t later, std::uint32_t earlier)
+{
+  const std::uint32_t raw = later - earlier;
+  if (raw <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+    return static_cast<std::int64_t>(raw);
+  }
+  return static_cast<std::int64_t>(raw) - (static_cast<std::int64_t>(1) << 32);
+}
+
+}  // namespace
+
+double ClockSyncEstimator::median(std::vector<double> values)
+{
+  std::sort(values.begin(), values.end());
+  const std::size_t middle = values.size() / 2;
+  return values.size() % 2 == 0 ? (values[middle - 1] + values[middle]) / 2.0 : values[middle];
+}
+
+void ClockSyncEstimator::add_exchange(
+  std::uint32_t t1, std::uint32_t t2, std::uint32_t t3, std::uint32_t t4)
+{
+  const std::int64_t round_trip = modular_delta(t4, t1) - modular_delta(t3, t2);
+  if (round_trip < 0 || round_trip > kMaxRoundTripUs) {
+    return;
+  }
+  const double offset = (static_cast<double>(modular_delta(t2, t1))
+                         + static_cast<double>(modular_delta(t3, t4)))
+                        / 2.0;
+  if (!samples_.empty() && std::abs(offset - offset_us()) > kMaxOffsetJumpUs) {
+    samples_.clear();
+  }
+  samples_.push_back(Sample{offset, static_cast<double>(round_trip)});
+  std::sort(samples_.begin(), samples_.end(), [](const Sample & left, const Sample & right) {
+    return left.round_trip_us < right.round_trip_us;
+  });
+  if (samples_.size() > kBestSampleCount) {
+    samples_.resize(kBestSampleCount);
+  }
+  last_accepted_vision_us_ = t4;
+}
+
+bool ClockSyncEstimator::valid(std::uint32_t vision_now_us) const
+{
+  return !samples_.empty() && last_accepted_vision_us_.has_value()
+         && modular_delta(vision_now_us, *last_accepted_vision_us_) >= 0
+         && modular_delta(vision_now_us, *last_accepted_vision_us_) < kExpiryUs;
+}
+
+std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t vision_time_us) const
+{
+  if (!valid(vision_time_us)) {
+    return std::nullopt;
+  }
+  const auto rounded_offset = std::llround(offset_us());
+  return static_cast<std::uint32_t>(
+    static_cast<std::uint64_t>(vision_time_us) + static_cast<std::uint64_t>(rounded_offset));
+}
+
+double ClockSyncEstimator::offset_us() const
+{
+  if (samples_.empty()) {
+    return 0.0;
+  }
+  std::vector<double> offsets;
+  offsets.reserve(samples_.size());
+  for (const auto & sample : samples_) {
+    offsets.push_back(sample.offset_us);
+  }
+  return median(std::move(offsets));
+}
+
+double ClockSyncEstimator::round_trip_us() const
+{
+  if (samples_.empty()) {
+    return 0.0;
+  }
+  std::vector<double> round_trips;
+  round_trips.reserve(samples_.size());
+  for (const auto & sample : samples_) {
+    round_trips.push_back(sample.round_trip_us);
+  }
+  return median(std::move(round_trips));
+}
+
+}  // namespace io
+}  // namespace sf2

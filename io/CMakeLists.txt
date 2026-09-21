@@ -1,4 +1,5 @@
 add_library(sf2_io STATIC
+  clock_sync_estimator.cpp
   daheng_camera.cpp
   uart_link.cpp
 )
