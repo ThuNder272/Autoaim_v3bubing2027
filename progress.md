@@ -108,3 +108,4 @@
   - Task 2 fix review required C11 enforcement plus independent fixed vectors and malformed-frame coverage; fix `a716e08` addressed all findings and focused CTest passed 1/1.
   - Completed and reviewed Task 3 at `6b2bcf9`: bounded allocation-free stream parsing, overlap resynchronization, error counters, and modular 16-bit sequence ordering.
   - Completed and reviewed Task 4 after one fix round: SI-domain C++ wrapper plus four-timestamp clock mapping with delayed-image support and a recent best-eight sample window.
+  - Completed and reviewed Task 5 after recovering an interrupted implementer: real-PTY v3 serial link, state history/interpolation, clock sync, 100 Hz reference limiting, and EINTR/backpressure-safe writes.
