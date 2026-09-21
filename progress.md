@@ -109,3 +109,4 @@
   - Completed and reviewed Task 3 at `6b2bcf9`: bounded allocation-free stream parsing, overlap resynchronization, error counters, and modular 16-bit sequence ordering.
   - Completed and reviewed Task 4 after one fix round: SI-domain C++ wrapper plus four-timestamp clock mapping with delayed-image support and a recent best-eight sample window.
   - Completed and reviewed Task 5 after recovering an interrupted implementer: real-PTY v3 serial link, state history/interpolation, clock sync, 100 Hz reference limiting, and EINTR/backpressure-safe writes.
+  - Completed and reviewed Task 6: strict migration configuration, clean shadow-only v3 profile, and exhaustive real-YAML validation cases; runtime consumption remains explicitly scheduled for Task 9.
