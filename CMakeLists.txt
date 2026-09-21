@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(specific_fire_2_cpp LANGUAGES CXX)
+project(autoaim_workv3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -160,6 +160,9 @@ if(Eigen3_FOUND)
 else()
   target_include_directories(sf2_common INTERFACE ${EIGEN3_INCLUDE_DIR})
 endif()
+
+add_library(gimbal_v3_wire STATIC shared/gimbal_protocol/gimbal_v3_wire.c)
+target_include_directories(gimbal_v3_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/shared/gimbal_protocol)
 
 add_subdirectory(third_party/serial)
 
