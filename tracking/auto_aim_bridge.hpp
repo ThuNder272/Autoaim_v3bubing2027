@@ -3,7 +3,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -117,9 +116,6 @@ private:
   protocol::AimPacketCommand build_legacy_relative_command_for_selected(
     const CandidateSelection & selected, const std::list<auto_aim::Armor> & armors,
     const auto_aim::Target & target, std::chrono::steady_clock::time_point timestamp);
-  void publish_selected_output(
-    TrackResult & result, const auto_aim::AimPoint & point,
-    const std::function<protocol::AimPacketCommand()> & legacy_command_builder);
 
   std::string flattened_config_path_;
   std::unique_ptr<auto_aim::Solver> solver_;

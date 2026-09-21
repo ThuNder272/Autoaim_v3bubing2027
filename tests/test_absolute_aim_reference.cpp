@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,14 +24,45 @@ namespace sf2
 namespace tracking
 {
 
+struct LegacyServoState
+{
+  double yaw_delta_ema;
+  int pulse_last_on_sign;
+  int pulse_out_run;
+  int pulse_zero_run;
+  double pitch_delta_ema;
+  int pitch_pulse_last_on_sign;
+  int pitch_pulse_out_run;
+  int pitch_pulse_zero_run;
+};
+
 class AutoAimBridgeTestPeer
 {
 public:
-  static void publish_selected_output(
-    AutoAimBridge & bridge, TrackResult & result, const auto_aim::AimPoint & point,
-    const std::function<protocol::AimPacketCommand()> & legacy_command_builder)
+  static LegacyServoState legacy_servo_state(const AutoAimBridge & bridge)
   {
-    bridge.publish_selected_output(result, point, legacy_command_builder);
+    return {
+      bridge.yaw_delta_ema_,
+      bridge.pulse_last_on_sign_,
+      bridge.pulse_out_run_,
+      bridge.pulse_zero_run_,
+      bridge.pitch_delta_ema_,
+      bridge.pitch_pulse_last_on_sign_,
+      bridge.pitch_pulse_out_run_,
+      bridge.pitch_pulse_zero_run_};
+  }
+
+  static void set_legacy_servo_state(
+    AutoAimBridge & bridge, const LegacyServoState & state)
+  {
+    bridge.yaw_delta_ema_ = state.yaw_delta_ema;
+    bridge.pulse_last_on_sign_ = state.pulse_last_on_sign;
+    bridge.pulse_out_run_ = state.pulse_out_run;
+    bridge.pulse_zero_run_ = state.pulse_zero_run;
+    bridge.pitch_delta_ema_ = state.pitch_delta_ema;
+    bridge.pitch_pulse_last_on_sign_ = state.pitch_pulse_last_on_sign;
+    bridge.pitch_pulse_out_run_ = state.pitch_pulse_out_run;
+    bridge.pitch_pulse_zero_run_ = state.pitch_pulse_zero_run;
   }
 };
 
@@ -85,6 +115,10 @@ std::string bridge_yaml(const std::string & protocol)
     "  dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]\n"
     "  max_pnp_error: 5.0\n"
     "  use_detector_corners: true\n"
+    "aim:\n"
+    "  pulse_modulation_enable: true\n"
+    "  pulse_settle_band_yaw_deg: 0.1\n"
+    "  pulse_settle_band_pitch_deg: 0.1\n"
     "auto_aim:\n"
     "  enemy_color: blue\n"
     "  min_detect_count: 1\n"
@@ -142,27 +176,18 @@ sf2::tracking::TrackResult lock_bridge(
   return result;
 }
 
-struct PublishedSelection
+void expect_legacy_servo_state(
+  const sf2::tracking::LegacyServoState & actual,
+  const sf2::tracking::LegacyServoState & expected)
 {
-  sf2::tracking::TrackResult result;
-  bool detection_center_consumed = false;
-};
-
-PublishedSelection publish_with_detection_center(
-  sf2::tracking::AutoAimBridge & bridge, const auto_aim::AimPoint & point,
-  const cv::Point & detection_center)
-{
-  PublishedSelection published;
-  sf2::tracking::AutoAimBridgeTestPeer::publish_selected_output(
-    bridge, published.result, point, [&] {
-      published.detection_center_consumed = true;
-      sf2::protocol::AimPacketCommand command;
-      command.has_target = true;
-      command.armor_x = detection_center.x;
-      command.armor_y = detection_center.y;
-      return command;
-    });
-  return published;
+  EXPECT_DOUBLE_EQ(actual.yaw_delta_ema, expected.yaw_delta_ema);
+  EXPECT_EQ(actual.pulse_last_on_sign, expected.pulse_last_on_sign);
+  EXPECT_EQ(actual.pulse_out_run, expected.pulse_out_run);
+  EXPECT_EQ(actual.pulse_zero_run, expected.pulse_zero_run);
+  EXPECT_DOUBLE_EQ(actual.pitch_delta_ema, expected.pitch_delta_ema);
+  EXPECT_EQ(actual.pitch_pulse_last_on_sign, expected.pitch_pulse_last_on_sign);
+  EXPECT_EQ(actual.pitch_pulse_out_run, expected.pitch_pulse_out_run);
+  EXPECT_EQ(actual.pitch_pulse_zero_run, expected.pitch_pulse_zero_run);
 }
 
 }  // namespace
@@ -190,7 +215,7 @@ TEST(AbsoluteAimReference, CenteredTargetKeepsItsNonzeroWorldAngleAndPitchSign)
   EXPECT_DOUBLE_EQ(ref.pitch_down_acceleration_rad_s2, 0.0);
 }
 
-TEST(AbsoluteAimReference, V3BridgePublishesOnlyAbsoluteOutput)
+TEST(AbsoluteAimReference, V3ProcessFrameDoesNotExecuteLegacyPixelServo)
 {
   const auto yaml_path = write_temp_yaml(bridge_yaml("absolute_inertial_v3"));
   struct TempYaml
@@ -199,13 +224,47 @@ TEST(AbsoluteAimReference, V3BridgePublishesOnlyAbsoluteOutput)
     ~TempYaml() { remove_if_exists(path); }
   } guard{yaml_path};
 
-  const auto result = lock_bridge(yaml_path, {320, 320});
+  const auto flat_path = sf2::tracking::config::create_flattened_config(yaml_path, "");
+  struct TempFlat
+  {
+    std::string path;
+    ~TempFlat() { remove_if_exists(path); }
+  } flat_guard{flat_path};
 
-  ASSERT_TRUE(result.aim_valid);
-  ASSERT_TRUE(result.absolute_reference.has_value());
-  EXPECT_TRUE(result.absolute_reference->target_valid);
-  EXPECT_FALSE(result.legacy_command.has_target);
-  EXPECT_NE(result.absolute_reference->yaw_rad, 0.0);
+  auto_aim::Solver probe_solver(flat_path);
+  probe_solver.set_R_gimbal2world(Eigen::Matrix3d::Identity());
+  const std::vector detections{
+    detection_with_bbox_center(probe_solver, {320, 320})};
+
+  sf2::tracking::AutoAimBridge bridge(yaml_path);
+  bridge.set_absolute_reference_context(9, 123000, false);
+  const cv::Mat frame(640, 640, CV_8UC3);
+  const auto t0 = std::chrono::steady_clock::now();
+  sf2::tracking::TrackResult locked;
+  for (int i = 0; i < 8 && !locked.aim_valid; ++i) {
+    bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    locked = bridge.process_frame(
+      frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0, false);
+  }
+  ASSERT_TRUE(locked.aim_valid);
+  ASSERT_TRUE(locked.absolute_reference.has_value());
+  EXPECT_FALSE(locked.legacy_command.has_target);
+
+  const sf2::tracking::LegacyServoState sentinel{
+    37.25, 0, 0, 100, -29.5, 0, 0, 100};
+  sf2::tracking::AutoAimBridgeTestPeer::set_legacy_servo_state(bridge, sentinel);
+
+  bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+  const auto next = bridge.process_frame(
+    frame, detections, t0 + std::chrono::milliseconds(50), 23.0, false);
+
+  ASSERT_TRUE(next.aim_valid);
+  ASSERT_TRUE(next.absolute_reference.has_value());
+  EXPECT_TRUE(next.absolute_reference->target_valid);
+  EXPECT_FALSE(next.legacy_command.has_target);
+  EXPECT_NE(next.absolute_reference->yaw_rad, 0.0);
+  expect_legacy_servo_state(
+    sf2::tracking::AutoAimBridgeTestPeer::legacy_servo_state(bridge), sentinel);
 }
 
 TEST(AbsoluteAimReference, LegacyBridgePublishesOnlyRelativeOutput)
@@ -222,57 +281,6 @@ TEST(AbsoluteAimReference, LegacyBridgePublishesOnlyRelativeOutput)
   ASSERT_TRUE(result.aim_valid);
   EXPECT_TRUE(result.legacy_command.has_target);
   EXPECT_FALSE(result.absolute_reference.has_value());
-}
-
-TEST(AbsoluteAimReference, V3OutputBranchDoesNotConsumeLegacyDetectionCenter)
-{
-  const auto yaml_path = write_temp_yaml(bridge_yaml("absolute_inertial_v3"));
-  struct TempYaml
-  {
-    std::string path;
-    ~TempYaml() { remove_if_exists(path); }
-  } guard{yaml_path};
-
-  sf2::tracking::AutoAimBridge bridge(yaml_path);
-  bridge.set_absolute_reference_context(9, 123000, false);
-  const auto point = world_point(0.40, 0.15);
-
-  const auto left = publish_with_detection_center(bridge, point, {110, 220});
-  const auto right = publish_with_detection_center(bridge, point, {530, 410});
-
-  EXPECT_FALSE(left.detection_center_consumed);
-  EXPECT_FALSE(right.detection_center_consumed);
-  EXPECT_FALSE(left.result.legacy_command.has_target);
-  EXPECT_FALSE(right.result.legacy_command.has_target);
-  ASSERT_TRUE(left.result.absolute_reference.has_value());
-  ASSERT_TRUE(right.result.absolute_reference.has_value());
-  EXPECT_DOUBLE_EQ(
-    left.result.absolute_reference->yaw_rad, right.result.absolute_reference->yaw_rad);
-  EXPECT_DOUBLE_EQ(
-    left.result.absolute_reference->pitch_down_rad,
-    right.result.absolute_reference->pitch_down_rad);
-}
-
-TEST(AbsoluteAimReference, LegacyOutputBranchConsumesDetectionCenter)
-{
-  const auto yaml_path = write_temp_yaml(bridge_yaml("legacy_relative_v1"));
-  struct TempYaml
-  {
-    std::string path;
-    ~TempYaml() { remove_if_exists(path); }
-  } guard{yaml_path};
-
-  sf2::tracking::AutoAimBridge bridge(yaml_path);
-  const auto point = world_point(0.40, 0.15);
-  const cv::Point detection_center{110, 220};
-
-  const auto published = publish_with_detection_center(bridge, point, detection_center);
-
-  EXPECT_TRUE(published.detection_center_consumed);
-  EXPECT_TRUE(published.result.legacy_command.has_target);
-  EXPECT_EQ(published.result.legacy_command.armor_x, detection_center.x);
-  EXPECT_EQ(published.result.legacy_command.armor_y, detection_center.y);
-  EXPECT_FALSE(published.result.absolute_reference.has_value());
 }
 
 TEST(AbsoluteAimReference, NormalizesYawIntoProtocolDomain)
