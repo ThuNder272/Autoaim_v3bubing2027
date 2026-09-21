@@ -26,10 +26,11 @@ private:
     double round_trip_us;
   };
 
-  std::vector<Sample> samples_;
+  std::vector<Sample> candidates_;
   std::optional<std::uint32_t> last_accepted_vision_us_;
 
   static double median(std::vector<double> values);
+  std::vector<Sample> best_samples() const;
 };
 
 }  // namespace io

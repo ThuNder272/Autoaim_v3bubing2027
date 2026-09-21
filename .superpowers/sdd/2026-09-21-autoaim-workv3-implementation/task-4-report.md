@@ -62,3 +62,43 @@ Coverage includes SI/sign round trips, yaw normalization, nearest-microradian qu
 ## Concerns
 
 - `vision_to_ec()` deliberately requires the requested vision timestamp to be within the current two-second validity window; callers should convert references while they are current, rather than replay stale timestamps.
+
+## Fix round 1/5
+
+### Findings addressed
+
+1. `vision_to_ec()` no longer asks `valid(vision_time_us)`. `valid(vision_now_us)` remains the caller-facing freshness decision, while mapping is available whenever an estimate exists. This permits a sync response received after the image timestamp to map that image correctly.
+2. Candidate selection now retains a FIFO window of the most recent 32 accepted exchanges and selects the lowest-RTT eight only when calculating medians. A >2 s gap between accepted response timestamps clears the candidate history before accepting the new exchange; the existing >5 ms offset-jump clear remains.
+3. Domain-wrapper tests now cross the boundary with the shared C codec rather than using wrapper round trips as their principal oracle. They assert raw reference fields/flags, independently supplied reference/state/telemetry frames, state metadata, all Q14 components in `[w,x,y,z]` order after normalization, and telemetry SI conversion.
+
+### TDD evidence
+
+Added the clock behavior tests before changing production code, then ran:
+
+```bash
+cmake --build build-v3 --target test_clock_sync_estimator -j2
+./build-v3/tests/test_clock_sync_estimator
+```
+
+RED result: 3 expected failures:
+
+```text
+MapsImageCapturedBeforeSyncResponseArrives: vision_to_ec(99000) returned no value
+RollingCandidateWindowEventuallyReplacesOldLowDelaySamples: offset remained 3000, expected 4000
+NewExchangeAfterExpiryDoesNotReuseOldEpochSamples: offset was 3500, expected 4000
+```
+
+After the estimator change, the old expiry assertion was updated to its corrected API contract: `valid(2101100)` is false while the retained estimate can still map that delayed timestamp.
+
+### Verification
+
+```bash
+cmake --build build-v3 --target test_gimbal_v3_cpp test_clock_sync_estimator -j2
+ctest --test-dir build-v3 -R 'gimbal_v3_cpp|clock_sync_estimator' --output-on-failure
+```
+
+Output: both focused targets built; CTest reported **2/2 passed**. The clock suite now has 9 behavior tests, and the wrapper suite has 9 cross-codec behavior tests.
+
+### Remaining concern update
+
+The prior concern that `vision_to_ec()` rejects stale timestamps is resolved. Callers must still invoke `valid(vision_now_us)` before declaring clock synchronization fresh for outbound control; mapping itself deliberately remains usable for delayed in-flight image timestamps while an estimate is retained.

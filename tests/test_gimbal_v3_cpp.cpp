@@ -1,14 +1,16 @@
 #include "protocol/gimbal_v3.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 
+#include "gimbal_v3_wire.h"
 #include <gtest/gtest.h>
 
 namespace {
 
-TEST(GimbalV3Cpp, ReferenceRoundTripsSiUnitsAndDomainFlags)
+TEST(GimbalV3Cpp, ReferenceEncoderMapsSiUnitsAndDomainFlagsIntoSharedCodec)
 {
   sf2::protocol::GimbalReference reference;
   reference.pose_epoch = 7;
@@ -28,6 +30,27 @@ TEST(GimbalV3Cpp, ReferenceRoundTripsSiUnitsAndDomainFlags)
 
   const auto bytes = sf2::protocol::encode_reference(reference, 10, 120000);
   ASSERT_FALSE(bytes.empty());
+  gimbal_v3_reference_t wire{};
+  ASSERT_TRUE(gimbal_v3_decode_reference(bytes.data(), bytes.size(), &wire));
+  EXPECT_EQ(wire.pose_epoch, 7u);
+  EXPECT_EQ(wire.flags, 0x003Fu);
+  EXPECT_EQ(wire.reference_time_ec_us, 123456u);
+  EXPECT_EQ(wire.yaw_ref_urad, 250000);
+  EXPECT_EQ(wire.pitch_ref_urad, -100000);
+  EXPECT_EQ(wire.yaw_vel_ref_urad_s, 1250000);
+  EXPECT_EQ(wire.pitch_vel_ref_urad_s, -2500000);
+  EXPECT_EQ(wire.yaw_acc_ref_urad_s2, 3750000);
+  EXPECT_EQ(wire.pitch_acc_ref_urad_s2, -4500000);
+}
+
+TEST(GimbalV3Cpp, ReferenceDecoderMapsSharedCodecFieldsIntoSiUnits)
+{
+  const gimbal_v3_reference_t wire{
+    7u, 0x003Fu, 123456u, 250000, -100000, 1250000, -2500000, 3750000, -4500000};
+  std::array<std::uint8_t, GIMBAL_V3_REFERENCE_FRAME_SIZE> bytes{};
+  ASSERT_EQ(
+    gimbal_v3_encode_reference(bytes.data(), bytes.size(), 10u, 120000u, &wire), bytes.size());
+
   const auto decoded = sf2::protocol::decode_reference(bytes);
   ASSERT_TRUE(decoded.has_value());
   EXPECT_EQ(decoded->pose_epoch, 7u);
@@ -38,12 +61,12 @@ TEST(GimbalV3Cpp, ReferenceRoundTripsSiUnitsAndDomainFlags)
   EXPECT_TRUE(decoded->acceleration_valid);
   EXPECT_TRUE(decoded->time_sync_valid);
   EXPECT_EQ(decoded->reference_time_ec_us, 123456u);
-  EXPECT_NEAR(decoded->yaw_rad, 0.25, 1e-6);
-  EXPECT_NEAR(decoded->pitch_down_rad, -0.10, 1e-6);
-  EXPECT_NEAR(decoded->yaw_rate_rad_s, 1.25, 1e-6);
-  EXPECT_NEAR(decoded->pitch_down_rate_rad_s, -2.50, 1e-6);
-  EXPECT_NEAR(decoded->yaw_acceleration_rad_s2, 3.75, 1e-6);
-  EXPECT_NEAR(decoded->pitch_down_acceleration_rad_s2, -4.50, 1e-6);
+  EXPECT_NEAR(decoded->yaw_rad, 0.25, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rad, -0.10, 1e-12);
+  EXPECT_NEAR(decoded->yaw_rate_rad_s, 1.25, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rate_rad_s, -2.50, 1e-12);
+  EXPECT_NEAR(decoded->yaw_acceleration_rad_s2, 3.75, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_acceleration_rad_s2, -4.50, 1e-12);
 }
 
 TEST(GimbalV3Cpp, ReferenceNormalizesYawAndRoundsToNearestMicroradian)
@@ -72,43 +95,83 @@ TEST(GimbalV3Cpp, ReferenceRejectsNonFiniteAndOutOfRangeFixedPointValues)
   EXPECT_TRUE(sf2::protocol::encode_reference(reference, 1, 2).empty());
 }
 
-TEST(GimbalV3Cpp, StateDecodesQ14AttitudeAndRejectsInvalidAttitude)
+TEST(GimbalV3Cpp, StateDecoderMapsAllFieldsAndNormalizesQ14WxyzAttitude)
 {
-  sf2::protocol::GimbalState state;
-  state.pose_epoch = 9;
-  state.attitude_valid = true;
-  state.yaw_rad = -0.75;
-  state.pitch_down_rad = 0.20;
-  state.yaw_rate_rad_s = 1.5;
-  state.pitch_down_rate_rad_s = -2.0;
-  state.attitude = Eigen::Quaterniond(0.5, 0.5, 0.5, 0.5);
-
-  const auto bytes = sf2::protocol::encode_state(state, 3, 4);
-  ASSERT_FALSE(bytes.empty());
+  const gimbal_v3_state_t wire{
+    9u, 2u, 0x0012u, 0x1234u, 77u, 0x55667788u,
+    14000, 2000, -3000, 4000,
+    -750000, 200000, 1500000, -2000000, 27500u, 42u};
+  std::array<std::uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> bytes{};
+  ASSERT_EQ(gimbal_v3_encode_state(bytes.data(), bytes.size(), 3u, 4u, &wire), bytes.size());
   const auto decoded = sf2::protocol::decode_state(bytes);
   ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->pose_epoch, 9u);
+  EXPECT_EQ(decoded->control_mode, 2u);
+  EXPECT_EQ(decoded->status_flags, 0x0012u);
   EXPECT_TRUE(decoded->attitude_valid);
+  EXPECT_EQ(decoded->last_command_sequence, 0x1234u);
+  EXPECT_EQ(decoded->command_age_ms, 77u);
+  EXPECT_EQ(decoded->echo_reference_time_ec_us, 0x55667788u);
   EXPECT_NEAR(decoded->attitude.norm(), 1.0, 1e-12);
-  EXPECT_NEAR(decoded->attitude.w(), 0.5, 1e-4);
-  EXPECT_NEAR(decoded->yaw_rad, -0.75, 1e-6);
-  EXPECT_NEAR(decoded->pitch_down_rad, 0.20, 1e-6);
-  EXPECT_NEAR(decoded->yaw_rate_rad_s, 1.5, 1e-6);
-  EXPECT_NEAR(decoded->pitch_down_rate_rad_s, -2.0, 1e-6);
+  EXPECT_NEAR(decoded->attitude.w(), 14.0 / 15.0, 1e-12);
+  EXPECT_NEAR(decoded->attitude.x(), 2.0 / 15.0, 1e-12);
+  EXPECT_NEAR(decoded->attitude.y(), -3.0 / 15.0, 1e-12);
+  EXPECT_NEAR(decoded->attitude.z(), 4.0 / 15.0, 1e-12);
+  EXPECT_NEAR(decoded->yaw_rad, -0.75, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rad, 0.20, 1e-12);
+  EXPECT_NEAR(decoded->yaw_rate_rad_s, 1.5, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rate_rad_s, -2.0, 1e-12);
+  EXPECT_NEAR(decoded->bullet_speed_m_s, 27.5, 1e-12);
+  EXPECT_EQ(decoded->bullet_count, 42u);
+}
 
-  state.attitude_valid = false;
-  const auto invalid_bytes = sf2::protocol::encode_state(state, 3, 4);
-  ASSERT_FALSE(invalid_bytes.empty());
-  EXPECT_FALSE(sf2::protocol::decode_state(invalid_bytes).has_value());
+TEST(GimbalV3Cpp, StateDecoderRejectsMissingAttitudeValidFlag)
+{
+  const gimbal_v3_state_t wire{
+    9u, 2u, 0u, 0u, 0u, 0u, 14000, 2000, -3000, 4000,
+    0, 0, 0, 0, 0u, 0u};
+  std::array<std::uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> bytes{};
+  ASSERT_EQ(gimbal_v3_encode_state(bytes.data(), bytes.size(), 3u, 4u, &wire), bytes.size());
+  EXPECT_FALSE(sf2::protocol::decode_state(bytes).has_value());
 }
 
 TEST(GimbalV3Cpp, StateRejectsQuaternionOutsideNormTolerance)
 {
-  sf2::protocol::GimbalState state;
-  state.attitude_valid = true;
-  state.attitude = Eigen::Quaterniond(1.2, 0.0, 0.0, 0.0);
-  const auto bytes = sf2::protocol::encode_state(state, 3, 4);
-  ASSERT_FALSE(bytes.empty());
+  const gimbal_v3_state_t wire{
+    0u, 0u, 0x0002u, 0u, 0u, 0u, 19661, 0, 0, 0,
+    0, 0, 0, 0, 0u, 0u};
+  std::array<std::uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> bytes{};
+  ASSERT_EQ(gimbal_v3_encode_state(bytes.data(), bytes.size(), 3u, 4u, &wire), bytes.size());
   EXPECT_FALSE(sf2::protocol::decode_state(bytes).has_value());
+}
+
+TEST(GimbalV3Cpp, ControlTelemetryDecoderMapsSharedCodecFieldsIntoSiUnits)
+{
+  const gimbal_v3_telemetry_t wire{
+    -250000, 125000, 1500000, -2000000, 750000, -625000,
+    750, -500, 0x4321u, -9000, 1000u, 1200u, 3u, 4u, 5u, 6u};
+  std::array<std::uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE> bytes{};
+  ASSERT_EQ(
+    gimbal_v3_encode_telemetry(bytes.data(), bytes.size(), 3u, 4u, &wire), bytes.size());
+
+  const auto decoded = sf2::protocol::decode_control_telemetry(bytes);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_NEAR(decoded->yaw_position_error_rad, -0.25, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_position_error_rad, 0.125, 1e-12);
+  EXPECT_NEAR(decoded->yaw_rate_reference_rad_s, 1.5, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rate_reference_rad_s, -2.0, 1e-12);
+  EXPECT_NEAR(decoded->yaw_rate_error_rad_s, 0.75, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_rate_error_rad_s, -0.625, 1e-12);
+  EXPECT_NEAR(decoded->yaw_output_fraction, 0.75, 1e-12);
+  EXPECT_NEAR(decoded->pitch_down_output_fraction, -0.5, 1e-12);
+  EXPECT_EQ(decoded->yaw_encoder, 0x4321u);
+  EXPECT_NEAR(decoded->pitch_motor_rad, -std::acos(-1.0) / 20.0, 1e-12);
+  EXPECT_EQ(decoded->control_loop_dt_us, 1000u);
+  EXPECT_EQ(decoded->control_loop_dt_max_us, 1200u);
+  EXPECT_EQ(decoded->rx_crc_error_count, 3u);
+  EXPECT_EQ(decoded->rx_drop_count, 4u);
+  EXPECT_EQ(decoded->yaw_saturation_count, 5u);
+  EXPECT_EQ(decoded->pitch_saturation_count, 6u);
 }
 
 TEST(GimbalV3Cpp, SyncMessagesRoundTripFourTimestampFields)

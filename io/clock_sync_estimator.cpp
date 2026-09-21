@@ -15,6 +15,7 @@ constexpr std::int64_t kMaxRoundTripUs = 20000;
 constexpr double kMaxOffsetJumpUs = 5000.0;
 constexpr std::int64_t kExpiryUs = 2000000;
 constexpr std::size_t kBestSampleCount = 8;
+constexpr std::size_t kCandidateWindowSize = 32;
 
 std::int64_t modular_delta(std::uint32_t later, std::uint32_t earlier)
 {
@@ -44,29 +45,30 @@ void ClockSyncEstimator::add_exchange(
   const double offset = (static_cast<double>(modular_delta(t2, t1))
                          + static_cast<double>(modular_delta(t3, t4)))
                         / 2.0;
-  if (!samples_.empty() && std::abs(offset - offset_us()) > kMaxOffsetJumpUs) {
-    samples_.clear();
+  if (last_accepted_vision_us_.has_value()
+      && modular_delta(t4, *last_accepted_vision_us_) > kExpiryUs) {
+    candidates_.clear();
   }
-  samples_.push_back(Sample{offset, static_cast<double>(round_trip)});
-  std::sort(samples_.begin(), samples_.end(), [](const Sample & left, const Sample & right) {
-    return left.round_trip_us < right.round_trip_us;
-  });
-  if (samples_.size() > kBestSampleCount) {
-    samples_.resize(kBestSampleCount);
+  if (!candidates_.empty() && std::abs(offset - offset_us()) > kMaxOffsetJumpUs) {
+    candidates_.clear();
+  }
+  candidates_.push_back(Sample{offset, static_cast<double>(round_trip)});
+  if (candidates_.size() > kCandidateWindowSize) {
+    candidates_.erase(candidates_.begin());
   }
   last_accepted_vision_us_ = t4;
 }
 
 bool ClockSyncEstimator::valid(std::uint32_t vision_now_us) const
 {
-  return !samples_.empty() && last_accepted_vision_us_.has_value()
+  return !candidates_.empty() && last_accepted_vision_us_.has_value()
          && modular_delta(vision_now_us, *last_accepted_vision_us_) >= 0
          && modular_delta(vision_now_us, *last_accepted_vision_us_) < kExpiryUs;
 }
 
 std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t vision_time_us) const
 {
-  if (!valid(vision_time_us)) {
+  if (candidates_.empty()) {
     return std::nullopt;
   }
   const auto rounded_offset = std::llround(offset_us());
@@ -76,12 +78,13 @@ std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t visi
 
 double ClockSyncEstimator::offset_us() const
 {
-  if (samples_.empty()) {
+  const auto samples = best_samples();
+  if (samples.empty()) {
     return 0.0;
   }
   std::vector<double> offsets;
-  offsets.reserve(samples_.size());
-  for (const auto & sample : samples_) {
+  offsets.reserve(samples.size());
+  for (const auto & sample : samples) {
     offsets.push_back(sample.offset_us);
   }
   return median(std::move(offsets));
@@ -89,15 +92,28 @@ double ClockSyncEstimator::offset_us() const
 
 double ClockSyncEstimator::round_trip_us() const
 {
-  if (samples_.empty()) {
+  const auto samples = best_samples();
+  if (samples.empty()) {
     return 0.0;
   }
   std::vector<double> round_trips;
-  round_trips.reserve(samples_.size());
-  for (const auto & sample : samples_) {
+  round_trips.reserve(samples.size());
+  for (const auto & sample : samples) {
     round_trips.push_back(sample.round_trip_us);
   }
   return median(std::move(round_trips));
+}
+
+std::vector<ClockSyncEstimator::Sample> ClockSyncEstimator::best_samples() const
+{
+  auto samples = candidates_;
+  std::sort(samples.begin(), samples.end(), [](const Sample & left, const Sample & right) {
+    return left.round_trip_us < right.round_trip_us;
+  });
+  if (samples.size() > kBestSampleCount) {
+    samples.resize(kBestSampleCount);
+  }
+  return samples;
 }
 
 }  // namespace io

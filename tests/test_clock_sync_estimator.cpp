@@ -18,6 +18,17 @@ TEST(ClockSyncEstimator, MapsVisionToEcUsingFourTimestampOffset)
   EXPECT_DOUBLE_EQ(sync.round_trip_us(), 1000.0);
 }
 
+TEST(ClockSyncEstimator, MapsImageCapturedBeforeSyncResponseArrives)
+{
+  sf2::io::ClockSyncEstimator sync;
+  sync.add_exchange(100000u, 103500u, 103600u, 101100u);
+
+  // The response becomes available at 101100 us, but this image was captured at 99000 us.
+  ASSERT_TRUE(sync.valid(101100u));
+  ASSERT_TRUE(sync.vision_to_ec(99000u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(99000u), 102000u);
+}
+
 TEST(ClockSyncEstimator, IgnoresRoundTripsOverTwentyMilliseconds)
 {
   sf2::io::ClockSyncEstimator sync;
@@ -41,6 +52,26 @@ TEST(ClockSyncEstimator, UsesMedianOfTheEightLowestDelaySamples)
   EXPECT_DOUBLE_EQ(sync.offset_us(), 3000.0);
   ASSERT_TRUE(sync.vision_to_ec(300000u).has_value());
   EXPECT_EQ(*sync.vision_to_ec(300000u), 303000u);
+}
+
+TEST(ClockSyncEstimator, RollingCandidateWindowEventuallyReplacesOldLowDelaySamples)
+{
+  sf2::io::ClockSyncEstimator sync;
+  for (std::uint32_t i = 0; i < 8; ++i) {
+    const std::uint32_t t1 = 100000u + i * 10000u;
+    // Offset +3000 us; RTT 100 us.
+    sync.add_exchange(t1, t1 + 3050u, t1 + 3070u, t1 + 120u);
+  }
+  for (std::uint32_t i = 0; i < 32; ++i) {
+    const std::uint32_t t1 = 200000u + i * 10000u;
+    // Offset +4000 us; RTT 1000 us. Each change is below the jump threshold.
+    sync.add_exchange(t1, t1 + 4500u, t1 + 4600u, t1 + 1100u);
+  }
+
+  ASSERT_TRUE(sync.valid(511100u));
+  EXPECT_DOUBLE_EQ(sync.offset_us(), 4000.0);
+  ASSERT_TRUE(sync.vision_to_ec(600000u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(600000u), 604000u);
 }
 
 TEST(ClockSyncEstimator, HandlesUint32TimestampWrapWithSignedModularDeltas)
@@ -73,7 +104,25 @@ TEST(ClockSyncEstimator, ExpiresMappingAtTwoSecondsWithoutAnAcceptedSample)
 
   EXPECT_TRUE(sync.valid(2101099u));
   EXPECT_FALSE(sync.valid(2101100u));
-  EXPECT_FALSE(sync.vision_to_ec(2101100u).has_value());
+  // Freshness is a caller-time decision; retained estimates may map delayed samples.
+  ASSERT_TRUE(sync.vision_to_ec(2101100u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(2101100u), 2104100u);
+}
+
+TEST(ClockSyncEstimator, NewExchangeAfterExpiryDoesNotReuseOldEpochSamples)
+{
+  sf2::io::ClockSyncEstimator sync;
+  sync.add_exchange(100000u, 103500u, 103600u, 101100u);
+  ASSERT_TRUE(sync.valid(101100u));
+  EXPECT_FALSE(sync.valid(2101100u));
+
+  // More than two seconds after the first response, with a modest (+1000 us) offset change.
+  sync.add_exchange(2200000u, 2204500u, 2204600u, 2201100u);
+
+  ASSERT_TRUE(sync.valid(2201100u));
+  EXPECT_DOUBLE_EQ(sync.offset_us(), 4000.0);
+  ASSERT_TRUE(sync.vision_to_ec(2300000u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(2300000u), 2304000u);
 }
 
 }  // namespace
