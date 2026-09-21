@@ -101,3 +101,6 @@
   - Ruled that the new repository starts on `feature/absolute-inertial-v3`, while inherited baseline failures and physical-hardware gates remain explicit evidence rather than being hidden.
   - Repository initialization succeeded, but the first commit exposed a missing Git author identity; resolving it with repository-local identity only.
   - Created documentation bootstrap commit `3874642` on `feature/absolute-inertial-v3` and dispatched Task 1 snapshot/baseline implementation.
+  - Completed Task 1 at `f81fded`: both dirty robot-tested trees were snapshotted with immutable provenance and independently reviewed.
+  - Verified source status hashes remained unchanged and dry-run rsync showed no unaccounted source-file drift.
+  - EC baseline cross-build passed and produced ELF/HEX/BIN. Visual configuration passed, while the inherited host GDAL/netCDF versus Conda libcurl ABI mismatch prevented the full visual link; 6 already-built tests passed and 13 were not runnable.
