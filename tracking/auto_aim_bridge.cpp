@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tools/math_tools.hpp"
+#include "tracking/absolute_aim_reference.hpp"
 #include "tracking/bridge_config.hpp"
 #include "tracking/detection_adapter.hpp"
 #include "tracking/polygon_utils.hpp"
@@ -29,6 +30,12 @@ AutoAimBridge::AutoAimBridge(
 : flattened_config_path_(config::create_flattened_config(config_path, enemy_color_override))
 {
   const auto root = YAML::LoadFile(config_path);
+  auto tracking_frame = config::TrackingFrame::gimbal;
+  if (root["serial"] && root["serial"]["protocol"]) {
+    const auto migration_config = config::load_migration_config(root);
+    protocol_ = migration_config.serial_protocol;
+    tracking_frame = migration_config.tracking_frame;
+  }
   use_detector_corners_ =
     root["pnp"] && root["pnp"]["use_detector_corners"]
       ? root["pnp"]["use_detector_corners"].as<bool>()
@@ -136,7 +143,7 @@ AutoAimBridge::AutoAimBridge(
     aim_reuse_timeout_s_,
     config::read_nested_double_prefer(root, "aim", "auto_aim", "preview_reuse_timeout_s", 0.45));
   solver_ = std::make_unique<auto_aim::Solver>(flattened_config_path_);
-  tracker_ = std::make_unique<auto_aim::Tracker>(flattened_config_path_, *solver_);
+  tracker_ = std::make_unique<auto_aim::Tracker>(flattened_config_path_, *solver_, tracking_frame);
   aimer_ = std::make_unique<auto_aim::Aimer>(flattened_config_path_);
 }
 
@@ -179,6 +186,14 @@ void AutoAimBridge::set_command_euler_deg(double yaw_deg, double pitch_deg)
   has_gimbal_pose_ = true;
 }
 
+void AutoAimBridge::set_absolute_reference_context(
+  std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request)
+{
+  pose_epoch_ = pose_epoch;
+  reference_time_ec_us_ = reference_time_ec_us;
+  fire_request_ = fire_request;
+}
+
 TrackResult AutoAimBridge::process_frame(
   const cv::Mat & frame, const std::vector<vision::Detection2D> & detections,
   std::chrono::steady_clock::time_point timestamp, double bullet_speed,
@@ -215,12 +230,12 @@ TrackResult AutoAimBridge::process_frame(
   // Populate aimer debug candidates, but only publish commands after all gates pass.
   aimer_->aim(result.targets, timestamp, bullet_speed, catch_up_to_wall_clock);
 
-  result.command.has_target = false;
-  result.command.fire = false;
-  result.command.yaw_deg = 0.0;
-  result.command.pitch_deg = 0.0;
-  result.command.armor_x = frame.cols / 2;
-  result.command.armor_y = frame.rows / 2;
+  result.legacy_command.has_target = false;
+  result.legacy_command.fire = false;
+  result.legacy_command.yaw_deg = 0.0;
+  result.legacy_command.pitch_deg = 0.0;
+  result.legacy_command.armor_x = frame.cols / 2;
+  result.legacy_command.armor_y = frame.rows / 2;
   result.aim_source = "none";
   result.aim_block_reason = result.targets.empty() ? "no_target" : "no_candidates";
   result.preview_source = "none";
@@ -263,18 +278,6 @@ TrackResult AutoAimBridge::process_frame(
     const bool can_reuse_preview =
       has_last_preview_ &&
       tools::delta_time(timestamp, last_preview_timestamp_) <= preview_reuse_timeout_s_;
-
-    struct CandidateSelection
-    {
-      const auto_aim::AimPoint * aim_point = nullptr;
-      std::vector<cv::Point2f> polygon;
-      cv::Point center {};
-      double distance = 0.0;
-      double delta_fallback = 0.0;
-      double delta_previous = 0.0;
-      double score = 0.0;
-      bool raw_preview = false;
-    };
 
     struct PreviewSelection
     {
@@ -601,261 +604,27 @@ TrackResult AutoAimBridge::process_frame(
       result.aim_selected_armor_id = tracker_confirmed_armor_id;
       result.aim_command_armor_id = selected->aim_point->armor_id;
       result.aim_center_delta_px = selected->delta_fallback;
-      result.command.armor_x = selected->center.x;
-      result.command.armor_y = selected->center.y;
+      result.legacy_command.armor_x = selected->center.x;
+      result.legacy_command.armor_y = selected->center.y;
       if (!tracker_info.selected_observation_available) {
-        result.command.has_target = false;
+        result.legacy_command.has_target = false;
         result.aim_valid = false;
         result.aim_block_reason = "no_observation";
       } else if (!has_gimbal_pose_) {
-        result.command.has_target = false;
+        result.legacy_command.has_target = false;
         result.aim_valid = false;
         result.aim_block_reason = "no_gimbal_pose";
       } else {
         result.aim_valid = true;
         result.aim_source = "current";
         result.aim_block_reason = "ready";
-        result.command.has_target = true;
-        // This EC follows AutoAim_work: TX is a relative look, not FB+look.
-        // The EKF reprojection (red box) can go stale while the gimbal slews,
-        // so the closed loop must servo on the detection (yellow box) center;
-        // aiming at the red center pitched the gimbal up until the armor slid
-        // to the frame edge. Detection-first: exact name+type match, then
-        // name-only, then any nearest detection; only fall back to the EKF
-        // reprojection when no detection exists this frame.
-        const auto matched_detection_center = choose_detection_center_trusting(
-          result.armors, target.name, target.armor_type,
-          cv::Point2f(
-            static_cast<float>(selected->center.x), static_cast<float>(selected->center.y)));
-        const cv::Point command_center = matched_detection_center.value_or(selected->center);
-        // 像素前馈(瞄未来位置):伺服点 = 新鲜检测像素 + EKF 预测的"未来-当前"
-        // 像素差(aim 候选[future+fly_time] 与当前状态各自重投影的差)。
-        // 检测像素保证测量新鲜;EKF 差值是含旋转几何的非线性提前量(小陀螺时
-        // 比线性 ω×t 准)。替代调制器的线性 ω 前馈(避免双重计入);不可用时
-        // 回落线性前馈。仅在检测存在时叠加(reuse_last 时伺服点本身已是未来框)。
-        cv::Point2f servo_center(
-          static_cast<float>(command_center.x), static_cast<float>(command_center.y));
-        bool pixel_lead_used = false;
-        if (
-          lead_pixel_enable_ && lead_enable_ && matched_detection_center.has_value() &&
-          selected->aim_point->armor_id >= 0 &&
-          selected->aim_point->armor_id < static_cast<int>(result.tracked_polygons.size())) {
-          const auto tracked_center =
-            polygon_center(result.tracked_polygons[selected->aim_point->armor_id]);
-          const float lead_x = static_cast<float>(selected->center.x - tracked_center.x);
-          const float lead_y = static_cast<float>(selected->center.y - tracked_center.y);
-          // 前馈限幅:EKF 未收敛/发散时像素差不可信,超限即放弃并回落线性前馈
-          constexpr float kPixelLeadClampPx = 100.0F;
-          if (std::abs(lead_x) <= kPixelLeadClampPx && std::abs(lead_y) <= kPixelLeadClampPx) {
-            servo_center += cv::Point2f(lead_x, lead_y);
-            pixel_lead_used = true;
-          }
-        }
-        const auto look = solver_->pixel_to_look_rad(
-          static_cast<double>(servo_center.x), static_cast<double>(servo_center.y));
-        // 弹道补偿:look pitch 上正,叠加超抬高角后伺服平衡点为装甲板低于画面中心一个
-        // 落差角,即枪管轴线抬高于装甲板视线;固定靶测试时该角只随距离/弹速变化。
-        // pitch_offset(正=压低)平移伺服平衡点,吸收静态恒定角偏差;打高设正值。
-        // yaw_offset(正=瞄左)同理作用于 yaw 伺服平衡点;打偏左→负值。
-        const auto look_pitch = look.second + selected->aim_point->pitch_drop_rad -
-                                aim_pitch_offset_rad_;
-        const auto command_deg = auto_aim::look_to_relative_command_deg(
-          look.first + aim_yaw_offset_rad_, look_pitch);
-        // The STM32 pitch task reapplies the latest relative pitch command to
-        // its current position every ~17 ms. Scale by camera frame time so a
-        // command held across several motor updates has roughly one frame's
-        // intended correction rather than accumulating once per motor loop.
-        constexpr double kPitchEcUpdatePeriodS = 0.017;
-        double pitch_frame_gain_scale = 1.0;
-        if (has_prev_frame_timestamp_) {
-          const double frame_dt_s = tools::delta_time(timestamp, prev_frame_timestamp_);
-          if (frame_dt_s > kPitchEcUpdatePeriodS) {
-            pitch_frame_gain_scale = kPitchEcUpdatePeriodS / frame_dt_s;
-          }
-        }
-        if (pulse_modulation_enable_) {
-          // 速度前馈(线性,仅当像素前馈不可用时的回落路径):目标绕云台角速度 ×
-          // (L1实测 + L2+EC启动 + 弹丸飞行)。EKF 状态 [x,vx,y,vy,...] 为整车
-          // 中心,ω=(x·vy−y·vx)/(x²+y²)。
-          const Eigen::VectorXd & ekf_x = target.ekf_x();
-          const double rr = ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2];
-          const double omega_rad_s = rr > 1e-6 ? (ekf_x[0] * ekf_x[3] - ekf_x[2] * ekf_x[1]) / rr : 0.0;
-          double lead_s = 0.0;
-          if (lead_enable_ && !pixel_lead_used) {
-            const double dt_now = std::clamp(
-              tools::delta_time(std::chrono::steady_clock::now(), timestamp), 0.0, 0.1);
-            lead_s = dt_now + lead_comm_exec_ms_ / 1000.0;
-            if (lead_include_fly_time_) {
-              lead_s += selected->aim_point->fly_time;
-            }
-          }
-          // 前馈限幅:EKF 速度刚收敛/发散时避免wild提前量
-          const double lead_yaw_deg =
-            std::clamp(omega_rad_s * lead_s * 180.0 / CV_PI, -4.0, 4.0);
-          // 单帧可执行步长 = 等效转速 × 实测帧周期(缺省 22ms)
-          double frame_dt_s = 0.022;
-          if (has_prev_frame_timestamp_) {
-            frame_dt_s = std::clamp(tools::delta_time(timestamp, prev_frame_timestamp_), 0.005, 0.1);
-          }
-          const double yaw_step_deg = pulse_rate_on_yaw_dps_ * frame_dt_s;
-          const double pitch_step_deg = pulse_rate_on_pitch_dps_ * frame_dt_s;
-          // 期望修正 = 像素误差 look + 前馈,EMA 平滑抑制像素噪声;
-          // 超过半步长发定幅脉冲,否则发 0。幅值恒高于两侧死区 → 左右执行对称化。
-          const double yaw_delta_raw = command_deg.first + lead_yaw_deg;
-          yaw_delta_ema_ = 0.5 * yaw_delta_ema_ + 0.5 * yaw_delta_raw;
-          const double yaw_delta_deg = yaw_delta_ema_;
-          // 防 chatter 状态机(2026-09-12 验证教训:堵转下 ±3° 相邻帧换向会触发
-          // 驱动过流锁死):
-          //  R1 换向必须先静默 >=3 帧(约 66ms);
-          //  R2 最短开 2 帧(刚开 1 帧不许关);
-          //  R3 最短关 2 帧(刚关 1 帧不许开)。
-          // 停止预判:持续旋转时关断阈值抬高——指令归零后云台还要惯性滑行
-          // stop_coast_ms(实测 p50≈90ms),且当前指令生效还有 lead_comm_exec_ms
-          // 延迟,提前关断让滑行正好吃掉剩余误差。预判量随持续旋转时长增长
-          // (短脉冲速度未起满,滑行短,全额预判会造成静态收敛残差)。
-          const double coast_full_deg =
-            pulse_rate_on_yaw_dps_ * (lead_comm_exec_ms_ + stop_coast_ms_) / 1000.0;
-          // 缩放+封顶:全额预判≈2.1° 会形成同量级的跟随容忍带(用户实测
-          // "跟不灵敏"),按比例取小并封顶,保留防过冲余量即可。
-          const double anticipation_deg = std::min(
-            stop_anticipation_cap_deg_,
-            stop_anticipation_scale_ * coast_full_deg * std::min(1.0, pulse_out_run_ / 6.0));
-          const double pulse_threshold_deg = yaw_step_deg * 0.5 + anticipation_deg;
-          // 静止带:脉冲已静默时,误差不越过 settle_band 就不再起振(发零刹停)。
-          // 双轴限幅环各自打猎叠加成持续晃动,带内牺牲少量压靶精度换全静止。
-          const bool yaw_burst_idle = pulse_out_run_ == 0 && pulse_zero_run_ >= 2;
-          const double yaw_effective_threshold =
-            yaw_burst_idle ? std::max(pulse_threshold_deg, pulse_settle_band_yaw_deg_)
-                           : pulse_threshold_deg;
-          int want = 0;
-          if (yaw_delta_deg > yaw_effective_threshold) {
-            want = +1;
-          } else if (yaw_delta_deg < -yaw_effective_threshold) {
-            want = -1;
-          }
-          if (want != 0 && pulse_last_on_sign_ != 0 && want != pulse_last_on_sign_ &&
-              pulse_zero_run_ < 3) {
-            want = 0;
-          }
-          // The EC treats a non-zero yaw correction as a velocity-producing
-          // error, not as a one-shot position target. Never hold it forever
-          // when feedback stalls: two camera frames form one bounded burst,
-          // followed by the existing two-frame observation/braking window.
-          constexpr int kMaxYawPulseFrames = 2;
-          if (want != 0 && pulse_out_run_ >= kMaxYawPulseFrames) {
-            want = 0;
-          }
-          if (want == 0 && pulse_out_run_ == 1 && pulse_last_on_sign_ != 0) {
-            want = pulse_last_on_sign_;
-          }
-          if (want != 0 && pulse_zero_run_ == 1) {
-            want = 0;
-          }
-          if (want != 0) {
-            ++pulse_out_run_;
-            pulse_zero_run_ = 0;
-            pulse_last_on_sign_ = want;
-            const double yaw_error_beyond_stop =
-              std::max(0.0, std::abs(yaw_delta_deg) - yaw_effective_threshold);
-            const double yaw_command_magnitude = std::clamp(
-              pulse_cmd_on_yaw_deg_ +
-                pulse_yaw_proportional_gain_ * yaw_error_beyond_stop,
-              pulse_cmd_on_yaw_deg_, pulse_cmd_max_yaw_deg_);
-            result.command.yaw_deg =
-              std::copysign(yaw_command_magnitude, static_cast<double>(want));
-          } else {
-            pulse_out_run_ = 0;
-            ++pulse_zero_run_;
-            result.command.yaw_deg = 0.0;
-          }
-          // pitch:连续比例控制(2026-09-13 定案,依据 EC 源码 Gimbal.c LOCK 分支)。
-          // EC 的 pitch 是增量位置伺服:目标=当前+aim_pitch,无死区,0.01° 都立即
-          // 执行——与 yaw 的 bang-bang(超阈值持续旋转)完全不同。给 pitch 发
-          // 定幅脉冲 = 每包让云台跳一个脉冲幅(实测 0↔2.4° 打摆+缓慢漂移+
-          // 跟不上),必须发平滑的比例修正。EMA 抑制像素噪声;gain 即闭环增益,
-          // 太小跟得慢、太大过冲。pitch_pulse_mode=true 可回退试验脉冲方案。
-          pitch_delta_ema_ = 0.5 * pitch_delta_ema_ + 0.5 * command_deg.second;
-          if (!pitch_pulse_mode_) {
-            const double pitch_error_magnitude = std::abs(pitch_delta_ema_);
-            if (pitch_error_magnitude <= pulse_settle_band_pitch_deg_) {
-              result.command.pitch_deg = 0.0;
-            } else {
-              result.command.pitch_deg = std::clamp(
-                pitch_delta_ema_ * pitch_continuous_gain_ * pitch_frame_gain_scale,
-                -pitch_continuous_max_deg_, pitch_continuous_max_deg_);
-            }
-          } else {
-            const double pitch_coast_full_deg =
-              pulse_rate_on_pitch_dps_ * (lead_comm_exec_ms_ + stop_coast_ms_) / 1000.0;
-            const double pitch_anticipation_deg = std::min(
-              stop_anticipation_cap_deg_,
-              stop_anticipation_scale_ * pitch_coast_full_deg *
-                std::min(1.0, pitch_pulse_out_run_ / 6.0));
-            const double pitch_threshold_deg = pitch_step_deg * 0.5 + pitch_anticipation_deg;
-            const bool pitch_burst_idle = pitch_pulse_out_run_ == 0 && pitch_pulse_zero_run_ >= 2;
-            const double pitch_effective_threshold =
-              pitch_burst_idle ? std::max(pitch_threshold_deg, pulse_settle_band_pitch_deg_)
-                               : pitch_threshold_deg;
-            int want_pitch = 0;
-            if (pitch_delta_ema_ > pitch_effective_threshold) {
-              want_pitch = +1;
-            } else if (pitch_delta_ema_ < -pitch_effective_threshold) {
-              want_pitch = -1;
-            }
-            if (want_pitch != 0 && pitch_pulse_last_on_sign_ != 0 &&
-                want_pitch != pitch_pulse_last_on_sign_ && pitch_pulse_zero_run_ < 3) {
-              want_pitch = 0;
-            }
-            if (want_pitch == 0 && pitch_pulse_out_run_ == 1 && pitch_pulse_last_on_sign_ != 0) {
-              want_pitch = pitch_pulse_last_on_sign_;
-            }
-            if (want_pitch != 0 && pitch_pulse_zero_run_ == 1) {
-              want_pitch = 0;
-            }
-            if (want_pitch != 0) {
-              ++pitch_pulse_out_run_;
-              pitch_pulse_zero_run_ = 0;
-              pitch_pulse_last_on_sign_ = want_pitch;
-              result.command.pitch_deg =
-                want_pitch > 0 ? pulse_cmd_on_pitch_down_deg_ : -pulse_cmd_on_pitch_up_deg_;
-            } else {
-              pitch_pulse_out_run_ = 0;
-              ++pitch_pulse_zero_run_;
-              result.command.pitch_deg = 0.0;
-            }
-          }
+        if (protocol_ == config::SerialProtocol::absolute_inertial_v3) {
+          result.absolute_reference = make_angle_only_reference(
+            *selected->aim_point, pose_epoch_, reference_time_ec_us_, fire_request_);
         } else {
-          // 旧 bang-bang EC 保留 0.55 阻尼；relative_position 必须发送完整相机
-          // 相对角，由 EC 以当前编码器为基准生成内部位置目标。pitch 仍沿用旧增益。
-          constexpr double kPixelLookGain = 0.55;
-          result.command.yaw_deg = command_deg.first *
-                                   (relative_position_yaw_control_ ? 1.0 : kPixelLookGain);
-          result.command.pitch_deg = command_deg.second * kPixelLookGain;
+          result.legacy_command = build_legacy_relative_command_for_selected(
+            *selected, result.armors, target, timestamp);
         }
-        // 俯仰软限位:EC 硬限位 9~32°(编码器低头为正)。跟踪目标夹进 [10,31]°;
-        // 一旦越过软限位,给一个超过 EC 俯仰启动死区(~1.5°)的强力退开指令,
-        // 否则小指令执行不动,pitch 会趴过限位堵转(实测爬到 32.1° 并偶发回弹)。
-        constexpr double kPitchTargetMaxDeg = 31.0;
-        constexpr double kPitchTargetMinDeg = 10.0;
-        constexpr double kPitchBackoffDeg = 1.5;
-        if (gimbal_pitch_deg_ > kPitchTargetMaxDeg) {
-          result.command.pitch_deg =
-            std::min(result.command.pitch_deg, kPitchTargetMaxDeg - kPitchBackoffDeg - gimbal_pitch_deg_);
-        } else if (gimbal_pitch_deg_ < kPitchTargetMinDeg) {
-          result.command.pitch_deg =
-            std::max(result.command.pitch_deg, kPitchTargetMinDeg + kPitchBackoffDeg - gimbal_pitch_deg_);
-        } else {
-          result.command.pitch_deg = std::clamp(
-            result.command.pitch_deg, kPitchTargetMinDeg - gimbal_pitch_deg_,
-            kPitchTargetMaxDeg - gimbal_pitch_deg_);
-        }
-        // 注:曾尝试在此加"防卡死脉冲"(小误差持续时发 1.9° 踢一脚),但该 EC
-        // 俯仰静摩擦死区实测 ≥1.9°,脉冲平时执行不动、偶尔落地反而造成
-        // 突然跳抬且回不去(靶车来回 10 次后莫名上抬的根源),已移除。
-        // ±1° 残余精度的根治需电控提高俯仰 MIT kp(Gimbal.c:533 第5参数)。
-        result.command.armor_x = command_center.x;
-        result.command.armor_y = command_center.y;
-
         has_last_aim_ = true;
         if (selected->aim_point->armor_id != last_aim_armor_id_) {
           last_command_switch_timestamp_ = timestamp;
@@ -865,15 +634,15 @@ TrackResult AutoAimBridge::process_frame(
         last_aim_polygon_ = result.aim_polygon;
         last_aim_distance_m_ = selected->distance;
         last_aim_pitch_drop_rad_ = selected->aim_point->pitch_drop_rad;
-        last_aim_yaw_deg_ = result.command.yaw_deg;
-        last_aim_pitch_deg_ = result.command.pitch_deg;
+        last_aim_yaw_deg_ = result.legacy_command.yaw_deg;
+        last_aim_pitch_deg_ = result.legacy_command.pitch_deg;
         last_aim_timestamp_ = timestamp;
       }
     } else {
       result.aim_block_reason = reject_reason;
-      result.command.armor_x = fallback_center.x;
-      result.command.armor_y = fallback_center.y;
-      if (can_reuse_last) {
+      result.legacy_command.armor_x = fallback_center.x;
+      result.legacy_command.armor_y = fallback_center.y;
+      if (can_reuse_last && protocol_ == config::SerialProtocol::legacy_relative_v1) {
         result.aim_source = "reuse_last";
         result.aim_polygon = last_aim_polygon_;
         result.aim_center = last_aim_center_;
@@ -882,19 +651,19 @@ TrackResult AutoAimBridge::process_frame(
         result.aim_command_armor_id = last_aim_armor_id_;
         // EC 语义是"超阈值持续旋转":短暂无检测时发零刹停等检测回来,
         // 绝不能重放上一条 look,否则云台失明连转过冲(实测冲出 20+ 度)。
-        result.command.has_target = true;
-        result.command.yaw_deg = 0.0;
-        result.command.pitch_deg = 0.0;
-        result.command.armor_x = last_aim_center_.x;
-        result.command.armor_y = last_aim_center_.y;
+        result.legacy_command.has_target = true;
+        result.legacy_command.yaw_deg = 0.0;
+        result.legacy_command.pitch_deg = 0.0;
+        result.legacy_command.armor_x = last_aim_center_.x;
+        result.legacy_command.armor_y = last_aim_center_.y;
       }
     }
   }
 
   if (!result.aim_valid && result.aim_source == "none") {
     const auto center = choose_target_center(result.armors, result.targets, frame.size());
-    result.command.armor_x = center.x;
-    result.command.armor_y = center.y;
+    result.legacy_command.armor_x = center.x;
+    result.legacy_command.armor_y = center.y;
   }
 
   if (result.targets.empty()) {
@@ -905,10 +674,11 @@ TrackResult AutoAimBridge::process_frame(
   const bool tracker_locked =
     result.tracker_state == "tracking" || result.tracker_state == "temp_lost";
   if (!tracker_locked) {
-    result.command.has_target = false;
-    result.command.fire = false;
-    result.command.yaw_deg = 0.0;
-    result.command.pitch_deg = 0.0;
+    result.legacy_command.has_target = false;
+    result.legacy_command.fire = false;
+    result.legacy_command.yaw_deg = 0.0;
+    result.legacy_command.pitch_deg = 0.0;
+    result.absolute_reference.reset();
     result.aim_valid = false;
     if (result.aim_block_reason == "ready" || result.aim_source == "reuse_last") {
       result.aim_block_reason = "tracker_" + result.tracker_state;
@@ -923,6 +693,218 @@ TrackResult AutoAimBridge::process_frame(
   prev_frame_timestamp_ = timestamp;
   has_gimbal_pose_ = false;
   return result;
+}
+
+protocol::AimPacketCommand AutoAimBridge::build_legacy_relative_command_for_selected(
+  const CandidateSelection & selected, const std::list<auto_aim::Armor> & armors,
+  const auto_aim::Target & target, std::chrono::steady_clock::time_point timestamp)
+{
+  protocol::AimPacketCommand command;
+  command.has_target = true;
+  command.armor_x = selected.center.x;
+  command.armor_y = selected.center.y;
+
+  const auto matched_detection_center = choose_detection_center_trusting(
+    armors, target.name, target.armor_type,
+    cv::Point2f(
+      static_cast<float>(selected.center.x), static_cast<float>(selected.center.y)));
+  const cv::Point command_center = matched_detection_center.value_or(selected.center);
+
+  cv::Point2f servo_center(
+    static_cast<float>(command_center.x), static_cast<float>(command_center.y));
+  bool pixel_lead_used = false;
+  const auto armor_xyza_list = target.armor_xyza_list();
+  if (
+    lead_pixel_enable_ && lead_enable_ && matched_detection_center.has_value() &&
+    selected.aim_point->armor_id >= 0 &&
+    selected.aim_point->armor_id < static_cast<int>(armor_xyza_list.size()))
+  {
+    const auto & tracked_xyza = armor_xyza_list[selected.aim_point->armor_id];
+    const auto tracked_polygon = solver_->reproject_armor_from_gimbal(
+      tracked_xyza.head(3), tracked_xyza[3], target.armor_type, target.name);
+    const auto tracked_center = polygon_center(tracked_polygon);
+    const float lead_x = static_cast<float>(selected.center.x - tracked_center.x);
+    const float lead_y = static_cast<float>(selected.center.y - tracked_center.y);
+    constexpr float kPixelLeadClampPx = 100.0F;
+    if (std::abs(lead_x) <= kPixelLeadClampPx && std::abs(lead_y) <= kPixelLeadClampPx) {
+      servo_center += cv::Point2f(lead_x, lead_y);
+      pixel_lead_used = true;
+    }
+  }
+
+  const auto look = solver_->pixel_to_look_rad(
+    static_cast<double>(servo_center.x), static_cast<double>(servo_center.y));
+  const auto look_pitch =
+    look.second + selected.aim_point->pitch_drop_rad - aim_pitch_offset_rad_;
+  const auto command_deg = auto_aim::look_to_relative_command_deg(
+    look.first + aim_yaw_offset_rad_, look_pitch);
+
+  constexpr double kPitchEcUpdatePeriodS = 0.017;
+  double pitch_frame_gain_scale = 1.0;
+  if (has_prev_frame_timestamp_) {
+    const double frame_dt_s = tools::delta_time(timestamp, prev_frame_timestamp_);
+    if (frame_dt_s > kPitchEcUpdatePeriodS) {
+      pitch_frame_gain_scale = kPitchEcUpdatePeriodS / frame_dt_s;
+    }
+  }
+
+  if (pulse_modulation_enable_) {
+    const Eigen::VectorXd & ekf_x = target.ekf_x();
+    const double rr = ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2];
+    const double omega_rad_s =
+      rr > 1e-6 ? (ekf_x[0] * ekf_x[3] - ekf_x[2] * ekf_x[1]) / rr : 0.0;
+    double lead_s = 0.0;
+    if (lead_enable_ && !pixel_lead_used) {
+      const double dt_now = std::clamp(
+        tools::delta_time(std::chrono::steady_clock::now(), timestamp), 0.0, 0.1);
+      lead_s = dt_now + lead_comm_exec_ms_ / 1000.0;
+      if (lead_include_fly_time_) {
+        lead_s += selected.aim_point->fly_time;
+      }
+    }
+    const double lead_yaw_deg =
+      std::clamp(omega_rad_s * lead_s * 180.0 / CV_PI, -4.0, 4.0);
+    double frame_dt_s = 0.022;
+    if (has_prev_frame_timestamp_) {
+      frame_dt_s =
+        std::clamp(tools::delta_time(timestamp, prev_frame_timestamp_), 0.005, 0.1);
+    }
+    const double yaw_step_deg = pulse_rate_on_yaw_dps_ * frame_dt_s;
+    const double pitch_step_deg = pulse_rate_on_pitch_dps_ * frame_dt_s;
+
+    const double yaw_delta_raw = command_deg.first + lead_yaw_deg;
+    yaw_delta_ema_ = 0.5 * yaw_delta_ema_ + 0.5 * yaw_delta_raw;
+    const double yaw_delta_deg = yaw_delta_ema_;
+    const double coast_full_deg =
+      pulse_rate_on_yaw_dps_ * (lead_comm_exec_ms_ + stop_coast_ms_) / 1000.0;
+    const double anticipation_deg = std::min(
+      stop_anticipation_cap_deg_,
+      stop_anticipation_scale_ * coast_full_deg * std::min(1.0, pulse_out_run_ / 6.0));
+    const double pulse_threshold_deg = yaw_step_deg * 0.5 + anticipation_deg;
+    const bool yaw_burst_idle = pulse_out_run_ == 0 && pulse_zero_run_ >= 2;
+    const double yaw_effective_threshold =
+      yaw_burst_idle ? std::max(pulse_threshold_deg, pulse_settle_band_yaw_deg_)
+                     : pulse_threshold_deg;
+    int want = 0;
+    if (yaw_delta_deg > yaw_effective_threshold) {
+      want = +1;
+    } else if (yaw_delta_deg < -yaw_effective_threshold) {
+      want = -1;
+    }
+    if (
+      want != 0 && pulse_last_on_sign_ != 0 && want != pulse_last_on_sign_ &&
+      pulse_zero_run_ < 3)
+    {
+      want = 0;
+    }
+    constexpr int kMaxYawPulseFrames = 2;
+    if (want != 0 && pulse_out_run_ >= kMaxYawPulseFrames) {
+      want = 0;
+    }
+    if (want == 0 && pulse_out_run_ == 1 && pulse_last_on_sign_ != 0) {
+      want = pulse_last_on_sign_;
+    }
+    if (want != 0 && pulse_zero_run_ == 1) {
+      want = 0;
+    }
+    if (want != 0) {
+      ++pulse_out_run_;
+      pulse_zero_run_ = 0;
+      pulse_last_on_sign_ = want;
+      const double yaw_error_beyond_stop =
+        std::max(0.0, std::abs(yaw_delta_deg) - yaw_effective_threshold);
+      const double yaw_command_magnitude = std::clamp(
+        pulse_cmd_on_yaw_deg_ + pulse_yaw_proportional_gain_ * yaw_error_beyond_stop,
+        pulse_cmd_on_yaw_deg_, pulse_cmd_max_yaw_deg_);
+      command.yaw_deg =
+        std::copysign(yaw_command_magnitude, static_cast<double>(want));
+    } else {
+      pulse_out_run_ = 0;
+      ++pulse_zero_run_;
+      command.yaw_deg = 0.0;
+    }
+
+    pitch_delta_ema_ = 0.5 * pitch_delta_ema_ + 0.5 * command_deg.second;
+    if (!pitch_pulse_mode_) {
+      const double pitch_error_magnitude = std::abs(pitch_delta_ema_);
+      if (pitch_error_magnitude <= pulse_settle_band_pitch_deg_) {
+        command.pitch_deg = 0.0;
+      } else {
+        command.pitch_deg = std::clamp(
+          pitch_delta_ema_ * pitch_continuous_gain_ * pitch_frame_gain_scale,
+          -pitch_continuous_max_deg_, pitch_continuous_max_deg_);
+      }
+    } else {
+      const double pitch_coast_full_deg =
+        pulse_rate_on_pitch_dps_ * (lead_comm_exec_ms_ + stop_coast_ms_) / 1000.0;
+      const double pitch_anticipation_deg = std::min(
+        stop_anticipation_cap_deg_,
+        stop_anticipation_scale_ * pitch_coast_full_deg *
+          std::min(1.0, pitch_pulse_out_run_ / 6.0));
+      const double pitch_threshold_deg = pitch_step_deg * 0.5 + pitch_anticipation_deg;
+      const bool pitch_burst_idle =
+        pitch_pulse_out_run_ == 0 && pitch_pulse_zero_run_ >= 2;
+      const double pitch_effective_threshold =
+        pitch_burst_idle
+          ? std::max(pitch_threshold_deg, pulse_settle_band_pitch_deg_)
+          : pitch_threshold_deg;
+      int want_pitch = 0;
+      if (pitch_delta_ema_ > pitch_effective_threshold) {
+        want_pitch = +1;
+      } else if (pitch_delta_ema_ < -pitch_effective_threshold) {
+        want_pitch = -1;
+      }
+      if (
+        want_pitch != 0 && pitch_pulse_last_on_sign_ != 0 &&
+        want_pitch != pitch_pulse_last_on_sign_ && pitch_pulse_zero_run_ < 3)
+      {
+        want_pitch = 0;
+      }
+      if (
+        want_pitch == 0 && pitch_pulse_out_run_ == 1 &&
+        pitch_pulse_last_on_sign_ != 0)
+      {
+        want_pitch = pitch_pulse_last_on_sign_;
+      }
+      if (want_pitch != 0 && pitch_pulse_zero_run_ == 1) {
+        want_pitch = 0;
+      }
+      if (want_pitch != 0) {
+        ++pitch_pulse_out_run_;
+        pitch_pulse_zero_run_ = 0;
+        pitch_pulse_last_on_sign_ = want_pitch;
+        command.pitch_deg =
+          want_pitch > 0 ? pulse_cmd_on_pitch_down_deg_ : -pulse_cmd_on_pitch_up_deg_;
+      } else {
+        pitch_pulse_out_run_ = 0;
+        ++pitch_pulse_zero_run_;
+        command.pitch_deg = 0.0;
+      }
+    }
+  } else {
+    constexpr double kPixelLookGain = 0.55;
+    command.yaw_deg =
+      command_deg.first * (relative_position_yaw_control_ ? 1.0 : kPixelLookGain);
+    command.pitch_deg = command_deg.second * kPixelLookGain;
+  }
+
+  constexpr double kPitchTargetMaxDeg = 31.0;
+  constexpr double kPitchTargetMinDeg = 10.0;
+  constexpr double kPitchBackoffDeg = 1.5;
+  if (gimbal_pitch_deg_ > kPitchTargetMaxDeg) {
+    command.pitch_deg =
+      std::min(command.pitch_deg, kPitchTargetMaxDeg - kPitchBackoffDeg - gimbal_pitch_deg_);
+  } else if (gimbal_pitch_deg_ < kPitchTargetMinDeg) {
+    command.pitch_deg =
+      std::max(command.pitch_deg, kPitchTargetMinDeg + kPitchBackoffDeg - gimbal_pitch_deg_);
+  } else {
+    command.pitch_deg = std::clamp(
+      command.pitch_deg, kPitchTargetMinDeg - gimbal_pitch_deg_,
+      kPitchTargetMaxDeg - gimbal_pitch_deg_);
+  }
+  command.armor_x = command_center.x;
+  command.armor_y = command_center.y;
+  return command;
 }
 
 double AutoAimBridge::adaptive_detection_gate_px(

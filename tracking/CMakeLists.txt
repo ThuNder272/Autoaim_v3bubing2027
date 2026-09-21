@@ -1,4 +1,5 @@
 add_library(sf2_tracking STATIC
+  absolute_aim_reference.cpp
   auto_aim_bridge.cpp
   bridge_config.cpp
   detection_adapter.cpp

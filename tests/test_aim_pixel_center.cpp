@@ -260,7 +260,7 @@ TEST(BridgeAimPixelCenter, LockedCommandLooksAtDetectedArmorCenter)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.command.has_target && result.aim_valid) {
+    if (result.legacy_command.has_target && result.aim_valid) {
       locked = std::move(result);
       break;
     }
@@ -283,10 +283,10 @@ TEST(BridgeAimPixelCenter, LockedCommandLooksAtDetectedArmorCenter)
   const double expected_pitch_deg =
     -(look.second + drop_rad) * 180.0 / CV_PI * kPixelLookGain;
 
-  EXPECT_NEAR(locked->command.yaw_deg, expected_yaw_deg, 0.05);
-  EXPECT_NEAR(locked->command.pitch_deg, expected_pitch_deg, 0.1);
-  EXPECT_NEAR(locked->command.armor_x, detection_center.x, 1.5);
-  EXPECT_NEAR(locked->command.armor_y, detection_center.y, 1.5);
+  EXPECT_NEAR(locked->legacy_command.yaw_deg, expected_yaw_deg, 0.05);
+  EXPECT_NEAR(locked->legacy_command.pitch_deg, expected_pitch_deg, 0.1);
+  EXPECT_NEAR(locked->legacy_command.armor_x, detection_center.x, 1.5);
+  EXPECT_NEAR(locked->legacy_command.armor_y, detection_center.y, 1.5);
 }
 
 // pitch_offset_deg 必须作用在像素闭环的伺服平衡点上:正=压低枪口。
@@ -323,7 +323,7 @@ TEST(BridgeAimPixelCenter, PositivePitchOffsetLowersAimCommand)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.command.has_target && result.aim_valid) {
+    if (result.legacy_command.has_target && result.aim_valid) {
       locked = std::move(result);
       break;
     }
@@ -344,11 +344,12 @@ TEST(BridgeAimPixelCenter, PositivePitchOffsetLowersAimCommand)
   const double expected_pitch_deg =
     -(look.second + drop_rad - offset_rad) * 180.0 / CV_PI * kPixelLookGain;
 
-  EXPECT_NEAR(locked->command.pitch_deg, expected_pitch_deg, 0.1);
+  EXPECT_NEAR(locked->legacy_command.pitch_deg, expected_pitch_deg, 0.1);
   // 相对零偏置参照:指令应高出一截(gain 倍的单帧体现,平衡点平移全量 1.5°)
   const double zero_bias_deg = -(look.second + drop_rad) * 180.0 / CV_PI * kPixelLookGain;
-  EXPECT_GT(locked->command.pitch_deg, zero_bias_deg);
-  EXPECT_NEAR(locked->command.pitch_deg - zero_bias_deg, 1.5 * kPixelLookGain, 0.05);
+  EXPECT_GT(locked->legacy_command.pitch_deg, zero_bias_deg);
+  EXPECT_NEAR(
+    locked->legacy_command.pitch_deg - zero_bias_deg, 1.5 * kPixelLookGain, 0.05);
 }
 
 // pitch 脉冲模式(aim.pulse_modulation_enable=true)必须发 ±pulse 幅的定幅脉冲:
@@ -387,11 +388,11 @@ TEST(BridgeAimPixelCenter, PulseModePitchCommandsAreFixedMagnitude)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (!result.command.has_target || !result.aim_valid) {
+    if (!result.legacy_command.has_target || !result.aim_valid) {
       continue;
     }
     ++locked_frames;
-    const double pitch = result.command.pitch_deg;
+    const double pitch = result.legacy_command.pitch_deg;
     if (std::abs(pitch) > 1e-9) {
       // 定幅脉冲:非零即 ±3.0(允许浮点误差),不允许连续比例中间值
       EXPECT_NEAR(std::abs(pitch), 3.0, 0.01) << "pitch command " << pitch << " is not a fixed pulse";
@@ -433,8 +434,8 @@ TEST(BridgeAimPixelCenter, YawDeadzoneCompensationPreservesErrorMagnitude)
       bridge.set_gimbal_euler_deg(0.0, 20.0);
       const auto result = bridge.process_frame(
         frame, detections, t0 + std::chrono::milliseconds(i * 10), 23.0);
-      if (result.command.has_target && result.aim_valid) {
-        peak_yaw = std::max(peak_yaw, std::abs(result.command.yaw_deg));
+      if (result.legacy_command.has_target && result.aim_valid) {
+        peak_yaw = std::max(peak_yaw, std::abs(result.legacy_command.yaw_deg));
         locked = true;
       }
     }
@@ -481,8 +482,8 @@ TEST(BridgeAimPixelCenter, ContinuousPitchUsesProportionalCorrectionWithoutBreak
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     const auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 10), 23.0);
-    if (result.command.has_target && result.aim_valid) {
-      pitch = result.command.pitch_deg;
+    if (result.legacy_command.has_target && result.aim_valid) {
+      pitch = result.legacy_command.pitch_deg;
       locked = true;
     }
   }
@@ -522,8 +523,8 @@ TEST(BridgeAimPixelCenter, PersistentYawErrorUsesBoundedBursts)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     const auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 20), 23.0);
-    if (result.command.has_target && result.aim_valid) {
-      yaw_commands.push_back(result.command.yaw_deg);
+    if (result.legacy_command.has_target && result.aim_valid) {
+      yaw_commands.push_back(result.legacy_command.yaw_deg);
     }
   }
 
@@ -580,7 +581,7 @@ TEST(BridgeAimPixelCenter, PositiveYawOffsetAimsLeft)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.command.has_target && result.aim_valid) {
+    if (result.legacy_command.has_target && result.aim_valid) {
       locked = std::move(result);
       break;
     }
@@ -595,10 +596,11 @@ TEST(BridgeAimPixelCenter, PositiveYawOffsetAimsLeft)
   const double expected_yaw_deg =
     (look.first + offset_rad) * 180.0 / CV_PI * kPixelLookGain;
 
-  EXPECT_NEAR(locked->command.yaw_deg, expected_yaw_deg, 0.05);
+  EXPECT_NEAR(locked->legacy_command.yaw_deg, expected_yaw_deg, 0.05);
   const double zero_bias_deg = look.first * 180.0 / CV_PI * kPixelLookGain;
-  EXPECT_GT(locked->command.yaw_deg, zero_bias_deg);
-  EXPECT_NEAR(locked->command.yaw_deg - zero_bias_deg, 1.0 * kPixelLookGain, 0.05);
+  EXPECT_GT(locked->legacy_command.yaw_deg, zero_bias_deg);
+  EXPECT_NEAR(
+    locked->legacy_command.yaw_deg - zero_bias_deg, 1.0 * kPixelLookGain, 0.05);
 }
 
 TEST(BridgeAimPixelCenter, RelativePositionSendsFullCameraYawAngle)
@@ -633,7 +635,7 @@ TEST(BridgeAimPixelCenter, RelativePositionSendsFullCameraYawAngle)
     bridge.set_gimbal_euler_deg(0.0, 20.0);
     auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.command.has_target && result.aim_valid) {
+    if (result.legacy_command.has_target && result.aim_valid) {
       locked = std::move(result);
       break;
     }
@@ -642,5 +644,5 @@ TEST(BridgeAimPixelCenter, RelativePositionSendsFullCameraYawAngle)
 
   const auto look = probe_solver.pixel_to_look_rad(armor.center.x, armor.center.y);
   const double expected_yaw_deg = look.first * 180.0 / CV_PI + 1.0;
-  EXPECT_NEAR(locked->command.yaw_deg, expected_yaw_deg, 0.05);
+  EXPECT_NEAR(locked->legacy_command.yaw_deg, expected_yaw_deg, 0.05);
 }

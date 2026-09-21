@@ -2,18 +2,22 @@
 #define SF2_CPP__TRACKING__AUTO_AIM_BRIDGE_HPP
 
 #include <chrono>
+#include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <opencv2/core.hpp>
 
 #include "protocol/armor_packet.hpp"
+#include "protocol/gimbal_v3.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/armor.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
+#include "tracking/bridge_config.hpp"
 #include "vision/detection_types.hpp"
 
 namespace sf2
@@ -23,7 +27,8 @@ namespace tracking
 
 struct TrackResult
 {
-  protocol::AimPacketCommand command;
+  protocol::AimPacketCommand legacy_command;
+  std::optional<protocol::GimbalReference> absolute_reference;
   std::list<auto_aim::Armor> armors;
   std::list<auto_aim::Target> targets;
   std::vector<std::vector<cv::Point2f>> tracked_polygons;
@@ -83,6 +88,8 @@ public:
   void set_gimbal_rotation(const Eigen::Matrix3d & rotation);
   void set_gimbal_euler_deg(double yaw_deg, double pitch_deg);
   void set_command_euler_deg(double yaw_deg, double pitch_deg);
+  void set_absolute_reference_context(
+    std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request);
 
   TrackResult process_frame(
     const cv::Mat & frame, const std::vector<vision::Detection2D> & detections,
@@ -90,10 +97,30 @@ public:
     bool catch_up_to_wall_clock = true);
 
 private:
+  struct CandidateSelection
+  {
+    const auto_aim::AimPoint * aim_point = nullptr;
+    std::vector<cv::Point2f> polygon;
+    cv::Point center {};
+    double distance = 0.0;
+    double delta_fallback = 0.0;
+    double delta_previous = 0.0;
+    double score = 0.0;
+    bool raw_preview = false;
+  };
+
+  protocol::AimPacketCommand build_legacy_relative_command_for_selected(
+    const CandidateSelection & selected, const std::list<auto_aim::Armor> & armors,
+    const auto_aim::Target & target, std::chrono::steady_clock::time_point timestamp);
+
   std::string flattened_config_path_;
   std::unique_ptr<auto_aim::Solver> solver_;
   std::unique_ptr<auto_aim::Tracker> tracker_;
   std::unique_ptr<auto_aim::Aimer> aimer_;
+  config::SerialProtocol protocol_ = config::SerialProtocol::legacy_relative_v1;
+  std::uint16_t pose_epoch_ = 0;
+  std::uint32_t reference_time_ec_us_ = 0;
+  bool fire_request_ = false;
   bool use_detector_corners_ = true;
   double bbox_shrink_ = 1.0;
   double aim_detection_delta_base_px_ = 140.0;

@@ -114,7 +114,7 @@ TEST(BridgePoseLifecycle, SecondFrameWithoutPoseDoesNotSendAim)
     bridge.set_gimbal_euler_deg(0.0, 0.0);
     const auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.command.has_target && result.aim_valid) {
+    if (result.legacy_command.has_target && result.aim_valid) {
       saw_posed_aim = true;
       break;
     }
@@ -123,7 +123,7 @@ TEST(BridgePoseLifecycle, SecondFrameWithoutPoseDoesNotSendAim)
 
   const auto without_pose = bridge.process_frame(
     frame, detections, t0 + 50ms, 23.0);
-  EXPECT_FALSE(without_pose.command.has_target);
+  EXPECT_FALSE(without_pose.legacy_command.has_target);
   EXPECT_FALSE(without_pose.aim_valid);
   EXPECT_EQ(without_pose.aim_block_reason, "no_gimbal_pose");
 }

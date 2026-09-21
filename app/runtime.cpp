@@ -157,11 +157,11 @@ int Runtime::run()
     const auto track_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - track_start).count();
 
-    protocol::AimPacketCommand packet_command = track_result.command;
+    protocol::AimPacketCommand packet_command = track_result.legacy_command;
     DebugFrameState debug_state {};
     debug_state.frame_id = frame_index_;
     debug_state.detection_count = static_cast<int>(detections.size());
-    debug_state.status = track_result.command.has_target ? "TRACKING" : "NO_TARGET";
+    debug_state.status = track_result.legacy_command.has_target ? "TRACKING" : "NO_TARGET";
     debug_state.source = "AUTO_AIM";
     debug_state.tracker_state = track_result.tracker_state;
     debug_state.tracked_target_count = static_cast<int>(track_result.targets.size());
