@@ -1,6 +1,8 @@
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pty.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <array>
@@ -91,6 +93,53 @@ std::int32_t modular_delta(std::uint32_t later, std::uint32_t earlier)
 {
   return static_cast<std::int32_t>(later - earlier);
 }
+
+std::size_t fill_pty_output(int slave_fd)
+{
+  const auto flags = ::fcntl(slave_fd, F_GETFL, 0);
+  if (flags < 0 || ::fcntl(slave_fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    throw std::runtime_error("failed to make PTY slave non-blocking");
+  }
+  std::array<std::uint8_t, 1024> filler{};
+  std::size_t filled = 0;
+  while (true) {
+    const auto written = ::write(slave_fd, filler.data(), filler.size());
+    if (written > 0) {
+      filled += static_cast<std::size_t>(written);
+      continue;
+    }
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return filled;
+    }
+    throw std::runtime_error("failed while filling PTY output queue");
+  }
+}
+
+void do_nothing_signal_handler(int) {}
+
+class SignalHandlerGuard
+{
+public:
+  explicit SignalHandlerGuard(int signal) : signal_(signal)
+  {
+    struct sigaction action{};
+    action.sa_handler = do_nothing_signal_handler;
+    ::sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (::sigaction(signal_, &action, &previous_) != 0) {
+      throw std::runtime_error("failed to install test signal handler");
+    }
+  }
+
+  ~SignalHandlerGuard() { ::sigaction(signal_, &previous_, nullptr); }
+
+  SignalHandlerGuard(const SignalHandlerGuard &) = delete;
+  SignalHandlerGuard & operator=(const SignalHandlerGuard &) = delete;
+
+private:
+  int signal_;
+  struct sigaction previous_{};
+};
 
 bool synchronize_link(
   int master_fd, sf2::io::GimbalV3Link & link, std::int32_t ec_offset_us = 1000)
@@ -193,7 +242,7 @@ TEST_F(GimbalV3LinkPtyTest, TransmitsReferenceThenInterpolatesSynchronizedState)
     fake_ec_ok.store(true);
   });
   ASSERT_TRUE(wait_until([&] { return link_->clock_sync_valid(); }));
-  ASSERT_TRUE(wait_until([&] { return link_->latest_state().has_value(); }));
+  ASSERT_TRUE(wait_until([&] { return link_->pose_at(image_time).has_value(); }));
   const auto pose = link_->pose_at(image_time);
   fake_ec.join();
   ASSERT_TRUE(fake_ec_ok.load());
@@ -489,22 +538,7 @@ TEST_F(GimbalV3LinkPtyTest, FailedWriteDoesNotAdvanceReferenceLogOrSequence)
 
 TEST_F(GimbalV3LinkPtyTest, CompletesNonBlockingWriteAfterPtyBackpressureClears)
 {
-  const auto flags = ::fcntl(slave_fd_, F_GETFL, 0);
-  ASSERT_GE(flags, 0);
-  ASSERT_EQ(::fcntl(slave_fd_, F_SETFL, flags | O_NONBLOCK), 0);
-  std::array<std::uint8_t, 1024> filler{};
-  std::size_t filled = 0;
-  while (true) {
-    const auto written = ::write(slave_fd_, filler.data(), filler.size());
-    if (written > 0) {
-      filled += static_cast<std::size_t>(written);
-      continue;
-    }
-    ASSERT_EQ(written, -1);
-    ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
-    break;
-  }
-  ASSERT_GT(filled, 0u);
+  ASSERT_GT(fill_pty_output(slave_fd_), 0u);
 
   std::optional<gimbal_v3_frame_t> received;
   std::thread drain([&] {
@@ -519,8 +553,65 @@ TEST_F(GimbalV3LinkPtyTest, CompletesNonBlockingWriteAfterPtyBackpressureClears)
   ASSERT_TRUE(sent);
   ASSERT_TRUE(received.has_value());
   EXPECT_EQ(received->message_type, GIMBAL_V3_MSG_REFERENCE);
+  EXPECT_FALSE(link_->send(reference, vision_now_us()));
   EXPECT_EQ(link_->counters().reference_frames, 1u);
+  EXPECT_EQ(link_->counters().rate_limited_references, 1u);
   EXPECT_EQ(link_->counters().write_errors, 0u);
+}
+
+TEST_F(GimbalV3LinkPtyTest, RetriesPollInterruptedBySignalAndCompletesWrite)
+{
+  ASSERT_GT(fill_pty_output(slave_fd_), 0u);
+  SignalHandlerGuard signal_handler(SIGUSR1);
+  const auto sending_thread = ::pthread_self();
+  std::atomic<int> signal_result{-1};
+  std::optional<gimbal_v3_frame_t> received;
+  std::jthread interrupt_and_drain([&] {
+    std::this_thread::sleep_for(10ms);
+    signal_result.store(::pthread_kill(sending_thread, SIGUSR1));
+    std::this_thread::sleep_for(10ms);
+    received = read_frame(master_fd_);
+  });
+
+  sf2::protocol::GimbalReference reference;
+  reference.control_enable = true;
+  const auto sent = link_->send(reference, vision_now_us());
+  interrupt_and_drain.join();
+
+  ASSERT_EQ(signal_result.load(), 0);
+  ASSERT_TRUE(sent);
+  ASSERT_TRUE(received.has_value());
+  EXPECT_EQ(received->message_type, GIMBAL_V3_MSG_REFERENCE);
+  EXPECT_EQ(link_->counters().write_errors, 0u);
+}
+
+TEST_F(GimbalV3LinkPtyTest, RepeatedPollInterruptionsDoNotExtendWriteDeadline)
+{
+  ASSERT_GT(fill_pty_output(slave_fd_), 0u);
+  SignalHandlerGuard signal_handler(SIGUSR1);
+  const auto sending_thread = ::pthread_self();
+  std::atomic<bool> stop_signals{false};
+  std::jthread interrupter([&] {
+    while (!stop_signals.load()) {
+      std::this_thread::sleep_for(2ms);
+      ::pthread_kill(sending_thread, SIGUSR1);
+    }
+  });
+
+  sf2::protocol::GimbalReference reference;
+  reference.control_enable = true;
+  const auto started = std::chrono::steady_clock::now();
+  const auto sent = link_->send(reference, vision_now_us());
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  stop_signals.store(true);
+  interrupter.join();
+  ::close(master_fd_);
+  master_fd_ = -1;
+
+  EXPECT_FALSE(sent);
+  EXPECT_GE(elapsed, 70ms);
+  EXPECT_LT(elapsed, 250ms);
+  EXPECT_EQ(link_->counters().write_errors, 1u);
 }
 
 TEST(GimbalV3LinkResourceTest, ClosesOwnedDeviceFdOnDestruction)

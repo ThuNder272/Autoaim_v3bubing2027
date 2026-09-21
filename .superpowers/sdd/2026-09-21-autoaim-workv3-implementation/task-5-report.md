@@ -216,3 +216,117 @@ No v2 or firmware files were changed.
   owner must destroy and recreate the link after a device disconnect.
 - Hardware UART timing and disconnect behavior still require later bench/live acceptance tasks;
   this task intentionally verifies the POSIX transport boundary with PTYs.
+
+## Fix round 1/5
+
+### Important findings addressed
+
+1. Reference rate limiting now samples `steady_clock` only after acquiring the TX mutex and updates
+   `last_reference_tx_` at the successful full-write completion time. A write delayed by PTY
+   backpressure can no longer make the next immediate call appear more than 10 ms old.
+2. `write_full_locked()` now uses one absolute 100 ms deadline for the complete write operation.
+   Every write retry checks that deadline. The `poll(POLLOUT)` loop recomputes a ceiling-rounded
+   remaining timeout against the same deadline after every `EINTR`, retries interrupted polls,
+   and rejects `POLLERR`, `POLLHUP`, and `POLLNVAL` before attempting another write.
+
+No production-only cleanup, signal, or syscall-injection API was added. EINTR is exercised at the
+real POSIX boundary by filling a PTY output queue and directing a non-restarting signal specifically
+to the thread blocked inside `send()`.
+
+### TDD RED: completion-relative rate limit
+
+The existing real-PTY backpressure test was first extended to send again immediately after the
+blocked first frame completed. Before the production change:
+
+```text
+GimbalV3LinkPtyTest.CompletesNonBlockingWriteAfterPtyBackpressureClears
+Value of: link_->send(reference, vision_now_us())
+  Actual: true
+Expected: false
+reference_frames: 2, expected 1
+rate_limited_references: 0, expected 1
+```
+
+After moving the check under the TX lock and storing the full-write completion timestamp, the same
+focused test passed in 30 ms.
+
+### TDD RED: poll EINTR recovery and bounded deadline
+
+Two tests were added before changing `write_full_locked()`:
+
+```text
+GimbalV3LinkPtyTest.RetriesPollInterruptedBySignalAndCompletesWrite
+Value of: sent
+  Actual: false
+Expected: true
+
+GimbalV3LinkPtyTest.RepeatedPollInterruptionsDoNotExtendWriteDeadline
+Expected: elapsed >= 70ms
+Actual: 2316422ns
+```
+
+The first test sends one `SIGUSR1`, then drains the PTY and requires the reference frame to complete.
+The second sends `SIGUSR1` every 2 ms without draining and requires failure near the original 100 ms
+deadline rather than either immediate failure or unbounded retries.
+
+After the fix:
+
+```text
+[ RUN      ] GimbalV3LinkPtyTest.RetriesPollInterruptedBySignalAndCompletesWrite
+[       OK ] ... (30 ms)
+[ RUN      ] GimbalV3LinkPtyTest.RepeatedPollInterruptionsDoNotExtendWriteDeadline
+[       OK ] ... (101 ms)
+[  PASSED  ] 2 tests.
+```
+
+### Fix-round GREEN verification
+
+```text
+$ cmake --build build-v3 --target test_gimbal_v3_link_pty -j2
+[100%] Built target test_gimbal_v3_link_pty
+
+$ ./build-v3/tests/test_gimbal_v3_link_pty --gtest_color=no
+[==========] Running 16 tests from 2 test suites.
+[  PASSED  ] 16 tests.
+
+$ ctest --test-dir build-v3 -R 'gimbal_v3|uart' --output-on-failure
+100% tests passed, 0 tests failed out of 9
+Total Test time (real) = 4.87 sec
+```
+
+The previously recorded all-target GDAL/netCDF/libcurl ABI concern is unchanged.
+
+### Final-verification race corrected
+
+The first commit-gate CTest run exposed an existing weak wait condition in the end-to-end test:
+
+```text
+test_gimbal_v3_link_pty: 15/16 passed
+TransmitsReferenceThenInterpolatesSynchronizedState:
+Value of: pose.has_value()
+  Actual: false
+Expected: true
+CTest: 8/9 passed
+```
+
+The test waited only for `latest_state()`, which becomes true after the first state frame, then
+queried interpolation before the second bracketing frame was necessarily processed. The wait now
+observes the actual completion condition, `pose_at(image_time).has_value()`. This is separate from
+the deferred coalesced-tail helper and non-identity SLERP review minors; neither deferred item was
+changed in this fix round.
+
+Fresh evidence after the condition-based wait change:
+
+```text
+$ ./build-v3/tests/test_gimbal_v3_link_pty \
+    --gtest_filter=GimbalV3LinkPtyTest.TransmitsReferenceThenInterpolatesSynchronizedState \
+    --gtest_repeat=10 --gtest_color=no
+[  PASSED  ] 1 test.  # each of 10 iterations
+
+$ ./build-v3/tests/test_gimbal_v3_link_pty --gtest_color=no
+[  PASSED  ] 16 tests.
+
+$ ctest --test-dir build-v3 -R 'gimbal_v3|uart' --output-on-failure
+100% tests passed, 0 tests failed out of 9
+Total Test time (real) = 4.87 sec
+```

@@ -132,7 +132,15 @@ bool GimbalV3Link::write_full_locked(
 {
   std::size_t offset = 0;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  const auto fail = [&](int error) {
+    record_error(
+      std::string("V3 ") + purpose + " write failed: " + std::strerror(error), true);
+    return false;
+  };
   while (offset < bytes.size()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return fail(ETIMEDOUT);
+    }
     const auto written = ::write(fd_, bytes.data() + offset, bytes.size() - offset);
     if (written > 0) {
       offset += static_cast<std::size_t>(written);
@@ -141,17 +149,37 @@ bool GimbalV3Link::write_full_locked(
     if (written < 0 && errno == EINTR) {
       continue;
     }
-    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now()).count();
+    if (written == 0) {
+      return fail(EIO);
+    }
+    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      return fail(errno);
+    }
+
+    while (true) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return fail(ETIMEDOUT);
+      }
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
       pollfd descriptor{fd_, POLLOUT, 0};
-      if (remaining > 0 && ::poll(&descriptor, 1, static_cast<int>(remaining)) > 0) {
+      const auto polled = ::poll(&descriptor, 1, static_cast<int>(remaining));
+      if (polled > 0) {
+        if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+          return fail(EIO);
+        }
+        if ((descriptor.revents & POLLOUT) != 0) {
+          break;
+        }
         continue;
       }
+      if (polled == 0) {
+        return fail(ETIMEDOUT);
+      }
+      if (errno != EINTR) {
+        return fail(errno);
+      }
     }
-    record_error(
-      std::string("V3 ") + purpose + " write failed: " + std::strerror(errno), true);
-    return false;
   }
 
   std::lock_guard<std::mutex> lock(counters_mutex_);
@@ -162,8 +190,8 @@ bool GimbalV3Link::write_full_locked(
 bool GimbalV3Link::send(
   protocol::GimbalReference reference, std::uint32_t vision_time_us)
 {
-  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+  const auto now = std::chrono::steady_clock::now();
   if (last_reference_tx_ != std::chrono::steady_clock::time_point::min() &&
       now - last_reference_tx_ < kReferenceInterval)
   {
@@ -187,7 +215,7 @@ bool GimbalV3Link::send(
   }
 
   const auto sent_sequence = reference_sequence_++;
-  last_reference_tx_ = now;
+  last_reference_tx_ = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(counters_mutex_);
   ++counters_.reference_frames;
   counters_.last_reference_sequence = sent_sequence;
