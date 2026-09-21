@@ -106,3 +106,4 @@
   - EC baseline cross-build passed and produced ELF/HEX/BIN. Visual configuration passed, while the inherited host GDAL/netCDF versus Conda libcurl ABI mismatch prevented the full visual link; 6 already-built tests passed and 13 were not runnable.
   - Completed and reviewed Task 2: shared pure-C v3 wire codec, CRC, all five fixed message layouts, and independent golden vectors.
   - Task 2 fix review required C11 enforcement plus independent fixed vectors and malformed-frame coverage; fix `a716e08` addressed all findings and focused CTest passed 1/1.
+  - Completed and reviewed Task 3 at `6b2bcf9`: bounded allocation-free stream parsing, overlap resynchronization, error counters, and modular 16-bit sequence ordering.
