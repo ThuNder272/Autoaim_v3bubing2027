@@ -29,6 +29,45 @@ void update_crc(std::array<uint8_t, N>* frame)
   (*frame)[N - 3] = static_cast<uint8_t>(crc >> 8);
 }
 
+const std::array<uint8_t, GIMBAL_V3_STATE_FRAME_SIZE>& state_golden_vector()
+{
+  static const std::array<uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> vector{
+    0xA5,0x5A,0x03,0x81,0x2C,0x00,0x57,0x13,0x88,0x77,0x66,0x55,
+    0x34,0x12,0x02,0x00,0x55,0x0A,0x89,0x67,0xDE,0xBC,0x00,0x00,
+    0x40,0x30,0x20,0x10,0x00,0xC0,0x00,0x40,0xFF,0xFF,0x01,0x00,
+    0x04,0x03,0x02,0x01,0xB0,0x3C,0xFF,0xFF,0xA0,0x86,0x01,0x00,
+    0x60,0x79,0xFE,0xFF,0x22,0x11,0x44,0x33,0x11,0xA8,0x0D,0x0A};
+  return vector;
+}
+
+const std::array<uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE>& telemetry_golden_vector()
+{
+  static const std::array<uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE> vector{
+    0xA5,0x5A,0x03,0x82,0x2C,0x00,0x68,0x24,0x0D,0x0C,0x0B,0x0A,
+    0x04,0x03,0x02,0x01,0xFE,0xFF,0xFF,0xFF,0xA0,0x86,0x01,0x00,
+    0x60,0x79,0xFE,0xFF,0x00,0x00,0x00,0x80,0xFF,0xFF,0xFF,0x7F,
+    0x18,0xFC,0xE8,0x03,0x55,0xAA,0x2E,0xFB,0x22,0x11,0x44,0x33,
+    0x66,0x55,0x88,0x77,0xAA,0x99,0xCC,0xBB,0x09,0x19,0x0D,0x0A};
+  return vector;
+}
+
+const std::array<uint8_t, GIMBAL_V3_SYNC_REQUEST_FRAME_SIZE>& sync_request_golden_vector()
+{
+  static const std::array<uint8_t, GIMBAL_V3_SYNC_REQUEST_FRAME_SIZE> vector{
+    0xA5,0x5A,0x03,0x02,0x08,0x00,0xFF,0xFF,0x44,0x33,0x22,0x11,
+    0xEF,0xBE,0x00,0x00,0x04,0x03,0x02,0x01,0x64,0x58,0x0D,0x0A};
+  return vector;
+}
+
+const std::array<uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE>& sync_response_golden_vector()
+{
+  static const std::array<uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE> vector{
+    0xA5,0x5A,0x03,0x83,0x10,0x00,0xEF,0xCD,0x04,0x03,0x02,0x01,
+    0x0B,0x0A,0x00,0x00,0x44,0x33,0x22,0x11,0x88,0x77,0x66,0x55,
+    0xCC,0xBB,0xAA,0x99,0x3F,0xC9,0x0D,0x0A};
+  return vector;
+}
+
 }  // namespace
 
 TEST(GimbalV3Wire, HasApprovedFixedFrameSizesAndCrcCoverage)
@@ -171,6 +210,35 @@ TEST(GimbalV3Wire, StateRoundTripsWireLimitsAndRejectsInvalidEnumsReservedBits)
   EXPECT_EQ(gimbal_v3_encode_state(frame.data(), frame.size(), 0u, 1u, &invalid), 0u);
 }
 
+TEST(GimbalV3Wire, StateEncodesAndDecodesIndependentGoldenVector)
+{
+  const gimbal_v3_state_t value{
+    0x1234u, GIMBAL_V3_CONTROL_MODE_AUTO_TRACK, 0x0A55u, 0x6789u, 0xBCDEu, 0x10203040u,
+    -16384, 16384, -1, 1, 0x01020304, -50000, 100000, -100000, 0x1122u, 0x3344u};
+  std::array<uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> encoded{};
+  EXPECT_EQ(gimbal_v3_encode_state(encoded.data(), encoded.size(), 0x1357u, 0x55667788u, &value), encoded.size());
+  EXPECT_EQ(encoded, state_golden_vector());
+
+  gimbal_v3_state_t decoded{};
+  ASSERT_TRUE(gimbal_v3_decode_state(state_golden_vector().data(), state_golden_vector().size(), &decoded));
+  EXPECT_EQ(decoded.pose_epoch, value.pose_epoch);
+  EXPECT_EQ(decoded.control_mode, value.control_mode);
+  EXPECT_EQ(decoded.status_flags, value.status_flags);
+  EXPECT_EQ(decoded.last_command_sequence, value.last_command_sequence);
+  EXPECT_EQ(decoded.command_age_ms, value.command_age_ms);
+  EXPECT_EQ(decoded.echo_reference_time_ec_us, value.echo_reference_time_ec_us);
+  EXPECT_EQ(decoded.qw_q14, value.qw_q14);
+  EXPECT_EQ(decoded.qx_q14, value.qx_q14);
+  EXPECT_EQ(decoded.qy_q14, value.qy_q14);
+  EXPECT_EQ(decoded.qz_q14, value.qz_q14);
+  EXPECT_EQ(decoded.yaw_actual_urad, value.yaw_actual_urad);
+  EXPECT_EQ(decoded.pitch_actual_urad, value.pitch_actual_urad);
+  EXPECT_EQ(decoded.yaw_rate_actual_urad_s, value.yaw_rate_actual_urad_s);
+  EXPECT_EQ(decoded.pitch_rate_actual_urad_s, value.pitch_rate_actual_urad_s);
+  EXPECT_EQ(decoded.bullet_speed_mm_s, value.bullet_speed_mm_s);
+  EXPECT_EQ(decoded.bullet_count, value.bullet_count);
+}
+
 TEST(GimbalV3Wire, TelemetryRoundTripsRangeBoundariesAndRejectsOutOfRangeOutput)
 {
   const gimbal_v3_telemetry_t expected{
@@ -208,6 +276,36 @@ TEST(GimbalV3Wire, TelemetryRoundTripsRangeBoundariesAndRejectsOutOfRangeOutput)
   EXPECT_EQ(gimbal_v3_encode_telemetry(frame.data(), frame.size(), 1u, 2u, &invalid), 0u);
 }
 
+TEST(GimbalV3Wire, TelemetryEncodesAndDecodesIndependentGoldenVector)
+{
+  const gimbal_v3_telemetry_t value{
+    0x01020304, -2, 100000, -100000, std::numeric_limits<int32_t>::min(),
+    std::numeric_limits<int32_t>::max(), -1000, 1000, 0xAA55u, -1234, 0x1122u,
+    0x3344u, 0x5566u, 0x7788u, 0x99AAu, 0xBBCCu};
+  std::array<uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE> encoded{};
+  EXPECT_EQ(gimbal_v3_encode_telemetry(encoded.data(), encoded.size(), 0x2468u, 0x0A0B0C0Du, &value), encoded.size());
+  EXPECT_EQ(encoded, telemetry_golden_vector());
+
+  gimbal_v3_telemetry_t decoded{};
+  ASSERT_TRUE(gimbal_v3_decode_telemetry(telemetry_golden_vector().data(), telemetry_golden_vector().size(), &decoded));
+  EXPECT_EQ(decoded.yaw_position_error_urad, value.yaw_position_error_urad);
+  EXPECT_EQ(decoded.pitch_position_error_urad, value.pitch_position_error_urad);
+  EXPECT_EQ(decoded.yaw_rate_reference_urad_s, value.yaw_rate_reference_urad_s);
+  EXPECT_EQ(decoded.pitch_rate_reference_urad_s, value.pitch_rate_reference_urad_s);
+  EXPECT_EQ(decoded.yaw_rate_error_urad_s, value.yaw_rate_error_urad_s);
+  EXPECT_EQ(decoded.pitch_rate_error_urad_s, value.pitch_rate_error_urad_s);
+  EXPECT_EQ(decoded.yaw_output_permille, value.yaw_output_permille);
+  EXPECT_EQ(decoded.pitch_output_permille, value.pitch_output_permille);
+  EXPECT_EQ(decoded.yaw_encoder, value.yaw_encoder);
+  EXPECT_EQ(decoded.pitch_motor_mdeg, value.pitch_motor_mdeg);
+  EXPECT_EQ(decoded.control_loop_dt_us, value.control_loop_dt_us);
+  EXPECT_EQ(decoded.control_loop_dt_max_us, value.control_loop_dt_max_us);
+  EXPECT_EQ(decoded.rx_crc_error_count, value.rx_crc_error_count);
+  EXPECT_EQ(decoded.rx_drop_count, value.rx_drop_count);
+  EXPECT_EQ(decoded.yaw_saturation_count, value.yaw_saturation_count);
+  EXPECT_EQ(decoded.pitch_saturation_count, value.pitch_saturation_count);
+}
+
 TEST(GimbalV3Wire, SyncMessagesRoundTripAndRejectReservedFields)
 {
   const gimbal_v3_sync_request_t request{0xFFFFu, 0xFFFFFFFFu};
@@ -231,4 +329,62 @@ TEST(GimbalV3Wire, SyncMessagesRoundTripAndRejectReservedFields)
   request_frame[14] = 1u;
   update_crc(&request_frame);
   EXPECT_FALSE(gimbal_v3_decode_sync_request(request_frame.data(), request_frame.size(), &decoded_request));
+}
+
+TEST(GimbalV3Wire, SyncMessagesEncodeAndDecodeIndependentGoldenVectors)
+{
+  const gimbal_v3_sync_request_t request{0xBEEFu, 0x01020304u};
+  std::array<uint8_t, GIMBAL_V3_SYNC_REQUEST_FRAME_SIZE> encoded_request{};
+  EXPECT_EQ(gimbal_v3_encode_sync_request(encoded_request.data(), encoded_request.size(), 0xFFFFu, 0x11223344u, &request), encoded_request.size());
+  EXPECT_EQ(encoded_request, sync_request_golden_vector());
+  gimbal_v3_sync_request_t decoded_request{};
+  ASSERT_TRUE(gimbal_v3_decode_sync_request(sync_request_golden_vector().data(), sync_request_golden_vector().size(), &decoded_request));
+  EXPECT_EQ(decoded_request.sync_id, request.sync_id);
+  EXPECT_EQ(decoded_request.t1_vision_us, request.t1_vision_us);
+
+  const gimbal_v3_sync_response_t response{0x0A0Bu, 0x11223344u, 0x55667788u, 0x99AABBCCu};
+  std::array<uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE> encoded_response{};
+  EXPECT_EQ(gimbal_v3_encode_sync_response(encoded_response.data(), encoded_response.size(), 0xCDEFu, 0x01020304u, &response), encoded_response.size());
+  EXPECT_EQ(encoded_response, sync_response_golden_vector());
+  gimbal_v3_sync_response_t decoded_response{};
+  ASSERT_TRUE(gimbal_v3_decode_sync_response(sync_response_golden_vector().data(), sync_response_golden_vector().size(), &decoded_response));
+  EXPECT_EQ(decoded_response.sync_id, response.sync_id);
+  EXPECT_EQ(decoded_response.t1_vision_us, response.t1_vision_us);
+  EXPECT_EQ(decoded_response.t2_ec_receive_us, response.t2_ec_receive_us);
+  EXPECT_EQ(decoded_response.t3_ec_send_us, response.t3_ec_send_us);
+}
+
+TEST(GimbalV3Wire, RejectsMalformedFramesAfterIndependentCrcRecomputation)
+{
+  gimbal_v3_state_t state{};
+  auto malformed_state = state_golden_vector();
+  malformed_state[14] = 4u;
+  update_crc(&malformed_state);
+  EXPECT_FALSE(gimbal_v3_decode_state(malformed_state.data(), malformed_state.size(), &state));
+  malformed_state = state_golden_vector();
+  malformed_state[15] = 1u;
+  update_crc(&malformed_state);
+  EXPECT_FALSE(gimbal_v3_decode_state(malformed_state.data(), malformed_state.size(), &state));
+  malformed_state = state_golden_vector();
+  malformed_state[22] = 1u;
+  update_crc(&malformed_state);
+  EXPECT_FALSE(gimbal_v3_decode_state(malformed_state.data(), malformed_state.size(), &state));
+
+  gimbal_v3_telemetry_t telemetry{};
+  auto malformed_telemetry = telemetry_golden_vector();
+  malformed_telemetry[36] = 0x17u;
+  malformed_telemetry[37] = 0xFCu;
+  update_crc(&malformed_telemetry);
+  EXPECT_FALSE(gimbal_v3_decode_telemetry(malformed_telemetry.data(), malformed_telemetry.size(), &telemetry));
+
+  gimbal_v3_sync_response_t response{};
+  auto malformed_response = sync_response_golden_vector();
+  malformed_response[14] = 1u;
+  update_crc(&malformed_response);
+  EXPECT_FALSE(gimbal_v3_decode_sync_response(malformed_response.data(), malformed_response.size(), &response));
+
+  malformed_state = state_golden_vector();
+  malformed_state[malformed_state.size() - 2u] = 0u;
+  update_crc(&malformed_state);
+  EXPECT_FALSE(gimbal_v3_decode_state(malformed_state.data(), malformed_state.size(), &state));
 }
