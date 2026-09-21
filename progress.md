@@ -110,3 +110,5 @@
   - Completed and reviewed Task 4 after one fix round: SI-domain C++ wrapper plus four-timestamp clock mapping with delayed-image support and a recent best-eight sample window.
   - Completed and reviewed Task 5 after recovering an interrupted implementer: real-PTY v3 serial link, state history/interpolation, clock sync, 100 Hz reference limiting, and EINTR/backpressure-safe writes.
   - Completed and reviewed Task 6: strict migration configuration, clean shadow-only v3 profile, and exhaustive real-YAML validation cases; runtime consumption remains explicitly scheduled for Task 9.
+  - Completed and independently reviewed Task 7: the Target EKF now supports one consistent selected frame, keeps legacy gimbal self-motion compensation as a rollback path, and skips state/covariance rotation in `aim_world`.
+  - Fresh Task 7 verification passed the full build and all 8 focused `aim_world_ekf`, `gimbal_frame_ekf`, association, sequential-update, and outpost regressions.
