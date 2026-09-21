@@ -1,0 +1,480 @@
+#include "io/gimbal_v3_link.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <poll.h>
+#include <span>
+#include <stdexcept>
+#include <termios.h>
+#include <unistd.h>
+
+#include "gimbal_v3_wire.h"
+
+namespace sf2
+{
+namespace io
+{
+namespace
+{
+
+constexpr auto kReferenceInterval = std::chrono::milliseconds(10);
+constexpr auto kInitialSyncInterval = std::chrono::milliseconds(100);
+constexpr auto kSteadySyncInterval = std::chrono::seconds(1);
+constexpr auto kStateFreshness = std::chrono::milliseconds(100);
+constexpr std::size_t kPendingSyncCapacity = 32;
+constexpr std::size_t kStateHistoryCapacity = 256;
+
+class ScopedFd
+{
+public:
+  explicit ScopedFd(int fd) : fd_(fd) {}
+
+  ~ScopedFd()
+  {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+
+  ScopedFd(const ScopedFd &) = delete;
+  ScopedFd & operator=(const ScopedFd &) = delete;
+
+  void release() { fd_ = -1; }
+
+private:
+  int fd_;
+};
+
+speed_t baud_constant(int baud)
+{
+  switch (baud) {
+    case 9600:
+      return B9600;
+    case 19200:
+      return B19200;
+    case 38400:
+      return B38400;
+    case 57600:
+      return B57600;
+    case 115200:
+      return B115200;
+    case 230400:
+      return B230400;
+    default:
+      throw std::invalid_argument("unsupported V3 serial baud: " + std::to_string(baud));
+  }
+}
+
+}  // namespace
+
+std::uint32_t GimbalV3Link::vision_now_us()
+{
+  return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::int64_t GimbalV3Link::modular_delta(std::uint32_t later, std::uint32_t earlier)
+{
+  const auto raw = later - earlier;
+  if (raw <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+    return static_cast<std::int64_t>(raw);
+  }
+  return static_cast<std::int64_t>(raw) - (INT64_C(1) << 32);
+}
+
+GimbalV3Link::GimbalV3Link(const std::string & device, int baud)
+{
+  const auto speed = baud_constant(baud);
+  fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+  if (fd_ < 0) {
+    throw std::runtime_error(
+      "failed to open V3 serial device " + device + ": " + std::strerror(errno));
+  }
+  ScopedFd construction_fd(fd_);
+
+  termios options{};
+  if (::tcgetattr(fd_, &options) != 0) {
+    const auto error = std::string(std::strerror(errno));
+    throw std::runtime_error("failed to read V3 serial settings: " + error);
+  }
+  ::cfmakeraw(&options);
+  ::cfsetispeed(&options, speed);
+  ::cfsetospeed(&options, speed);
+  if (::tcsetattr(fd_, TCSANOW, &options) != 0) {
+    const auto error = std::string(std::strerror(errno));
+    throw std::runtime_error("failed to configure V3 serial device: " + error);
+  }
+
+  gimbal_v3_parser_init(&parser_);
+  next_sync_ = std::chrono::steady_clock::now() + kInitialSyncInterval;
+  reader_ = std::thread(&GimbalV3Link::read_loop, this);
+  construction_fd.release();
+}
+
+GimbalV3Link::~GimbalV3Link()
+{
+  stop_.store(true);
+  if (reader_.joinable()) {
+    reader_.join();
+  }
+  if (fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+bool GimbalV3Link::write_full_locked(
+  const std::vector<std::uint8_t> & bytes, const char * purpose)
+{
+  std::size_t offset = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  while (offset < bytes.size()) {
+    const auto written = ::write(fd_, bytes.data() + offset, bytes.size() - offset);
+    if (written > 0) {
+      offset += static_cast<std::size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+      pollfd descriptor{fd_, POLLOUT, 0};
+      if (remaining > 0 && ::poll(&descriptor, 1, static_cast<int>(remaining)) > 0) {
+        continue;
+      }
+    }
+    record_error(
+      std::string("V3 ") + purpose + " write failed: " + std::strerror(errno), true);
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  counters_.tx_bytes += bytes.size();
+  return true;
+}
+
+bool GimbalV3Link::send(
+  protocol::GimbalReference reference, std::uint32_t vision_time_us)
+{
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+  if (last_reference_tx_ != std::chrono::steady_clock::time_point::min() &&
+      now - last_reference_tx_ < kReferenceInterval)
+  {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.rate_limited_references;
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    reference.time_sync_valid = clock_sync_.valid(vision_now_us());
+    reference.reference_time_ec_us = clock_sync_.vision_to_ec(vision_time_us).value_or(0u);
+  }
+  const auto bytes = protocol::encode_reference(reference, reference_sequence_, vision_now_us());
+  if (bytes.empty()) {
+    record_error("V3 reference encoding rejected values", true);
+    return false;
+  }
+  if (!write_full_locked(bytes, "reference")) {
+    return false;
+  }
+
+  const auto sent_sequence = reference_sequence_++;
+  last_reference_tx_ = now;
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  ++counters_.reference_frames;
+  counters_.last_reference_sequence = sent_sequence;
+  counters_.last_reference_bytes = bytes;
+  return true;
+}
+
+void GimbalV3Link::maybe_send_sync()
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next_sync_) {
+    return;
+  }
+
+  const auto t1 = vision_now_us();
+  std::uint16_t id;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    id = sync_id_++;
+  }
+  const auto bytes = protocol::encode_sync_request({id, t1}, sync_sequence_++, t1);
+  bool wrote;
+  {
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    wrote = write_full_locked(bytes, "sync request");
+  }
+  if (!wrote) {
+    next_sync_ = now + kInitialSyncInterval;
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    pending_syncs_.emplace_back(id, t1);
+    if (pending_syncs_.size() > kPendingSyncCapacity) {
+      pending_syncs_.pop_front();
+    }
+  }
+  const auto request_count = counters().sync_requests;
+  next_sync_ = now + (request_count < 9 ? kInitialSyncInterval : kSteadySyncInterval);
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  ++counters_.sync_requests;
+}
+
+void GimbalV3Link::read_loop()
+{
+  while (!stop_.load()) {
+    maybe_send_sync();
+    pollfd descriptor{fd_, POLLIN, 0};
+    const auto polled = ::poll(&descriptor, 1, 10);
+    if (polled < 0) {
+      if (errno != EINTR) {
+        record_error(std::string("V3 serial poll failed: ") + std::strerror(errno), false);
+      }
+      continue;
+    }
+    if (polled > 0 && (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      record_error("V3 serial device disconnected", false);
+      return;
+    }
+    if (polled == 0 || (descriptor.revents & POLLIN) == 0) {
+      continue;
+    }
+
+    std::array<std::uint8_t, 256> bytes{};
+    const auto count = ::read(fd_, bytes.data(), bytes.size());
+    if (count <= 0) {
+      if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        record_error(std::string("V3 serial read failed: ") + std::strerror(errno), false);
+      }
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lock(counters_mutex_);
+      counters_.rx_bytes += static_cast<std::size_t>(count);
+    }
+    for (ssize_t index = 0; index < count; ++index) {
+      gimbal_v3_frame_t frame{};
+      if (gimbal_v3_parser_feed_byte(
+          &parser_, bytes[static_cast<std::size_t>(index)], &frame))
+      {
+        process_frame(frame);
+      }
+    }
+    refresh_parser_counters();
+  }
+}
+
+void GimbalV3Link::process_frame(const gimbal_v3_frame_t & frame)
+{
+  const auto received_at = std::chrono::steady_clock::now();
+  if (frame.message_type == GIMBAL_V3_MSG_STATE) {
+    process_state(frame, received_at);
+  } else if (frame.message_type == GIMBAL_V3_MSG_TELEMETRY) {
+    process_telemetry(frame);
+  } else if (frame.message_type == GIMBAL_V3_MSG_SYNC_RESPONSE) {
+    process_sync_response(frame);
+  }
+}
+
+void GimbalV3Link::process_state(
+  const gimbal_v3_frame_t & frame, std::chrono::steady_clock::time_point received_at)
+{
+  const auto state = protocol::decode_state(
+    std::span<const std::uint8_t>(frame.bytes, frame.size));
+  if (!state) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_state_frames;
+    return;
+  }
+
+  std::lock_guard<std::mutex> state_lock(state_mutex_);
+  if (last_state_sequence_) {
+    if (frame.sequence == *last_state_sequence_) {
+      std::lock_guard<std::mutex> lock(counters_mutex_);
+      ++counters_.duplicate_state_frames;
+      return;
+    }
+    if (!gimbal_v3_sequence_is_newer(frame.sequence, *last_state_sequence_)) {
+      std::lock_guard<std::mutex> lock(counters_mutex_);
+      ++counters_.reordered_state_frames;
+      return;
+    }
+  }
+
+  std::optional<std::uint32_t> mapped;
+  {
+    std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+    if (clock_sync_.valid(vision_now_us())) {
+      mapped = static_cast<std::uint32_t>(
+        static_cast<std::int64_t>(frame.sender_time_us) -
+        static_cast<std::int64_t>(std::llround(clock_sync_.offset_us())));
+    }
+  }
+  if (!mapped) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_state_frames;
+    return;
+  }
+
+  last_state_sequence_ = frame.sequence;
+  latest_state_ = *state;
+  latest_state_received_ = received_at;
+  states_.push_back({*state, *mapped, received_at});
+  if (states_.size() > kStateHistoryCapacity) {
+    states_.pop_front();
+  }
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  ++counters_.state_frames;
+}
+
+void GimbalV3Link::process_telemetry(const gimbal_v3_frame_t & frame)
+{
+  const auto value = protocol::decode_control_telemetry(
+    std::span<const std::uint8_t>(frame.bytes, frame.size));
+  if (!value) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_telemetry_frames;
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    latest_telemetry_ = *value;
+  }
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  ++counters_.telemetry_frames;
+}
+
+void GimbalV3Link::process_sync_response(const gimbal_v3_frame_t & frame)
+{
+  const auto response = protocol::decode_sync_response(
+    std::span<const std::uint8_t>(frame.bytes, frame.size));
+  if (!response) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_sync_responses;
+    return;
+  }
+
+  const auto t4 = vision_now_us();
+  std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+  const auto pending = std::find_if(
+    pending_syncs_.begin(), pending_syncs_.end(), [&](const auto & item) {
+      return item.first == response->sync_id && item.second == response->t1_vision_us;
+    });
+  if (pending == pending_syncs_.end()) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_sync_responses;
+    return;
+  }
+  pending_syncs_.erase(pending);
+  clock_sync_.add_exchange(
+    response->t1_vision_us, response->t2_ec_receive_us, response->t3_ec_send_us, t4);
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  ++counters_.sync_responses;
+}
+
+std::optional<GimbalV3Pose> GimbalV3Link::pose_at(std::uint32_t query) const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (!latest_state_ ||
+      std::chrono::steady_clock::now() - latest_state_received_ >= kStateFreshness)
+  {
+    return std::nullopt;
+  }
+
+  for (std::size_t index = 1; index < states_.size(); ++index) {
+    const auto & before = states_[index - 1];
+    const auto & after = states_[index];
+    if (before.state.pose_epoch != after.state.pose_epoch) {
+      continue;
+    }
+    const auto total = modular_delta(after.vision_time_us, before.vision_time_us);
+    const auto elapsed = modular_delta(query, before.vision_time_us);
+    if (total <= 0 || elapsed < 0 || elapsed > total) {
+      continue;
+    }
+
+    const auto alpha = static_cast<double>(elapsed) / static_cast<double>(total);
+    GimbalV3Pose pose{
+      before.state.pose_epoch, query, before.state.attitude.slerp(alpha, after.state.attitude)};
+    const auto two_pi = 2.0 * std::acos(-1.0);
+    pose.yaw_rad = std::remainder(
+      before.state.yaw_rad +
+        std::remainder(after.state.yaw_rad - before.state.yaw_rad, two_pi) * alpha,
+      two_pi);
+    pose.pitch_down_rad = before.state.pitch_down_rad +
+      (after.state.pitch_down_rad - before.state.pitch_down_rad) * alpha;
+    pose.yaw_rate_rad_s = before.state.yaw_rate_rad_s +
+      (after.state.yaw_rate_rad_s - before.state.yaw_rate_rad_s) * alpha;
+    pose.pitch_down_rate_rad_s = before.state.pitch_down_rate_rad_s +
+      (after.state.pitch_down_rate_rad_s - before.state.pitch_down_rate_rad_s) * alpha;
+    pose.received_at = after.received_at;
+    return pose;
+  }
+  return std::nullopt;
+}
+
+std::optional<protocol::GimbalState> GimbalV3Link::latest_state() const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return latest_state_;
+}
+
+std::optional<protocol::ControlTelemetry> GimbalV3Link::latest_telemetry() const
+{
+  std::lock_guard<std::mutex> lock(telemetry_mutex_);
+  return latest_telemetry_;
+}
+
+bool GimbalV3Link::state_fresh() const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return latest_state_ &&
+         std::chrono::steady_clock::now() - latest_state_received_ < kStateFreshness;
+}
+
+bool GimbalV3Link::clock_sync_valid() const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  return clock_sync_.valid(vision_now_us());
+}
+
+GimbalV3LinkCounters GimbalV3Link::counters() const
+{
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  return counters_;
+}
+
+void GimbalV3Link::refresh_parser_counters()
+{
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  counters_.parser_crc_errors = parser_.crc_errors;
+  counters_.parser_length_errors = parser_.length_errors;
+  counters_.parser_version_errors = parser_.version_errors;
+  counters_.parser_tail_errors = parser_.tail_errors;
+}
+
+void GimbalV3Link::record_error(const std::string & error, bool write_error)
+{
+  std::lock_guard<std::mutex> lock(counters_mutex_);
+  counters_.last_error = error;
+  if (write_error) {
+    ++counters_.write_errors;
+  } else {
+    ++counters_.read_errors;
+  }
+}
+
+}  // namespace io
+}  // namespace sf2
