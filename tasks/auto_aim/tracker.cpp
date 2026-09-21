@@ -46,8 +46,10 @@ bool same_plate_geometry(const cv::Rect & lhs, const cv::Rect & rhs)
 }
 }  // namespace
 
-Tracker::Tracker(const std::string & config_path, Solver & solver)
+Tracker::Tracker(
+  const std::string & config_path, Solver & solver, TrackingFrame tracking_frame)
 : solver_{solver},
+  tracking_frame_(tracking_frame),
   detect_count_(0),
   temp_lost_count_(0),
   state_{"lost"},
@@ -251,7 +253,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
       target_ = Target(
         armor, t, radius, armor_num, P0_dig, outpost_config_, target_switch_hold_margin_rad_,
         target_switch_confirm_frames_, ekf_process_noise_xy_, ekf_process_noise_yaw_,
-        ekf_process_noise_z_);
+        ekf_process_noise_z_, tracking_frame_);
       last_selection_info_.confirmed_armor_id = target_.last_id;
       last_selection_info_.area_ratio = 1.0;
       last_selection_info_.score = 0.0;

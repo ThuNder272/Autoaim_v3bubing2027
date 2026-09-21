@@ -11,9 +11,12 @@
 #include "armor.hpp"
 #include "outpost_direction_estimator.hpp"
 #include "tools/extended_kalman_filter.hpp"
+#include "tracking/bridge_config.hpp"
 
 namespace auto_aim
 {
+
+using TrackingFrame = sf2::tracking::config::TrackingFrame;
 
 class Target
 {
@@ -48,11 +51,13 @@ public:
     const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
     Eigen::VectorXd P0_dig, const OutpostConfig & outpost_config,
     double switch_hold_margin = 0.18, int switch_confirm_frames = 2,
-    double process_noise_xy = 4.0, double process_noise_yaw = 8.0, double process_noise_z = 0.4);
+    double process_noise_xy = 4.0, double process_noise_yaw = 8.0, double process_noise_z = 0.4,
+    TrackingFrame tracking_frame = TrackingFrame::gimbal);
   Target(double x, double vyaw, double radius, double h);
 
   void predict(std::chrono::steady_clock::time_point t);
-  // 云台自运动补偿:predict 前先把状态从上一帧枪口系搬到当前枪口系。
+  // legacy gimbal 模式:predict 前先把状态从上一帧枪口系搬到当前枪口系;
+  // aim_world 模式忽略云台自运动,状态与协方差始终留在世界系。
   // gimbal_dR = R_gimbal2world(当前帧)^-1 * R_gimbal2world(上一帧),
   // gimbal_dpsi_rad 为同一旋转的偏航分量(编码器 yaw 差,wrap 到 ±π)。
   void predict(
@@ -96,11 +101,16 @@ private:
   double process_noise_xy_ = 4.0;
   double process_noise_yaw_ = 8.0;
   double process_noise_z_ = 0.4;
+  TrackingFrame tracking_frame_ = TrackingFrame::gimbal;
 
   bool is_switch_, is_converged_;
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
+
+  const Eigen::Vector3d & armor_xyz(const Armor & armor) const;
+  const Eigen::Vector3d & armor_ypd(const Armor & armor) const;
+  const Eigen::Vector3d & armor_ypr(const Armor & armor) const;
 
   void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
 

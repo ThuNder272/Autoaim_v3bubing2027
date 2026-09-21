@@ -38,7 +38,9 @@ public:
     int n_rejected_armors = 0;
   };
 
-  Tracker(const std::string & config_path, Solver & solver);
+  Tracker(
+    const std::string & config_path, Solver & solver,
+    TrackingFrame tracking_frame = TrackingFrame::gimbal);
 
   std::string state() const;
   const DebugSelectionInfo & last_selection_info() const;
@@ -50,6 +52,7 @@ public:
 
 private:
   Solver & solver_;
+  TrackingFrame tracking_frame_;
   Color enemy_color_;
   int min_detect_count_;
   int max_temp_lost_count_;

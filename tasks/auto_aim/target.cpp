@@ -14,7 +14,7 @@ Target::Target(
   const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
   Eigen::VectorXd P0_dig, const OutpostConfig & outpost_config, double switch_hold_margin,
   int switch_confirm_frames, double process_noise_xy, double process_noise_yaw,
-  double process_noise_z)
+  double process_noise_z, TrackingFrame tracking_frame)
 : name(armor.name),
   armor_type(armor.type),
   jumped(false),
@@ -31,14 +31,15 @@ Target::Target(
   process_noise_xy_(std::max(1e-3, process_noise_xy)),
   process_noise_yaw_(std::max(1e-3, process_noise_yaw)),
   process_noise_z_(std::max(1e-3, process_noise_z)),
+  tracking_frame_(tracking_frame),
   is_switch_(false),
   is_converged_(false),
   t_(t)
 {
   auto r = radius;
   priority = armor.priority;
-  const Eigen::VectorXd & xyz = armor.xyz_in_gimbal;
-  const Eigen::VectorXd & ypr = armor.ypr_in_gimbal;
+  const Eigen::Vector3d & xyz = armor_xyz(armor);
+  const Eigen::Vector3d & ypr = armor_ypr(armor);
 
   // 旋转中心的坐标
   auto center_x = xyz[0] + r * std::cos(ypr[0]);
@@ -85,6 +86,21 @@ Target::Target(double x, double vyaw, double radius, double h)
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
 }
 
+const Eigen::Vector3d & Target::armor_xyz(const Armor & armor) const
+{
+  return tracking_frame_ == TrackingFrame::aim_world ? armor.xyz_in_world : armor.xyz_in_gimbal;
+}
+
+const Eigen::Vector3d & Target::armor_ypd(const Armor & armor) const
+{
+  return tracking_frame_ == TrackingFrame::aim_world ? armor.ypd_in_world : armor.ypd_in_gimbal;
+}
+
+const Eigen::Vector3d & Target::armor_ypr(const Armor & armor) const
+{
+  return tracking_frame_ == TrackingFrame::aim_world ? armor.ypr_in_world : armor.ypr_in_gimbal;
+}
+
 void Target::predict(std::chrono::steady_clock::time_point t)
 {
   predict(t, 0.0, Eigen::Matrix3d::Identity());
@@ -106,12 +122,14 @@ void Target::predict(double dt)
 
 void Target::predict(double dt, double gimbal_dpsi_rad, const Eigen::Matrix3d & gimbal_dR)
 {
-  // 云台自运动补偿:状态(x,y,z)/(vx,vy,vz)与协方差先从上一帧枪口系旋转到
-  // 当前枪口系,装甲朝向平移 -Δψ。不补偿时,静止目标随云台扫视的相对运动
-  // 会被下面的 CV 过程模型学成目标速度,红框逐渐落后黄框,闭环恒偏差旋转。
+  // legacy gimbal 模式的云台自运动补偿:状态(x,y,z)/(vx,vy,vz)与协方差先从
+  // 上一帧枪口系旋转到当前枪口系,装甲朝向平移 -Δψ。aim_world 模式保持
+  // 世界系状态与协方差不动,只执行下面的 CV/CYR 过程模型。
   constexpr double kRotationEps = 1e-9;
-  const bool has_gimbal_rotation = std::abs(gimbal_dpsi_rad) > kRotationEps ||
-                                   (gimbal_dR - Eigen::Matrix3d::Identity()).norm() > kRotationEps;
+  const bool has_gimbal_rotation =
+    tracking_frame_ == TrackingFrame::gimbal &&
+    (std::abs(gimbal_dpsi_rad) > kRotationEps ||
+     (gimbal_dR - Eigen::Matrix3d::Identity()).norm() > kRotationEps);
   if (has_gimbal_rotation) {
     const Eigen::Vector3d p_prev{ekf_.x[0], ekf_.x[2], ekf_.x[4]};
     const Eigen::Vector3d v_prev{ekf_.x[1], ekf_.x[3], ekf_.x[5]};
@@ -260,7 +278,7 @@ void Target::update(const Armor & armor, std::optional<int> association_id)
   update_count_++;
 
   if (name == ArmorName::outpost) {
-    outpost_estimator_.observe(armor.ypr_in_gimbal[0]);
+    outpost_estimator_.observe(armor_ypr(armor)[0]);
   }
 
   update_ypda(armor, id);
@@ -299,9 +317,11 @@ Target::MatchResult Target::preview_match(const Armor & armor) const
     const auto & xyza = xyza_i_list[i].first;
     const int id = xyza_i_list[i].second;
     const Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
-    const auto score = std::abs(tools::limit_rad(armor.ypr_in_gimbal[0] - xyza[3])) +
-                       std::abs(tools::limit_rad(armor.ypd_in_gimbal[0] - ypd[0]));
-    const auto distance_error = std::abs(armor.ypd_in_gimbal[2] - ypd[2]);
+    const auto & armor_ypr_value = armor_ypr(armor);
+    const auto & armor_ypd_value = armor_ypd(armor);
+    const auto score = std::abs(tools::limit_rad(armor_ypr_value[0] - xyza[3])) +
+                       std::abs(tools::limit_rad(armor_ypd_value[0] - ypd[0]));
+    const auto distance_error = std::abs(armor_ypd_value[2] - ypd[2]);
 
     if (
       score + score_eps < result.best_score ||
@@ -325,11 +345,14 @@ Target::MatchResult Target::preview_match(const Armor & armor) const
 
 Eigen::MatrixXd Target::observation_R(const Armor & armor) const
 {
-  auto center_yaw = std::atan2(armor.xyz_in_gimbal[1], armor.xyz_in_gimbal[0]);
-  auto delta_angle = tools::limit_rad(armor.ypr_in_gimbal[0] - center_yaw);
+  const auto & xyz = armor_xyz(armor);
+  const auto & ypr = armor_ypr(armor);
+  const auto & ypd = armor_ypd(armor);
+  auto center_yaw = std::atan2(xyz[1], xyz[0]);
+  auto delta_angle = tools::limit_rad(ypr[0] - center_yaw);
   Eigen::VectorXd R_dig{
     {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1,
-     log(std::abs(armor.ypd_in_gimbal[2]) + 1) / 200 + 9e-2}};
+     log(std::abs(ypd[2]) + 1) / 200 + 9e-2}};
   return R_dig.asDiagonal();
 }
 
@@ -358,8 +381,8 @@ Target::MahalanobisMatchResult Target::preview_match_mahalanobis(
   result.best_d2 = std::numeric_limits<double>::infinity();
   result.best_id = -1;
 
-  const Eigen::VectorXd & ypd = armor.ypd_in_gimbal;
-  const Eigen::VectorXd & ypr = armor.ypr_in_gimbal;
+  const Eigen::Vector3d & ypd = armor_ypd(armor);
+  const Eigen::Vector3d & ypr = armor_ypr(armor);
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};
 
   // 观测噪声与 update_ypda 完全一致,gate 与更新使用同一统计量
@@ -394,8 +417,8 @@ void Target::update_ypda(const Armor & armor, int id)
   // 定义非线性转换函数h: x -> z
   auto h = [this, id](const Eigen::VectorXd & x) -> Eigen::Vector4d { return h_ypda(x, id); };
 
-  const Eigen::VectorXd & ypd = armor.ypd_in_gimbal;
-  const Eigen::VectorXd & ypr = armor.ypr_in_gimbal;
+  const Eigen::Vector3d & ypd = armor_ypd(armor);
+  const Eigen::Vector3d & ypr = armor_ypr(armor);
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
   ekf_.update(z, H, R, h, [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) {
