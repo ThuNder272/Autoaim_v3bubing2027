@@ -53,3 +53,15 @@ target_include_directories(test_v3_aim_world PRIVATE
 target_link_libraries(test_v3_aim_world PRIVATE GTest::gtest_main m)
 target_compile_options(test_v3_aim_world PRIVATE -Wall -Wextra -Werror)
 gtest_discover_tests(test_v3_aim_world TEST_PREFIX "v3_aim_world.")
+
+add_executable(test_v3_aim_control
+  test_v3_aim_control.cpp
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3AimControl.c"
+)
+target_include_directories(test_v3_aim_control PRIVATE
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Inc"
+  "${REPOSITORY_ROOT}/shared/gimbal_protocol"
+)
+target_link_libraries(test_v3_aim_control PRIVATE GTest::gtest_main m)
+target_compile_options(test_v3_aim_control PRIVATE -Wall -Wextra -Werror)
+gtest_discover_tests(test_v3_aim_control TEST_PREFIX "v3_aim_control.")
