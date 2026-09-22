@@ -15,7 +15,6 @@
 #include <iostream>
 #include <limits>
 #include <numbers>
-#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -72,16 +71,6 @@ protocol::GimbalReference V3RuntimePolicy::apply_output_policy(
   return reference;
 }
 
-protocol::GimbalReference V3RuntimePolicy::make_pose_hold(const io::GimbalV3Pose & pose) const
-{
-  protocol::GimbalReference reference;
-  reference.pose_epoch = pose.pose_epoch;
-  reference.control_enable = control_enable(true);
-  reference.yaw_rad = pose.yaw_rad;
-  reference.pitch_down_rad = pose.pitch_down_rad;
-  return reference;
-}
-
 protocol::GimbalReference V3RuntimePolicy::make_state_hold(
   const protocol::GimbalState & state) const
 {
@@ -113,6 +102,12 @@ Runtime::Runtime(const std::string & config_path, const std::string & enemy_colo
   session_recorder_(config_path),
   latency_plot_(config_.latency_viz)
 {
+  if (gimbal_v3_) {
+    v3_publisher_ = std::make_unique<V3CommandPublisher>(
+      *gimbal_v3_, fire_controller_, config_.v3_control_enable,
+      std::chrono::milliseconds(10), true,
+      std::chrono::milliseconds(config_.v3_state_timeout_ms));
+  }
 }
 
 RuntimeConfig Runtime::load_config(const std::string & config_path) const
@@ -232,8 +227,8 @@ int Runtime::run()
     bool feedback_fresh = false;
     std::optional<io::PoseLookup> pose_lookup;
     std::optional<io::GimbalV3Pose> v3_pose;
+    std::optional<io::GimbalV3StateSample> v3_state_sample;
     std::optional<protocol::GimbalState> v3_state;
-    std::optional<protocol::ControlTelemetry> v3_telemetry;
     bool v3_state_fresh = false;
     bool v3_clock_sync_valid = false;
     bool v3_pose_usable = false;
@@ -262,11 +257,17 @@ int Runtime::run()
       }
       bullet_speed_m_s = uart_->bullet_speed();
     } else {
-      v3_state = gimbal_v3_->latest_state();
-      v3_state_fresh = gimbal_v3_->state_fresh();
+      v3_state_sample = gimbal_v3_->latest_state_sample();
+      if (v3_state_sample) {
+        v3_state = v3_state_sample->state;
+        const auto now = std::chrono::steady_clock::now();
+        v3_state_fresh =
+          now >= v3_state_sample->received_at &&
+          now - v3_state_sample->received_at <=
+            std::chrono::milliseconds(config_.v3_state_timeout_ms);
+      }
       v3_clock_sync_valid = gimbal_v3_->clock_sync_valid();
       v3_pose = gimbal_v3_->pose_at(frame_vision_time_us);
-      v3_telemetry = gimbal_v3_->latest_telemetry();
       v3_pose_usable =
         v3_policy_.pose_usable(v3_pose, v3_state, v3_state_fresh, v3_clock_sync_valid);
       if (v3_pose_usable) {
@@ -392,7 +393,6 @@ int Runtime::run()
     }
 
     tracking::FireDecision fire_decision;
-    std::optional<protocol::GimbalReference> v3_reference;
     if (!v3_mode) {
       UartCommandState uart_command_state = UartCommandState::NoTarget;
       const bool executable_yaw_target = has_executable_yaw_target(
@@ -452,40 +452,37 @@ int Runtime::run()
       debug_state.yaw_deg = packet_command.yaw_deg;
       debug_state.pitch_deg = packet_command.pitch_deg;
     } else {
-      const auto mapped_reference_time = gimbal_v3_->ec_time_for(frame_vision_time_us);
+      std::optional<protocol::GimbalReference> desired_reference;
       if (v3_pose_usable && track_result.absolute_reference.has_value()) {
-        v3_reference = *track_result.absolute_reference;
-      } else if (v3_pose_usable) {
-        v3_reference = v3_policy_.make_pose_hold(*v3_pose);
-        debug_state.status = "HOLD";
+        desired_reference = *track_result.absolute_reference;
       } else if (
         v3_state.has_value() && v3_state_fresh && v3_clock_sync_valid &&
-        v3_state->attitude_valid)
+        v3_state->attitude_valid &&
+        (!v3_pose.has_value() || v3_pose->pose_epoch == v3_state->pose_epoch))
       {
-        v3_reference = v3_policy_.make_state_hold(*v3_state);
-        debug_state.status = "NO_POSE_HOLD";
+        desired_reference = v3_policy_.make_state_hold(*v3_state);
+        debug_state.status = "HOLD";
+        if (!v3_pose_usable) {
+          debug_state.status = "NO_POSE_HOLD";
+        }
       } else {
-        fire_decision.block_reason = "v3_pose_unavailable";
         debug_state.status = "NO_POSE";
       }
-      if (v3_reference.has_value()) {
-        v3_reference->reference_time_ec_us = mapped_reference_time.value_or(0u);
-        v3_reference->time_sync_valid =
-          mapped_reference_time.has_value() && v3_clock_sync_valid;
-        v3_reference->control_enable = true;
-        v3_reference->fire_request = true;
-        if (v3_state.has_value()) {
-          fire_decision = fire_controller_.decide_v3(
-            *v3_reference, *v3_state, v3_state_fresh, v3_clock_sync_valid);
-        }
-        *v3_reference =
-          v3_policy_.apply_output_policy(*v3_reference, fire_decision.fire);
-        debug_state.has_target = v3_reference->target_valid;
-        debug_state.fire = v3_reference->fire_request;
-        debug_state.yaw_deg = v3_reference->yaw_rad * 180.0 / std::numbers::pi;
+      if (desired_reference) {
+        desired_reference->control_enable = true;
+        desired_reference->fire_request = true;
+        v3_publisher_->update(
+          {*desired_reference, frame_vision_time_us, track_result.aim_command_armor_id});
+        debug_state.has_target = desired_reference->target_valid;
+        debug_state.yaw_deg = desired_reference->yaw_rad * 180.0 / std::numbers::pi;
         debug_state.pitch_deg =
-          -v3_reference->pitch_down_rad * 180.0 / std::numbers::pi;
+          -desired_reference->pitch_down_rad * 180.0 / std::numbers::pi;
+      } else {
+        v3_publisher_->clear();
       }
+      const auto publish_record = v3_publisher_->latest_record();
+      fire_decision = publish_record.fire_decision;
+      populate_v3_debug(debug_state, publish_record);
     }
     debug_state.fire_state = tracking::FireController::state_name(fire_decision.state);
     debug_state.fire_block_reason = fire_decision.block_reason;
@@ -513,53 +510,14 @@ int Runtime::run()
       }
     }
 
-    const auto uart_start = std::chrono::steady_clock::now();
-    bool v3_reference_sent = false;
-    if (v3_mode) {
-      if (v3_reference.has_value()) {
-        v3_reference_sent = gimbal_v3_->send(*v3_reference, frame_vision_time_us);
-      }
-    } else {
+    double uart_send_ms = debug_state.uart_send_ms;
+    if (!v3_mode) {
+      const auto uart_start = std::chrono::steady_clock::now();
       uart_->send(packet_command);
-    }
-    const auto uart_send_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uart_start).count();
-    debug_state.uart_send_ms = uart_send_ms;
-    if (v3_mode) {
-      const auto counters = gimbal_v3_->counters();
-      if (v3_reference_sent) {
-        const auto sent_reference = protocol::decode_reference(
-          std::span<const std::uint8_t>(
-            counters.last_reference_bytes.data(), counters.last_reference_bytes.size()));
-        if (sent_reference.has_value()) {
-          debug_state.v3_pose_epoch = sent_reference->pose_epoch;
-          debug_state.v3_reference_time_ec_us = sent_reference->reference_time_ec_us;
-          debug_state.v3_command_sequence = counters.last_reference_sequence;
-          debug_state.v3_yaw_ref_rad = sent_reference->yaw_rad;
-          debug_state.v3_pitch_ref_rad = sent_reference->pitch_down_rad;
-          debug_state.v3_yaw_rate_ref_rad_s = sent_reference->yaw_rate_rad_s;
-          debug_state.v3_pitch_rate_ref_rad_s = sent_reference->pitch_down_rate_rad_s;
-        }
-      }
-      if (v3_state.has_value()) {
-        debug_state.v3_yaw_actual_rad = v3_state->yaw_rad;
-        debug_state.v3_pitch_actual_rad = v3_state->pitch_down_rad;
-        debug_state.v3_yaw_rate_actual_rad_s = v3_state->yaw_rate_rad_s;
-        debug_state.v3_pitch_rate_actual_rad_s = v3_state->pitch_down_rate_rad_s;
-        debug_state.v3_command_age_ms = v3_state->command_age_ms;
-        debug_state.v3_status_flags = v3_state->status_flags;
-      }
-      debug_state.v3_yaw_error_rad = fire_decision.yaw_error_rad;
-      debug_state.v3_pitch_error_rad = fire_decision.pitch_error_rad;
-      if (v3_telemetry.has_value()) {
-        debug_state.v3_yaw_output_permille =
-          v3_telemetry->yaw_output_fraction * 1000.0;
-        debug_state.v3_pitch_output_permille =
-          v3_telemetry->pitch_down_output_fraction * 1000.0;
-      }
-      debug_state.v3_clock_offset_us = gimbal_v3_->clock_offset_us();
-      debug_state.v3_clock_rtt_us = gimbal_v3_->clock_rtt_us();
-    } else {
+      uart_send_ms =
+        std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - uart_start).count();
+      debug_state.uart_send_ms = uart_send_ms;
       debug_state.transport_latency_ms = uart_->latest_latency_ms();
       populate_uart_diagnostics(debug_state, *uart_, debug_state.uart_open);
     }
@@ -617,6 +575,9 @@ int Runtime::run()
     profiler_.report_if_needed(config_.profile_timing, config_.profile_interval);
   }
 
+  if (v3_publisher_) {
+    v3_publisher_->stop();
+  }
   trace_writer_.flush();
   session_recorder_.flush();
   return 0;

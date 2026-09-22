@@ -17,6 +17,7 @@
 #include "app/profiler.hpp"
 #include "app/session_recorder.hpp"
 #include "app/uart_command_policy.hpp"
+#include "app/v3_command_publisher.hpp"
 #include "app/yaw_continuity.hpp"
 #include "io/daheng_camera.hpp"
 #include "io/gimbal_v3_link.hpp"
@@ -77,7 +78,6 @@ public:
     bool clock_sync_valid) const;
   protocol::GimbalReference apply_output_policy(
     protocol::GimbalReference reference, bool fire_allowed) const;
-  protocol::GimbalReference make_pose_hold(const io::GimbalV3Pose & pose) const;
   protocol::GimbalReference make_state_hold(const protocol::GimbalState & state) const;
 
 private:
@@ -102,6 +102,7 @@ private:
   vision::YoloDetector detector_;
   tracking::AutoAimBridge bridge_;
   tracking::FireController fire_controller_;
+  std::unique_ptr<V3CommandPublisher> v3_publisher_;
   FrameTraceWriter trace_writer_;
   SessionRecorder session_recorder_;
   LatencyPlot latency_plot_;

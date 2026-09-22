@@ -112,9 +112,10 @@ struct DebugFrameState
   double uart_send_ms = 0.0;
   double draw_ms = 0.0;
   double loop_ms = 0.0;
-  std::uint16_t v3_pose_epoch = 0;
-  std::uint32_t v3_reference_time_ec_us = 0;
-  std::uint16_t v3_command_sequence = 0;
+  bool v3_reference_sent = false;
+  double v3_pose_epoch = 0.0;
+  double v3_reference_time_ec_us = 0.0;
+  double v3_command_sequence = 0.0;
   double v3_yaw_ref_rad = 0.0;
   double v3_pitch_ref_rad = 0.0;
   double v3_yaw_rate_ref_rad_s = 0.0;

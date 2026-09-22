@@ -1,6 +1,9 @@
 #ifndef SF2_CPP__TRACKING__FIRE_CONTROLLER_HPP
 #define SF2_CPP__TRACKING__FIRE_CONTROLLER_HPP
 
+#include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "io/uart_link.hpp"
@@ -36,6 +39,18 @@ struct FireDecision
   int stable_count = 0;
 };
 
+struct V3FireInput
+{
+  std::optional<protocol::GimbalReference> reference;
+  std::optional<protocol::GimbalState> state;
+  std::optional<std::uint16_t> state_sequence;
+  std::chrono::steady_clock::time_point state_received_at =
+    std::chrono::steady_clock::time_point::min();
+  bool clock_sync_valid = false;
+  bool reference_sent = false;
+  int target_id = -1;
+};
+
 class FireController
 {
 public:
@@ -46,8 +61,9 @@ public:
     const io::Feedback & feedback, bool feedback_fresh, bool simulate_feedback, bool hold_active);
 
   FireDecision decide_v3(
-    const protocol::GimbalReference & reference, const protocol::GimbalState & state,
-    bool state_fresh, bool clock_sync_valid);
+    const V3FireInput & input, std::chrono::steady_clock::time_point now);
+  bool v3_fire_safe(
+    const V3FireInput & input, std::chrono::steady_clock::time_point now) const;
 
   static const char * state_name(FireState state);
 
@@ -72,8 +88,12 @@ private:
   protocol::AimPacketCommand last_command_ {};
   int stable_count_ = 0;
   int v3_stable_count_ = 0;
+  std::optional<std::uint16_t> v3_last_state_sequence_;
+  std::optional<std::uint16_t> v3_pose_epoch_;
+  std::optional<int> v3_target_id_;
 
   static double angle_diff_deg(double lhs, double rhs);
+  void reset_v3_stability();
 };
 
 }  // namespace tracking

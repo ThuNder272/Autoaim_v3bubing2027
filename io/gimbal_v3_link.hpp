@@ -61,6 +61,33 @@ struct GimbalV3LinkCounters
   std::string last_error;
 };
 
+struct GimbalV3StateSample
+{
+  protocol::GimbalState state;
+  std::uint16_t sequence = 0;
+  std::uint32_t vision_time_us = 0;
+  std::chrono::steady_clock::time_point received_at =
+    std::chrono::steady_clock::time_point::min();
+};
+
+enum class GimbalV3SendStatus
+{
+  sent,
+  rate_limited,
+  failed,
+};
+
+struct GimbalV3SendResult
+{
+  GimbalV3SendStatus status = GimbalV3SendStatus::failed;
+  protocol::GimbalReference reference;
+  std::uint16_t sequence = 0;
+  double clock_offset_us = 0.0;
+  double clock_rtt_us = 0.0;
+
+  bool sent() const { return status == GimbalV3SendStatus::sent; }
+};
+
 class GimbalV3Link
 {
 public:
@@ -71,8 +98,11 @@ public:
   GimbalV3Link & operator=(const GimbalV3Link &) = delete;
 
   bool send(protocol::GimbalReference reference, std::uint32_t vision_time_us);
+  GimbalV3SendResult send_checked(
+    protocol::GimbalReference reference, std::uint32_t vision_time_us);
   std::optional<GimbalV3Pose> pose_at(std::uint32_t vision_time_us) const;
   std::optional<protocol::GimbalState> latest_state() const;
+  std::optional<GimbalV3StateSample> latest_state_sample() const;
   std::optional<protocol::ControlTelemetry> latest_telemetry() const;
   bool state_fresh() const;
   bool clock_sync_valid() const;
@@ -82,14 +112,6 @@ public:
   GimbalV3LinkCounters counters() const;
 
 private:
-  struct StateSample
-  {
-    protocol::GimbalState state;
-    std::uint32_t vision_time_us = 0;
-    std::chrono::steady_clock::time_point received_at =
-      std::chrono::steady_clock::time_point::min();
-  };
-
   int fd_ = -1;
   std::atomic<bool> stop_{false};
   std::thread reader_;
@@ -99,8 +121,9 @@ private:
   mutable std::mutex telemetry_mutex_;
   mutable std::mutex counters_mutex_;
   ClockSyncEstimator clock_sync_;
-  std::deque<StateSample> states_;
+  std::deque<GimbalV3StateSample> states_;
   std::optional<protocol::GimbalState> latest_state_;
+  std::optional<GimbalV3StateSample> latest_state_sample_;
   std::optional<protocol::ControlTelemetry> latest_telemetry_;
   std::chrono::steady_clock::time_point latest_state_received_ =
     std::chrono::steady_clock::time_point::min();

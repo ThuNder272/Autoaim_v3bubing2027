@@ -1,6 +1,7 @@
 add_library(sf2_app STATIC
   yaw_continuity.cpp
   runtime.cpp
+  v3_command_publisher.cpp
   uart_command_policy.cpp
   uart_diagnostics.cpp
   frame_trace.cpp

@@ -190,6 +190,12 @@ bool GimbalV3Link::write_full_locked(
 bool GimbalV3Link::send(
   protocol::GimbalReference reference, std::uint32_t vision_time_us)
 {
+  return send_checked(reference, vision_time_us).sent();
+}
+
+GimbalV3SendResult GimbalV3Link::send_checked(
+  protocol::GimbalReference reference, const std::uint32_t vision_time_us)
+{
   std::lock_guard<std::mutex> tx_lock(tx_mutex_);
   const auto now = std::chrono::steady_clock::now();
   if (last_reference_tx_ != std::chrono::steady_clock::time_point::min() &&
@@ -197,30 +203,42 @@ bool GimbalV3Link::send(
   {
     std::lock_guard<std::mutex> lock(counters_mutex_);
     ++counters_.rate_limited_references;
-    return false;
+    return {GimbalV3SendStatus::rate_limited, reference, reference_sequence_};
   }
 
+  double clock_offset_us = 0.0;
+  double clock_rtt_us = 0.0;
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);
     reference.time_sync_valid = clock_sync_.valid(vision_now_us());
     reference.reference_time_ec_us = clock_sync_.vision_to_ec(vision_time_us).value_or(0u);
+    if (reference.time_sync_valid) {
+      clock_offset_us = clock_sync_.offset_us();
+      clock_rtt_us = clock_sync_.round_trip_us();
+    }
+    if (!reference.time_sync_valid) {
+      reference.fire_request = false;
+    }
   }
   const auto bytes = protocol::encode_reference(reference, reference_sequence_, vision_now_us());
   if (bytes.empty()) {
     record_error("V3 reference encoding rejected values", true);
-    return false;
+    return {GimbalV3SendStatus::failed, reference, reference_sequence_};
   }
   if (!write_full_locked(bytes, "reference")) {
-    return false;
+    return {GimbalV3SendStatus::failed, reference, reference_sequence_};
   }
 
   const auto sent_sequence = reference_sequence_++;
   last_reference_tx_ = std::chrono::steady_clock::now();
+  const auto wire_reference = protocol::decode_reference(
+    std::span<const std::uint8_t>(bytes.data(), bytes.size())).value_or(reference);
   std::lock_guard<std::mutex> lock(counters_mutex_);
   ++counters_.reference_frames;
   counters_.last_reference_sequence = sent_sequence;
   counters_.last_reference_bytes = bytes;
-  return true;
+  return {
+    GimbalV3SendStatus::sent, wire_reference, sent_sequence, clock_offset_us, clock_rtt_us};
 }
 
 void GimbalV3Link::maybe_send_sync()
@@ -359,7 +377,8 @@ void GimbalV3Link::process_state(
   last_state_sequence_ = frame.sequence;
   latest_state_ = *state;
   latest_state_received_ = received_at;
-  states_.push_back({*state, *mapped, received_at});
+  latest_state_sample_ = GimbalV3StateSample{*state, frame.sequence, *mapped, received_at};
+  states_.push_back(*latest_state_sample_);
   if (states_.size() > kStateHistoryCapacity) {
     states_.pop_front();
   }
@@ -457,6 +476,12 @@ std::optional<protocol::GimbalState> GimbalV3Link::latest_state() const
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
   return latest_state_;
+}
+
+std::optional<GimbalV3StateSample> GimbalV3Link::latest_state_sample() const
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return latest_state_sample_;
 }
 
 std::optional<protocol::ControlTelemetry> GimbalV3Link::latest_telemetry() const

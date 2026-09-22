@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "app/runtime.hpp"
+#include "app/v3_command_publisher.hpp"
 #include "gimbal_v3_wire.h"
 #include "io/gimbal_v3_link.hpp"
 #include "protocol/gimbal_v3.hpp"
@@ -70,6 +71,8 @@ std::string write_fire_config()
                      ".yaml");
   std::ofstream stream(path);
   stream
+    << "serial:\n"
+    << "  state_timeout_ms: 50\n"
     << "fire:\n"
     << "  enabled: true\n"
     << "  stable_frames: 2\n"
@@ -118,6 +121,32 @@ void write_all(int fd, std::span<const std::uint8_t> bytes)
   }
 }
 
+std::size_t count_reference_frames(int fd, std::chrono::milliseconds idle_timeout)
+{
+  gimbal_v3_parser_t parser{};
+  gimbal_v3_parser_init(&parser);
+  std::size_t count = 0;
+  auto deadline = std::chrono::steady_clock::now() + idle_timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    pollfd descriptor{fd, POLLIN, 0};
+    if (::poll(&descriptor, 1, 10) <= 0) {
+      continue;
+    }
+    std::uint8_t byte = 0;
+    if (::read(fd, &byte, 1) != 1) {
+      continue;
+    }
+    deadline = std::chrono::steady_clock::now() + idle_timeout;
+    gimbal_v3_frame_t frame{};
+    if (gimbal_v3_parser_feed_byte(&parser, byte, &frame) &&
+        frame.message_type == GIMBAL_V3_MSG_REFERENCE)
+    {
+      ++count;
+    }
+  }
+  return count;
+}
+
 TEST(V3RuntimePolicy, ShadowClearsOnlyControlAndFire)
 {
   V3RuntimePolicy policy(false, 50);
@@ -161,23 +190,27 @@ TEST(V3RuntimePolicy, FireSafetyRejectsEpochAgeSyncModeAndFaultFlags)
   EXPECT_FALSE(policy.fire_allowed(state, reference, true, true));
 }
 
-TEST(V3RuntimePolicy, LostTargetHoldsCurrentNonzeroInertialPose)
+TEST(V3RuntimePolicy, LostTargetHoldsLatestStateInsteadOfHistoricalSolverPose)
 {
   sf2::io::GimbalV3Pose pose;
   pose.pose_epoch = 12;
   pose.yaw_rad = -2.2;
   pose.pitch_down_rad = 0.31;
+  auto state = tracking_state();
+  state.pose_epoch = pose.pose_epoch;
+  state.yaw_rad = 1.1;
+  state.pitch_down_rad = -0.24;
 
-  const auto hold = V3RuntimePolicy(true, 50).make_pose_hold(pose);
+  const auto hold = V3RuntimePolicy(true, 50).make_state_hold(state);
 
   EXPECT_EQ(hold.pose_epoch, 12u);
   EXPECT_TRUE(hold.control_enable);
   EXPECT_FALSE(hold.target_valid);
   EXPECT_FALSE(hold.fire_request);
-  EXPECT_DOUBLE_EQ(hold.yaw_rad, -2.2);
-  EXPECT_DOUBLE_EQ(hold.pitch_down_rad, 0.31);
-  EXPECT_NE(hold.yaw_rad, 0.0);
-  EXPECT_NE(hold.pitch_down_rad, 0.0);
+  EXPECT_DOUBLE_EQ(hold.yaw_rad, state.yaw_rad);
+  EXPECT_DOUBLE_EQ(hold.pitch_down_rad, state.pitch_down_rad);
+  EXPECT_NE(hold.yaw_rad, pose.yaw_rad);
+  EXPECT_NE(hold.pitch_down_rad, pose.pitch_down_rad);
 }
 
 TEST(V3RuntimePolicy, PoseUseRequiresFreshSynchronizedMatchingQuaternionState)
@@ -221,19 +254,93 @@ TEST(V3RuntimePolicy, V3FireControllerUsesAbsoluteStateErrorAndStableFrames)
   sf2::tracking::FireController controller(path);
   const auto reference = tracking_reference();
   auto state = tracking_state();
+  const auto now = std::chrono::steady_clock::now();
+  sf2::tracking::V3FireInput input;
+  input.reference = reference;
+  input.state = state;
+  input.state_sequence = 10;
+  input.state_received_at = now;
+  input.clock_sync_valid = true;
+  input.reference_sent = true;
+  input.target_id = 3;
 
-  auto first = controller.decide_v3(reference, state, true, true);
+  auto first = controller.decide_v3(input, now);
   EXPECT_FALSE(first.fire);
   EXPECT_EQ(first.block_reason, "stable_frames");
-  const auto second = controller.decide_v3(reference, state, true, true);
+  EXPECT_EQ(first.stable_count, 1);
+
+  const auto duplicate = controller.decide_v3(input, now);
+  EXPECT_FALSE(duplicate.fire);
+  EXPECT_EQ(duplicate.block_reason, "duplicate_state");
+  EXPECT_EQ(duplicate.stable_count, 1);
+
+  input.state_sequence = 11;
+  const auto second = controller.decide_v3(input, now);
   EXPECT_TRUE(second.fire);
   EXPECT_EQ(second.block_reason, "ready");
+  EXPECT_EQ(second.stable_count, 2);
+
+  auto switched = input;
+  switched.target_id = 4;
+  switched.state_sequence = 12;
+  EXPECT_FALSE(controller.v3_fire_safe(switched, now));
 
   state.yaw_rad = reference.yaw_rad - 0.1;
-  const auto off_target = controller.decide_v3(reference, state, true, true);
+  input.state = state;
+  input.state_sequence = 13;
+  const auto off_target = controller.decide_v3(input, now);
   EXPECT_FALSE(off_target.fire);
   EXPECT_EQ(off_target.block_reason, "position_error");
   EXPECT_NEAR(off_target.yaw_error_rad, 0.1, 1e-12);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, V3FireStabilityResetsOnEveryInvalidEvidencePath)
+{
+  const auto path = write_fire_config();
+  const auto now = std::chrono::steady_clock::now();
+  const auto make_input = [&](std::uint16_t sequence) {
+    sf2::tracking::V3FireInput input;
+    input.reference = tracking_reference();
+    input.state = tracking_state();
+    input.state_sequence = sequence;
+    input.state_received_at = now;
+    input.clock_sync_valid = true;
+    input.reference_sent = true;
+    input.target_id = 3;
+    return input;
+  };
+
+  const auto expect_reset = [&](auto mutate, const std::string & reason) {
+    sf2::tracking::FireController controller(path);
+    auto valid = make_input(20);
+    EXPECT_EQ(controller.decide_v3(valid, now).stable_count, 1);
+    auto invalid = make_input(21);
+    mutate(invalid);
+    const auto decision = controller.decide_v3(invalid, now);
+    EXPECT_FALSE(decision.fire);
+    EXPECT_EQ(decision.stable_count, 0);
+    EXPECT_EQ(decision.block_reason, reason);
+  };
+
+  expect_reset(
+    [&](auto & input) { input.state_received_at = now - std::chrono::milliseconds(51); },
+    "state_stale");
+  expect_reset(
+    [](auto & input) { input.state.reset(); input.state_sequence.reset(); },
+    "state_missing");
+  expect_reset([](auto & input) { input.clock_sync_valid = false; }, "time_unsynchronized");
+  expect_reset(
+    [](auto & input) { input.reference->pose_epoch++; }, "pose_epoch_mismatch");
+  expect_reset(
+    [](auto & input) {
+      input.reference->pose_epoch++;
+      input.state->pose_epoch++;
+    },
+    "pose_epoch_changed");
+  expect_reset([](auto & input) { input.reference->target_valid = false; }, "no_target");
+  expect_reset([](auto & input) { input.target_id = 4; }, "target_switch");
+  expect_reset([](auto & input) { input.reference_sent = false; }, "reference_unsent");
   std::filesystem::remove(path);
 }
 
@@ -299,6 +406,241 @@ TEST(V3RuntimePolicy, PtyLinkExposesClockMappingForRuntimeAndTrace)
     const auto mapped = link.ec_time_for(123000u);
     ASSERT_TRUE(mapped.has_value());
     EXPECT_NE(*mapped, 123000u);
+
+    auto state = tracking_state();
+    const auto state_bytes =
+      sf2::protocol::encode_state(state, 42, vision_now_us() + 1000u);
+    write_all(master_fd, state_bytes);
+    const auto state_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.latest_state_sample().has_value() &&
+           std::chrono::steady_clock::now() < state_deadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto sample = link.latest_state_sample();
+    ASSERT_TRUE(sample.has_value());
+    EXPECT_EQ(sample->sequence, 42u);
+    EXPECT_EQ(sample->state.pose_epoch, state.pose_epoch);
+    EXPECT_LT(
+      std::chrono::steady_clock::now() - sample->received_at,
+      std::chrono::milliseconds(50));
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+}
+
+TEST(V3RuntimePolicy, PublisherMaintainsHundredHertzWithSlowReferenceUpdates)
+{
+  const auto path = write_fire_config();
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, false, std::chrono::milliseconds(10), false);
+    publisher.update({tracking_reference(), vision_now_us(), 3});
+    publisher.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(135));
+    publisher.stop();
+
+    const auto reference_count =
+      count_reference_frames(master_fd, std::chrono::milliseconds(40));
+    EXPECT_GE(reference_count, 10u);
+    EXPECT_LE(reference_count, 16u);
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, PublisherRefreshesHoldFromLatestFreshState)
+{
+  const auto path = write_fire_config();
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    const auto request_frame = read_frame(master_fd);
+    ASSERT_TRUE(request_frame.has_value());
+    const auto request = sf2::protocol::decode_sync_request(
+      std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+    ASSERT_TRUE(request.has_value());
+    const sf2::protocol::SyncResponse response{
+      request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+      vision_now_us() + 1000u};
+    write_all(
+      master_fd,
+      sf2::protocol::encode_sync_response(response, 2, response.t3_ec_send_us));
+    const auto sync_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.clock_sync_valid() && std::chrono::steady_clock::now() < sync_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(link.clock_sync_valid());
+
+    auto state = tracking_state();
+    state.yaw_rad = 1.2;
+    state.pitch_down_rad = -0.3;
+    write_all(
+      master_fd,
+      sf2::protocol::encode_state(state, 50, vision_now_us() + 1000u));
+    const auto state_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.latest_state_sample().has_value() &&
+           std::chrono::steady_clock::now() < state_deadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(link.latest_state_sample().has_value());
+
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, true, std::chrono::milliseconds(10), false);
+    auto historical_hold = tracking_reference();
+    historical_hold.target_valid = false;
+    historical_hold.yaw_rad = -2.2;
+    historical_hold.pitch_down_rad = 0.31;
+    publisher.update({historical_hold, vision_now_us(), -1});
+    ASSERT_TRUE(publisher.publish_once().reference_sent);
+
+    std::optional<sf2::protocol::GimbalReference> decoded;
+    for (int i = 0; i < 20 && !decoded.has_value(); ++i) {
+      const auto frame = read_frame(master_fd);
+      ASSERT_TRUE(frame.has_value());
+      if (frame->message_type == GIMBAL_V3_MSG_REFERENCE) {
+        decoded = sf2::protocol::decode_reference(
+          std::span<const std::uint8_t>(frame->bytes, frame->size));
+      }
+    }
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_FALSE(decoded->target_valid);
+    EXPECT_NEAR(decoded->yaw_rad, state.yaw_rad, 1e-6);
+    EXPECT_NEAR(decoded->pitch_down_rad, state.pitch_down_rad, 1e-6);
+    EXPECT_NE(decoded->yaw_rad, historical_hold.yaw_rad);
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, RateLimitedPublisherTraceInvalidatesCommandDependentFields)
+{
+  const auto path = write_fire_config();
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, false, std::chrono::milliseconds(10), false);
+    publisher.update({tracking_reference(), vision_now_us(), 3});
+    const auto sent = publisher.publish_once();
+    ASSERT_TRUE(sent.reference_sent);
+    ASSERT_TRUE(sent.sent_reference.has_value());
+    EXPECT_DOUBLE_EQ(sent.sent_reference->yaw_rad, tracking_reference().yaw_rad);
+
+    const auto limited = publisher.publish_once();
+    EXPECT_FALSE(limited.reference_sent);
+    EXPECT_EQ(limited.send_status, sf2::io::GimbalV3SendStatus::rate_limited);
+    sf2::app::DebugFrameState debug;
+    sf2::app::populate_v3_debug(debug, limited);
+    EXPECT_FALSE(debug.v3_reference_sent);
+    EXPECT_TRUE(std::isnan(debug.v3_pose_epoch));
+    EXPECT_TRUE(std::isnan(debug.v3_command_sequence));
+    EXPECT_TRUE(std::isnan(debug.v3_yaw_ref_rad));
+    EXPECT_TRUE(std::isnan(debug.v3_yaw_error_rad));
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, FailedPublisherTraceInvalidatesCommandDependentFields)
+{
+  const auto path = write_fire_config();
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, false, std::chrono::milliseconds(10), false);
+    publisher.update({tracking_reference(), vision_now_us(), 3});
+    ::close(master_fd);
+    master_fd = -1;
+
+    const auto failed = publisher.publish_once();
+    EXPECT_FALSE(failed.reference_sent);
+    EXPECT_EQ(failed.send_status, sf2::io::GimbalV3SendStatus::failed);
+    sf2::app::DebugFrameState debug;
+    sf2::app::populate_v3_debug(debug, failed);
+    EXPECT_FALSE(debug.v3_reference_sent);
+    EXPECT_TRUE(std::isnan(debug.v3_pose_epoch));
+    EXPECT_TRUE(std::isnan(debug.v3_command_sequence));
+    EXPECT_TRUE(std::isnan(debug.v3_yaw_ref_rad));
+    EXPECT_TRUE(std::isnan(debug.v3_yaw_error_rad));
+  }
+  if (master_fd >= 0) {
+    ::close(master_fd);
+  }
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, SendTransactionClearsFireWhenSyncExpires)
+{
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    const auto request_frame = read_frame(master_fd);
+    ASSERT_TRUE(request_frame.has_value());
+    ASSERT_EQ(request_frame->message_type, GIMBAL_V3_MSG_SYNC_REQUEST);
+    const auto request = sf2::protocol::decode_sync_request(
+      std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+    ASSERT_TRUE(request.has_value());
+    const sf2::protocol::SyncResponse response{
+      request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+      vision_now_us() + 1000u};
+    write_all(
+      master_fd,
+      sf2::protocol::encode_sync_response(response, 2, response.t3_ec_send_us));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.clock_sync_valid() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(link.clock_sync_valid());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+    ASSERT_FALSE(link.clock_sync_valid());
+
+    auto reference = tracking_reference();
+    reference.fire_request = true;
+    const auto result = link.send_checked(reference, vision_now_us());
+    ASSERT_TRUE(result.sent());
+    EXPECT_FALSE(result.reference.time_sync_valid);
+    EXPECT_FALSE(result.reference.fire_request);
+
+    std::optional<sf2::protocol::GimbalReference> decoded;
+    for (int i = 0; i < 20 && !decoded.has_value(); ++i) {
+      const auto frame = read_frame(master_fd);
+      ASSERT_TRUE(frame.has_value());
+      if (frame->message_type == GIMBAL_V3_MSG_REFERENCE) {
+        decoded = sf2::protocol::decode_reference(
+          std::span<const std::uint8_t>(frame->bytes, frame->size));
+      }
+    }
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_FALSE(decoded->time_sync_valid);
+    EXPECT_FALSE(decoded->fire_request);
   }
   ::close(master_fd);
   ::close(slave_fd);
@@ -321,6 +663,7 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     sf2::app::FrameTraceWriter writer(config_path);
     ASSERT_TRUE(writer.enabled());
     sf2::app::FrameTrace trace;
+    trace.v3_reference_sent = true;
     trace.v3_pose_epoch = 7;
     trace.v3_reference_time_ec_us = 123456u;
     trace.v3_command_sequence = 19;
@@ -346,7 +689,7 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   ASSERT_TRUE(std::getline(stream, header));
   ASSERT_TRUE(std::getline(stream, row));
   const std::vector<std::string> required{
-    "v3_pose_epoch", "v3_reference_time_ec_us", "v3_command_sequence",
+    "v3_reference_sent", "v3_pose_epoch", "v3_reference_time_ec_us", "v3_command_sequence",
     "v3_yaw_ref_rad", "v3_pitch_ref_rad", "v3_yaw_rate_ref_rad_s",
     "v3_pitch_rate_ref_rad_s", "v3_yaw_actual_rad", "v3_pitch_actual_rad",
     "v3_yaw_rate_actual_rad_s", "v3_pitch_rate_actual_rad_s", "v3_yaw_error_rad",

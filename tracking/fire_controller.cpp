@@ -183,63 +183,134 @@ FireDecision FireController::decide(
   return decision;
 }
 
-FireDecision FireController::decide_v3(
-  const protocol::GimbalReference & reference, const protocol::GimbalState & state,
-  const bool state_fresh, const bool clock_sync_valid)
+namespace
 {
-  constexpr std::uint16_t kImuValid = 1u << 0;
-  constexpr std::uint16_t kUnsafeFlags =
-    (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 9) | (1u << 10) |
-    (1u << 11) | (1u << 12);
+constexpr std::uint16_t kV3ImuValid = 1u << 0;
+constexpr std::uint16_t kV3UnsafeFlags =
+  (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 9) | (1u << 10) |
+  (1u << 11) | (1u << 12);
+}
 
+bool FireController::v3_fire_safe(
+  const V3FireInput & input, const std::chrono::steady_clock::time_point now) const
+{
+  if (!enabled_ || !input.reference || !input.state || !input.state_sequence) {
+    return false;
+  }
+  const auto & reference = *input.reference;
+  const auto & state = *input.state;
+  const bool receive_time_valid =
+    input.state_received_at != std::chrono::steady_clock::time_point::min() &&
+    now >= input.state_received_at &&
+    now - input.state_received_at <= std::chrono::milliseconds(v3_state_timeout_ms_);
+  const double yaw_error =
+    std::remainder(reference.yaw_rad - state.yaw_rad, 2.0 * std::numbers::pi);
+  const double pitch_error = reference.pitch_down_rad - state.pitch_down_rad;
+  const bool same_target = !v3_target_id_ || *v3_target_id_ == input.target_id;
+  const bool same_epoch = !v3_pose_epoch_ || *v3_pose_epoch_ == reference.pose_epoch;
+  return reference.target_valid && input.clock_sync_valid && reference.time_sync_valid &&
+         receive_time_valid && same_target && same_epoch &&
+         reference.pose_epoch == state.pose_epoch &&
+         state.attitude_valid && (state.status_flags & kV3ImuValid) != 0u &&
+         state.command_age_ms <= v3_state_timeout_ms_ &&
+         state.control_mode == GIMBAL_V3_CONTROL_MODE_AUTO_TRACK &&
+         (state.status_flags & kV3UnsafeFlags) == 0u &&
+         std::abs(yaw_error) <= yaw_tolerance_rad_ &&
+         std::abs(pitch_error) <= pitch_tolerance_rad_ &&
+         std::abs(state.yaw_rate_rad_s) <= max_gimbal_rate_rad_s_ &&
+         std::abs(state.pitch_down_rate_rad_s) <= max_gimbal_rate_rad_s_;
+}
+
+FireDecision FireController::decide_v3(
+  const V3FireInput & input, const std::chrono::steady_clock::time_point now)
+{
   FireDecision decision;
   decision.enabled = enabled_;
-  decision.yaw_error_rad =
-    std::remainder(reference.yaw_rad - state.yaw_rad, 2.0 * std::numbers::pi);
-  decision.pitch_error_rad = reference.pitch_down_rad - state.pitch_down_rad;
-  decision.yaw_error_deg = decision.yaw_error_rad * 180.0 / std::numbers::pi;
-  decision.pitch_error_deg = decision.pitch_error_rad * 180.0 / std::numbers::pi;
-  decision.gimbal_rate_dps =
-    std::max(std::abs(state.yaw_rate_rad_s), std::abs(state.pitch_down_rate_rad_s)) *
-    180.0 / std::numbers::pi;
+  if (input.reference && input.state) {
+    decision.yaw_error_rad = std::remainder(
+      input.reference->yaw_rad - input.state->yaw_rad, 2.0 * std::numbers::pi);
+    decision.pitch_error_rad =
+      input.reference->pitch_down_rad - input.state->pitch_down_rad;
+    decision.yaw_error_deg = decision.yaw_error_rad * 180.0 / std::numbers::pi;
+    decision.pitch_error_deg = decision.pitch_error_rad * 180.0 / std::numbers::pi;
+    decision.gimbal_rate_dps =
+      std::max(
+        std::abs(input.state->yaw_rate_rad_s),
+        std::abs(input.state->pitch_down_rate_rad_s)) *
+      180.0 / std::numbers::pi;
+  }
 
-  const auto block = [&](const char * reason) {
-    v3_stable_count_ = 0;
+  const auto reset = [&](const char * reason) {
+    reset_v3_stability();
     decision.state = FireState::tracking;
     decision.block_reason = reason;
   };
 
   if (!enabled_) {
-    v3_stable_count_ = 0;
+    reset_v3_stability();
     decision.block_reason = "disabled";
-  } else if (!reference.target_valid) {
-    block("no_target");
-  } else if (!state_fresh) {
-    block("state_stale");
-  } else if (!clock_sync_valid || !reference.time_sync_valid) {
-    block("time_unsynchronized");
-  } else if (reference.pose_epoch != state.pose_epoch) {
-    block("pose_epoch_mismatch");
-  } else if (!state.attitude_valid || (state.status_flags & kImuValid) == 0u) {
-    block("attitude_invalid");
-  } else if (state.command_age_ms > v3_state_timeout_ms_) {
-    block("command_stale");
-  } else if (state.control_mode != GIMBAL_V3_CONTROL_MODE_AUTO_TRACK) {
-    block("control_mode");
-  } else if ((state.status_flags & kUnsafeFlags) != 0u) {
-    block("ec_fault");
+  } else if (!input.reference_sent) {
+    reset("reference_unsent");
+  } else if (!input.reference) {
+    reset("reference_missing");
+  } else if (!input.state || !input.state_sequence) {
+    reset("state_missing");
+  } else if (!input.reference->target_valid) {
+    reset("no_target");
+  } else if (!input.clock_sync_valid || !input.reference->time_sync_valid) {
+    reset("time_unsynchronized");
+  } else if (
+    input.state_received_at == std::chrono::steady_clock::time_point::min() ||
+    now < input.state_received_at ||
+    now - input.state_received_at > std::chrono::milliseconds(v3_state_timeout_ms_))
+  {
+    reset("state_stale");
+  } else if (input.reference->pose_epoch != input.state->pose_epoch) {
+    reset("pose_epoch_mismatch");
+  } else if (
+    !input.state->attitude_valid ||
+    (input.state->status_flags & kV3ImuValid) == 0u)
+  {
+    reset("attitude_invalid");
+  } else if (input.state->command_age_ms > v3_state_timeout_ms_) {
+    reset("command_stale");
+  } else if (input.state->control_mode != GIMBAL_V3_CONTROL_MODE_AUTO_TRACK) {
+    reset("control_mode");
+  } else if ((input.state->status_flags & kV3UnsafeFlags) != 0u) {
+    reset("ec_fault");
   } else if (
     std::abs(decision.yaw_error_rad) > yaw_tolerance_rad_ ||
     std::abs(decision.pitch_error_rad) > pitch_tolerance_rad_)
   {
-    block("position_error");
+    reset("position_error");
   } else if (
-    std::abs(state.yaw_rate_rad_s) > max_gimbal_rate_rad_s_ ||
-    std::abs(state.pitch_down_rate_rad_s) > max_gimbal_rate_rad_s_)
+    std::abs(input.state->yaw_rate_rad_s) > max_gimbal_rate_rad_s_ ||
+    std::abs(input.state->pitch_down_rate_rad_s) > max_gimbal_rate_rad_s_)
   {
-    block("gimbal_moving");
+    reset("gimbal_moving");
+  } else if (v3_target_id_ && *v3_target_id_ != input.target_id) {
+    reset_v3_stability();
+    v3_target_id_ = input.target_id;
+    v3_pose_epoch_ = input.reference->pose_epoch;
+    decision.state = FireState::tracking;
+    decision.block_reason = "target_switch";
+  } else if (v3_pose_epoch_ && *v3_pose_epoch_ != input.reference->pose_epoch) {
+    reset_v3_stability();
+    v3_target_id_ = input.target_id;
+    v3_pose_epoch_ = input.reference->pose_epoch;
+    decision.state = FireState::tracking;
+    decision.block_reason = "pose_epoch_changed";
+  } else if (v3_last_state_sequence_ == input.state_sequence) {
+    decision.state = FireState::tracking;
+    decision.fire = v3_stable_count_ >= stable_frames_;
+    decision.block_reason = decision.fire ? "ready" : "duplicate_state";
   } else {
-    ++v3_stable_count_;
+    v3_target_id_ = input.target_id;
+    v3_pose_epoch_ = input.reference->pose_epoch;
+    v3_last_state_sequence_ = input.state_sequence;
+    if (v3_stable_count_ < stable_frames_) {
+      ++v3_stable_count_;
+    }
     decision.state = FireState::tracking;
     if (v3_stable_count_ < stable_frames_) {
       decision.block_reason = "stable_frames";
@@ -252,6 +323,14 @@ FireDecision FireController::decide_v3(
 
   decision.stable_count = v3_stable_count_;
   return decision;
+}
+
+void FireController::reset_v3_stability()
+{
+  v3_stable_count_ = 0;
+  v3_last_state_sequence_.reset();
+  v3_pose_epoch_.reset();
+  v3_target_id_.reset();
 }
 
 const char * FireController::state_name(const FireState state)
