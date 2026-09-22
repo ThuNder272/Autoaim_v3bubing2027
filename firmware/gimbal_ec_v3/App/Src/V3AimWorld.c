@@ -10,6 +10,13 @@
 const float V3_AIM_WORLD_Q_SENSOR_FROM_GIMBAL[4] = {
   1.0f, 0.0f, 0.0f, 0.0f};
 
+/*
+ * ZYX Euler rates are ill-conditioned as |cos(pitch)| approaches zero.
+ * Reject amplification above 20x (within about 2.9 degrees of vertical)
+ * instead of publishing a numerically finite but physically unusable rate.
+ */
+#define V3_AIM_WORLD_MIN_COS_PITCH 0.05f
+
 static bool quaternion_normalize(
   v3_quaternion_t input, v3_quaternion_t *output)
 {
@@ -134,7 +141,6 @@ static bool publish_attitude(
   float forward_z;
   float horizontal;
   float roll_rad;
-  float cos_pitch;
   float sin_roll;
   float cos_roll;
 
@@ -163,6 +169,10 @@ static bool publish_attitude(
     q_aim_world_from_gimbal.x * q_aim_world_from_gimbal.z -
     q_aim_world_from_gimbal.w * q_aim_world_from_gimbal.y);
   horizontal = sqrtf(forward_x * forward_x + forward_y * forward_y);
+  if (!isfinite(horizontal) ||
+      horizontal < V3_AIM_WORLD_MIN_COS_PITCH) {
+    return false;
+  }
 
   roll_rad = atan2f(
     2.0f * (
@@ -173,14 +183,13 @@ static bool publish_attitude(
       q_aim_world_from_gimbal.y * q_aim_world_from_gimbal.y));
   sin_roll = sinf(roll_rad);
   cos_roll = cosf(roll_rad);
-  cos_pitch = horizontal > 1.0e-6f ? horizontal : 1.0e-6f;
 
   world->snapshot.q_aim_world_from_gimbal = q_aim_world_from_gimbal;
   world->snapshot.yaw_rad = atan2f(forward_y, forward_x);
   world->snapshot.pitch_down_rad = atan2f(-forward_z, horizontal);
   world->snapshot.yaw_rate_rad_s =
     (sin_roll * gyro_gimbal_rad_s.y +
-     cos_roll * gyro_gimbal_rad_s.z) / cos_pitch;
+     cos_roll * gyro_gimbal_rad_s.z) / horizontal;
   world->snapshot.pitch_rate_rad_s =
     cos_roll * gyro_gimbal_rad_s.y -
     sin_roll * gyro_gimbal_rad_s.z;

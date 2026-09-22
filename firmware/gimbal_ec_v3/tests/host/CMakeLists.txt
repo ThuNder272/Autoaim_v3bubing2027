@@ -45,6 +45,7 @@ gtest_discover_tests(test_v3_mailbox)
 add_executable(test_v3_aim_world
   test_v3_aim_world.cpp
   "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3AimWorld.c"
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3McuTime.c"
 )
 target_include_directories(test_v3_aim_world PRIVATE
   "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Inc"

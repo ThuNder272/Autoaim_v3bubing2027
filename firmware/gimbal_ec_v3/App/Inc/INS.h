@@ -71,6 +71,7 @@ const float *get_INS_angle_point(void);
 const float *get_INS_gryo_point(void);
 const float *get_INS_accel_point(void);
 const float *get_INS_mag_point(void);
+/* Task-context only; do not call from an ISR. */
 bool INS_GetV3SensorSnapshot(v3_sensor_snapshot_t *out);
 
 #endif

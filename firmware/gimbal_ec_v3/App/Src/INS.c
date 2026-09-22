@@ -1,4 +1,5 @@
 #include "INS.h"
+#include "V3McuTime.h"
 
 data_ins_t data_ins = {0};
 
@@ -65,6 +66,41 @@ static v3_sensor_snapshot_t INS_v3_sensor_snapshot = {0};
 static bool INS_v3_sensor_snapshot_valid = false;
 
 static const float timing_time = 0.001f;
+
+/*
+ * Caller holds the task critical section. Sampling the pending bit on both
+ * sides of SysTick->VAL detects a counter reload before composing the time.
+ */
+static uint32_t INS_get_mcu_time_us_locked(void)
+{
+    uint32_t current_value;
+    bool pending_before;
+    bool pending_after;
+    uint32_t reload_value;
+    uint32_t tick_ms;
+    uint32_t time_us;
+
+    do
+    {
+        tick_ms = HAL_GetTick();
+        reload_value = SysTick->LOAD;
+        pending_before = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
+        current_value = SysTick->VAL;
+        pending_after = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
+    }
+    while (pending_before != pending_after);
+
+    if (!v3_mcu_time_from_systick(
+            tick_ms,
+            reload_value,
+            current_value,
+            pending_after,
+            &time_us))
+    {
+        return tick_ms * 1000u;
+    }
+    return time_us;
+}
 
 static void imu_cali_slove(float gyro[3], float accel[3], float mag[3], data_ins_t data_ins);
 
@@ -173,7 +209,7 @@ void INS_Task(void const * argument)
         INS_v3_sensor_snapshot.gyro_sensor_rad_s.x = INS_gyro[0];
         INS_v3_sensor_snapshot.gyro_sensor_rad_s.y = INS_gyro[1];
         INS_v3_sensor_snapshot.gyro_sensor_rad_s.z = INS_gyro[2];
-        INS_v3_sensor_snapshot.sample_time_us = HAL_GetTick() * 1000u;
+        INS_v3_sensor_snapshot.sample_time_us = INS_get_mcu_time_us_locked();
         INS_v3_sensor_snapshot_valid = true;
         taskEXIT_CRITICAL();
         //MahonyAHRSupdate(INS_quat , data_ins.gyro_p , data_ins.gyro_y , data_ins.gyro_r , data_ins.accel_x , data_ins.accel_y , data_ins.accel_z , data_ins.ist8310_a , data_ins.ist8310_b , data_ins.ist8310_c);

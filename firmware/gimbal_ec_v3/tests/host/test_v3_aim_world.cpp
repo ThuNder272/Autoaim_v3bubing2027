@@ -1,4 +1,5 @@
 #include "V3AimWorld.h"
+#include "V3McuTime.h"
 
 #include <gtest/gtest.h>
 
@@ -132,18 +133,70 @@ TEST(V3AimWorld, ConvertsBodyGyroToZyxYawAndPitchRates)
   EXPECT_NEAR(snapshot.pitch_rate_rad_s, 0.102411F, 1.0e-5F);
 }
 
+TEST(V3AimWorld, RejectsExactEulerSingularityWithoutReplacingAttitude)
+{
+  v3_aim_world_t world{};
+  v3_aim_world_init(&world, kIdentity, kIdentity, 14U);
+  ASSERT_TRUE(v3_aim_world_update(
+    &world, yaw_q(0.25F), {0.0F, 0.0F, 0.3F}, 1000U));
+  const auto accepted = v3_aim_world_snapshot(&world);
+
+  EXPECT_FALSE(v3_aim_world_update(
+    &world, pitch_q(0.5F * kPi), {0.0F, 0.0F, 1.0F}, 1100U));
+  const auto rejected = v3_aim_world_snapshot(&world);
+  EXPECT_FALSE(rejected.valid);
+  EXPECT_FALSE(rejected.stale_sample);
+  EXPECT_EQ(rejected.sample_time_us, accepted.sample_time_us);
+  EXPECT_FLOAT_EQ(rejected.yaw_rad, accepted.yaw_rad);
+  EXPECT_FLOAT_EQ(rejected.pitch_down_rad, accepted.pitch_down_rad);
+  EXPECT_FLOAT_EQ(rejected.yaw_rate_rad_s, accepted.yaw_rate_rad_s);
+  EXPECT_FLOAT_EQ(rejected.pitch_rate_rad_s, accepted.pitch_rate_rad_s);
+  EXPECT_FLOAT_EQ(
+    rejected.q_aim_world_from_gimbal.w,
+    accepted.q_aim_world_from_gimbal.w);
+  EXPECT_FLOAT_EQ(
+    rejected.q_aim_world_from_gimbal.x,
+    accepted.q_aim_world_from_gimbal.x);
+  EXPECT_FLOAT_EQ(
+    rejected.q_aim_world_from_gimbal.y,
+    accepted.q_aim_world_from_gimbal.y);
+  EXPECT_FLOAT_EQ(
+    rejected.q_aim_world_from_gimbal.z,
+    accepted.q_aim_world_from_gimbal.z);
+}
+
+TEST(V3AimWorld, RejectsNearEulerSingularityWithoutPublishingHugeRate)
+{
+  v3_aim_world_t world{};
+  v3_aim_world_init(&world, kIdentity, kIdentity, 15U);
+  ASSERT_TRUE(v3_aim_world_update(
+    &world, yaw_q(-0.2F), {0.0F, 0.0F, 0.4F}, 2000U));
+  const auto accepted = v3_aim_world_snapshot(&world);
+
+  EXPECT_FALSE(v3_aim_world_update(
+    &world, pitch_q(-0.5F * kPi + 0.01F), {0.0F, 0.0F, 1.0F}, 2100U));
+  const auto rejected = v3_aim_world_snapshot(&world);
+  EXPECT_FALSE(rejected.valid);
+  EXPECT_FALSE(rejected.stale_sample);
+  EXPECT_EQ(rejected.sample_time_us, accepted.sample_time_us);
+  EXPECT_FLOAT_EQ(rejected.yaw_rad, accepted.yaw_rad);
+  EXPECT_FLOAT_EQ(rejected.pitch_down_rad, accepted.pitch_down_rad);
+  EXPECT_FLOAT_EQ(rejected.yaw_rate_rad_s, accepted.yaw_rate_rad_s);
+  EXPECT_FLOAT_EQ(rejected.pitch_rate_rad_s, accepted.pitch_rate_rad_s);
+}
+
 TEST(V3AimWorld, RotatesSensorGyroThroughMountingCalibration)
 {
   const auto mounting = yaw_q(0.5F * kPi);
   v3_aim_world_t world{};
   v3_aim_world_init(&world, kIdentity, mounting, 8U);
-  const v3_vector3_t sensor_gyro{0.0F, 1.0F, 0.0F};
+  const v3_vector3_t sensor_gyro{1.0F, 0.0F, 0.0F};
 
   ASSERT_TRUE(v3_aim_world_update(
     &world, kIdentity, sensor_gyro, 500U));
   const auto snapshot = v3_aim_world_snapshot(&world);
   EXPECT_NEAR(snapshot.yaw_rate_rad_s, 0.0F, 1.0e-5F);
-  EXPECT_NEAR(snapshot.pitch_rate_rad_s, 0.0F, 1.0e-5F);
+  EXPECT_NEAR(snapshot.pitch_rate_rad_s, -1.0F, 1.0e-5F);
 }
 
 TEST(V3AimWorld, NormalizesNearUnitQuaternionAndRejectsBadSamples)
@@ -210,4 +263,44 @@ TEST(V3AimWorld, AcceptsMcuTimestampWrapAsFresh)
     &world, yaw_q(0.1F), kZeroGyro, 1U));
   EXPECT_TRUE(v3_aim_world_snapshot(&world).valid);
   EXPECT_EQ(v3_aim_world_snapshot(&world).sample_time_us, 1U);
+}
+
+TEST(V3McuTime, ResolvesDistinctSubMillisecondSamplesAndPendingTick)
+{
+  constexpr std::uint32_t reload = 167999U;
+  std::uint32_t first = 0U;
+  std::uint32_t second = 0U;
+  std::uint32_t pending = 0U;
+
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, 151199U, false, &first));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, 134399U, false, &second));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, 125999U, true, &pending));
+
+  EXPECT_EQ(first, 42100U);
+  EXPECT_EQ(second, 42200U);
+  EXPECT_EQ(pending, 43250U);
+  EXPECT_LT(first, second);
+}
+
+TEST(V3McuTime, PreservesUint32MicrosecondWrapAndRejectsInvalidCounter)
+{
+  constexpr std::uint32_t reload = 167999U;
+  std::uint32_t before_wrap = 0U;
+  std::uint32_t after_wrap = 0U;
+
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    4294967U, reload, 83999U, false, &before_wrap));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    4294968U, reload, reload, false, &after_wrap));
+
+  EXPECT_EQ(before_wrap, 204U);
+  EXPECT_EQ(after_wrap, 704U);
+  EXPECT_EQ(after_wrap - before_wrap, 500U);
+  EXPECT_FALSE(v3_mcu_time_from_systick(
+    1U, reload, reload + 1U, false, &after_wrap));
+  EXPECT_FALSE(v3_mcu_time_from_systick(
+    1U, reload, reload, false, nullptr));
 }
