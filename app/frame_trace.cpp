@@ -216,6 +216,9 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.yaw_cmd_on_pct << ','
     << trace.yaw_exec_mismatch_pct << ','
     << std::setprecision(6) << trace.aim_pitch_drop_rad << ','
+    << trace.v3_event_new << ','
+    << trace.v3_transaction_sequence << ','
+    << trace.v3_send_status << ','
     << trace.v3_reference_sent << ','
     << trace.v3_pose_epoch << ','
     << trace.v3_reference_time_ec_us << ','
@@ -286,7 +289,8 @@ void FrameTraceWriter::write_header()
     << "assoc_d2,assoc_gate_pass,n_updated_armors,nis,"
     << "yaw_rate_smooth_dps,yaw_stall_pct,yaw_stop_rate,yaw_cmd_on_pct,yaw_exec_mismatch_pct,"
     << "aim_pitch_drop_rad,"
-    << "v3_reference_sent,v3_pose_epoch,v3_reference_time_ec_us,v3_command_sequence,"
+    << "v3_event_new,v3_transaction_sequence,v3_send_status,v3_reference_sent,"
+    << "v3_pose_epoch,v3_reference_time_ec_us,v3_command_sequence,"
     << "v3_yaw_ref_rad,v3_pitch_ref_rad,v3_yaw_rate_ref_rad_s,v3_pitch_rate_ref_rad_s,"
     << "v3_yaw_actual_rad,v3_pitch_actual_rad,v3_yaw_rate_actual_rad_s,"
     << "v3_pitch_rate_actual_rad_s,v3_yaw_error_rad,v3_pitch_error_rad,"
@@ -412,6 +416,9 @@ FrameTrace FrameTrace::build(
   trace.yaw_stop_rate = debug_state.yaw_stop_rate;
   trace.yaw_cmd_on_pct = debug_state.yaw_cmd_on_pct;
   trace.yaw_exec_mismatch_pct = debug_state.yaw_exec_mismatch_pct;
+  trace.v3_event_new = debug_state.v3_event_new;
+  trace.v3_transaction_sequence = debug_state.v3_transaction_sequence;
+  trace.v3_send_status = debug_state.v3_send_status;
   trace.v3_reference_sent = debug_state.v3_reference_sent;
   trace.v3_pose_epoch = debug_state.v3_pose_epoch;
   trace.v3_reference_time_ec_us = debug_state.v3_reference_time_ec_us;

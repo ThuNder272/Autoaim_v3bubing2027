@@ -15,6 +15,8 @@ class ClockSyncEstimator
 public:
   void add_exchange(std::uint32_t t1, std::uint32_t t2, std::uint32_t t3, std::uint32_t t4);
   bool valid(std::uint32_t vision_now_us) const;
+  bool valid_for(std::uint32_t vision_now_us, std::int64_t minimum_remaining_us) const;
+  std::int64_t remaining_validity_us(std::uint32_t vision_now_us) const;
   std::optional<std::uint32_t> vision_to_ec(std::uint32_t vision_time_us) const;
   double offset_us() const;
   double round_trip_us() const;

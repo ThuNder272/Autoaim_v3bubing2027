@@ -61,9 +61,26 @@ void ClockSyncEstimator::add_exchange(
 
 bool ClockSyncEstimator::valid(std::uint32_t vision_now_us) const
 {
-  return !candidates_.empty() && last_accepted_vision_us_.has_value()
-         && modular_delta(vision_now_us, *last_accepted_vision_us_) >= 0
-         && modular_delta(vision_now_us, *last_accepted_vision_us_) < kExpiryUs;
+  return remaining_validity_us(vision_now_us) > 0;
+}
+
+bool ClockSyncEstimator::valid_for(
+  const std::uint32_t vision_now_us, const std::int64_t minimum_remaining_us) const
+{
+  return remaining_validity_us(vision_now_us) > minimum_remaining_us;
+}
+
+std::int64_t ClockSyncEstimator::remaining_validity_us(
+  const std::uint32_t vision_now_us) const
+{
+  if (candidates_.empty() || !last_accepted_vision_us_) {
+    return 0;
+  }
+  const auto age = modular_delta(vision_now_us, *last_accepted_vision_us_);
+  if (age < 0 || age >= kExpiryUs) {
+    return 0;
+  }
+  return kExpiryUs - age;
 }
 
 std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t vision_time_us) const

@@ -23,6 +23,8 @@ namespace
 {
 
 constexpr auto kReferenceInterval = std::chrono::milliseconds(10);
+constexpr auto kWriteTimeout = std::chrono::milliseconds(4);
+constexpr auto kSyncSafetyReserve = std::chrono::milliseconds(10);
 constexpr auto kInitialSyncInterval = std::chrono::milliseconds(100);
 constexpr auto kSteadySyncInterval = std::chrono::seconds(1);
 constexpr auto kStateFreshness = std::chrono::milliseconds(100);
@@ -89,6 +91,7 @@ std::int64_t GimbalV3Link::modular_delta(std::uint32_t later, std::uint32_t earl
 
 GimbalV3Link::GimbalV3Link(const std::string & device, int baud)
 {
+  baud_ = baud;
   const auto speed = baud_constant(baud);
   fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd_ < 0) {
@@ -127,17 +130,22 @@ GimbalV3Link::~GimbalV3Link()
   }
 }
 
-bool GimbalV3Link::write_full_locked(
-  const std::vector<std::uint8_t> & bytes, const char * purpose)
+GimbalV3Link::WriteResult GimbalV3Link::write_full_locked(
+  const std::vector<std::uint8_t> & bytes, const char * purpose,
+  const std::chrono::milliseconds timeout,
+  const std::function<bool()> & still_valid)
 {
   std::size_t offset = 0;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   const auto fail = [&](int error) {
     record_error(
       std::string("V3 ") + purpose + " write failed: " + std::strerror(error), true);
-    return false;
+    return WriteResult::failed;
   };
   while (offset < bytes.size()) {
+    if (still_valid && !still_valid()) {
+      return WriteResult::canceled;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       return fail(ETIMEDOUT);
     }
@@ -157,6 +165,9 @@ bool GimbalV3Link::write_full_locked(
     }
 
     while (true) {
+      if (still_valid && !still_valid()) {
+        return WriteResult::canceled;
+      }
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
         return fail(ETIMEDOUT);
@@ -174,6 +185,9 @@ bool GimbalV3Link::write_full_locked(
         continue;
       }
       if (polled == 0) {
+        if (still_valid && !still_valid()) {
+          return WriteResult::canceled;
+        }
         return fail(ETIMEDOUT);
       }
       if (errno != EINTR) {
@@ -184,7 +198,7 @@ bool GimbalV3Link::write_full_locked(
 
   std::lock_guard<std::mutex> lock(counters_mutex_);
   counters_.tx_bytes += bytes.size();
-  return true;
+  return WriteResult::success;
 }
 
 bool GimbalV3Link::send(
@@ -194,11 +208,16 @@ bool GimbalV3Link::send(
 }
 
 GimbalV3SendResult GimbalV3Link::send_checked(
-  protocol::GimbalReference reference, const std::uint32_t vision_time_us)
+  protocol::GimbalReference reference, const std::uint32_t vision_time_us,
+  const std::function<bool()> & still_valid, const bool enforce_rate_limit)
 {
   std::lock_guard<std::mutex> tx_lock(tx_mutex_);
   const auto now = std::chrono::steady_clock::now();
-  if (last_reference_tx_ != std::chrono::steady_clock::time_point::min() &&
+  if (still_valid && !still_valid()) {
+    return {GimbalV3SendStatus::canceled, reference, reference_sequence_};
+  }
+  if (enforce_rate_limit &&
+      last_reference_tx_ != std::chrono::steady_clock::time_point::min() &&
       now - last_reference_tx_ < kReferenceInterval)
   {
     std::lock_guard<std::mutex> lock(counters_mutex_);
@@ -208,9 +227,16 @@ GimbalV3SendResult GimbalV3Link::send_checked(
 
   double clock_offset_us = 0.0;
   double clock_rtt_us = 0.0;
+  const auto wire_time_us =
+    (static_cast<std::int64_t>(GIMBAL_V3_REFERENCE_FRAME_SIZE) * 10 * 1000000 +
+    baud_ - 1) / baud_;
+  const auto sync_margin_us =
+    std::chrono::duration_cast<std::chrono::microseconds>(
+      kWriteTimeout + kSyncSafetyReserve).count() + wire_time_us;
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);
-    reference.time_sync_valid = clock_sync_.valid(vision_now_us());
+    reference.time_sync_valid =
+      clock_sync_.valid_for(vision_now_us(), sync_margin_us);
     reference.reference_time_ec_us = clock_sync_.vision_to_ec(vision_time_us).value_or(0u);
     if (reference.time_sync_valid) {
       clock_offset_us = clock_sync_.offset_us();
@@ -225,12 +251,17 @@ GimbalV3SendResult GimbalV3Link::send_checked(
     record_error("V3 reference encoding rejected values", true);
     return {GimbalV3SendStatus::failed, reference, reference_sequence_};
   }
-  if (!write_full_locked(bytes, "reference")) {
+  const auto write_result =
+    write_full_locked(bytes, "reference", kWriteTimeout, still_valid);
+  if (write_result == WriteResult::canceled) {
+    return {GimbalV3SendStatus::canceled, reference, reference_sequence_};
+  }
+  if (write_result != WriteResult::success) {
     return {GimbalV3SendStatus::failed, reference, reference_sequence_};
   }
 
   const auto sent_sequence = reference_sequence_++;
-  last_reference_tx_ = std::chrono::steady_clock::now();
+  last_reference_tx_ = now;
   const auto wire_reference = protocol::decode_reference(
     std::span<const std::uint8_t>(bytes.data(), bytes.size())).value_or(reference);
   std::lock_guard<std::mutex> lock(counters_mutex_);
@@ -255,12 +286,12 @@ void GimbalV3Link::maybe_send_sync()
     id = sync_id_++;
   }
   const auto bytes = protocol::encode_sync_request({id, t1}, sync_sequence_++, t1);
-  bool wrote;
+  WriteResult write_result;
   {
     std::lock_guard<std::mutex> lock(tx_mutex_);
-    wrote = write_full_locked(bytes, "sync request");
+    write_result = write_full_locked(bytes, "sync request", kWriteTimeout);
   }
-  if (!wrote) {
+  if (write_result != WriteResult::success) {
     next_sync_ = now + kInitialSyncInterval;
     return;
   }
@@ -501,6 +532,12 @@ bool GimbalV3Link::clock_sync_valid() const
 {
   std::lock_guard<std::mutex> lock(sync_mutex_);
   return clock_sync_.valid(vision_now_us());
+}
+
+std::int64_t GimbalV3Link::clock_sync_remaining_us() const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  return clock_sync_.remaining_validity_us(vision_now_us());
 }
 
 std::optional<std::uint32_t> GimbalV3Link::ec_time_for(const std::uint32_t vision_time_us) const

@@ -109,7 +109,18 @@ std::size_t fill_pty_output(int slave_fd)
       continue;
     }
     if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      return filled;
+      std::uint8_t byte = 0;
+      while (true) {
+        const auto final_write = ::write(slave_fd, &byte, 1);
+        if (final_write == 1) {
+          ++filled;
+          continue;
+        }
+        if (final_write < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          return filled;
+        }
+        throw std::runtime_error("failed while finishing PTY output queue fill");
+      }
     }
     throw std::runtime_error("failed while filling PTY output queue");
   }
@@ -542,7 +553,7 @@ TEST_F(GimbalV3LinkPtyTest, CompletesNonBlockingWriteAfterPtyBackpressureClears)
 
   std::optional<gimbal_v3_frame_t> received;
   std::thread drain([&] {
-    std::this_thread::sleep_for(20ms);
+    std::this_thread::sleep_for(1ms);
     received = read_frame(master_fd_);
   });
   sf2::protocol::GimbalReference reference;
@@ -567,9 +578,9 @@ TEST_F(GimbalV3LinkPtyTest, RetriesPollInterruptedBySignalAndCompletesWrite)
   std::atomic<int> signal_result{-1};
   std::optional<gimbal_v3_frame_t> received;
   std::jthread interrupt_and_drain([&] {
-    std::this_thread::sleep_for(10ms);
+    std::this_thread::sleep_for(1ms);
     signal_result.store(::pthread_kill(sending_thread, SIGUSR1));
-    std::this_thread::sleep_for(10ms);
+    std::this_thread::sleep_for(1ms);
     received = read_frame(master_fd_);
   });
 
@@ -585,7 +596,7 @@ TEST_F(GimbalV3LinkPtyTest, RetriesPollInterruptedBySignalAndCompletesWrite)
   EXPECT_EQ(link_->counters().write_errors, 0u);
 }
 
-TEST_F(GimbalV3LinkPtyTest, RepeatedPollInterruptionsDoNotExtendWriteDeadline)
+TEST_F(GimbalV3LinkPtyTest, ReferenceWriteDeadlineRemainsBelowPublisherPeriod)
 {
   ASSERT_GT(fill_pty_output(slave_fd_), 0u);
   SignalHandlerGuard signal_handler(SIGUSR1);
@@ -608,10 +619,14 @@ TEST_F(GimbalV3LinkPtyTest, RepeatedPollInterruptionsDoNotExtendWriteDeadline)
   ::close(master_fd_);
   master_fd_ = -1;
 
-  EXPECT_FALSE(sent);
-  EXPECT_GE(elapsed, 70ms);
-  EXPECT_LT(elapsed, 250ms);
-  EXPECT_EQ(link_->counters().write_errors, 1u);
+  EXPECT_LT(elapsed, 10ms);
+  if (sent) {
+    EXPECT_EQ(link_->counters().reference_frames, 1u);
+    EXPECT_EQ(link_->counters().write_errors, 0u);
+  } else {
+    EXPECT_EQ(link_->counters().reference_frames, 0u);
+    EXPECT_EQ(link_->counters().write_errors, 1u);
+  }
 }
 
 TEST(GimbalV3LinkResourceTest, ClosesOwnedDeviceFdOnDestruction)

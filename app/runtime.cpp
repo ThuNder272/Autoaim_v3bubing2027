@@ -561,8 +561,30 @@ int Runtime::run()
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loop_start).count();
 
     if (trace_writer_.enabled()) {
-      trace_writer_.write(
-        FrameTrace::build(frame.size(), timestamp, detections, packet_command, track_result, debug_state));
+      if (v3_mode) {
+        const auto records = v3_publisher_->drain_records();
+        if (records.empty()) {
+          auto trace_debug = debug_state;
+          clear_v3_transaction_debug(trace_debug);
+          trace_writer_.write(
+            FrameTrace::build(
+              frame.size(), timestamp, detections, packet_command, track_result, trace_debug));
+        } else {
+          for (const auto & record : records) {
+            auto trace_debug = debug_state;
+            populate_v3_debug(trace_debug, record);
+            trace_writer_.write(
+              FrameTrace::build(
+                frame.size(), timestamp, detections, packet_command, track_result, trace_debug));
+          }
+        }
+      } else {
+        trace_writer_.write(
+          FrameTrace::build(
+            frame.size(), timestamp, detections, packet_command, track_result, debug_state));
+      }
+    } else if (v3_mode) {
+      v3_publisher_->drain_records();
     }
 
     const FrameTimings timings{

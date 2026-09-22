@@ -1,22 +1,33 @@
 #include "app/v3_command_publisher.hpp"
 
 #include <cmath>
+#include <iterator>
 #include <limits>
+#include <numbers>
+#include <utility>
 
 namespace sf2
 {
 namespace app
 {
+namespace
+{
+constexpr auto kTransactionSafetyMargin = std::chrono::milliseconds(20);
+}
 
 V3CommandPublisher::V3CommandPublisher(
   io::GimbalV3Link & link, tracking::FireController & fire_controller,
   const bool control_enable, const std::chrono::milliseconds publish_interval,
-  const bool autostart, const std::chrono::milliseconds state_timeout)
+  const bool autostart, const std::chrono::milliseconds state_timeout,
+  const std::chrono::milliseconds snapshot_timeout,
+  std::function<void()> pre_send_hook)
 : link_(link),
   fire_controller_(fire_controller),
   control_enable_(control_enable),
   publish_interval_(publish_interval),
-  state_timeout_(state_timeout)
+  state_timeout_(state_timeout),
+  snapshot_timeout_(snapshot_timeout),
+  pre_send_hook_(std::move(pre_send_hook))
 {
   if (autostart) {
     start();
@@ -31,11 +42,13 @@ V3CommandPublisher::~V3CommandPublisher()
 void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
 {
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
-  snapshot_ = snapshot;
+  const auto generation = snapshot_generation_.fetch_add(1) + 1;
+  snapshot_ = StoredSnapshot{snapshot, std::chrono::steady_clock::now(), generation};
 }
 
 void V3CommandPublisher::clear()
 {
+  snapshot_generation_.fetch_add(1);
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   snapshot_.reset();
 }
@@ -65,80 +78,163 @@ std::uint32_t V3CommandPublisher::vision_now_us()
 
 V3PublishRecord V3CommandPublisher::publish_once()
 {
+  return publish_once_impl(true);
+}
+
+V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_limit)
+{
   std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   const auto started = std::chrono::steady_clock::now();
-  std::optional<V3CommandSnapshot> snapshot;
+  std::optional<StoredSnapshot> snapshot;
   {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     snapshot = snapshot_;
   }
 
   V3PublishRecord record;
-  auto state_sample = link_.latest_state_sample();
-  record.state_sample = state_sample;
-  record.telemetry = link_.latest_telemetry();
+  record.transaction_sequence = next_transaction_sequence_++;
+  const auto state_before = link_.latest_state_sample();
+  record.state_sample = state_before;
   record.clock_offset_us = link_.clock_offset_us();
   record.clock_rtt_us = link_.clock_rtt_us();
 
-  if (!snapshot.has_value()) {
-    tracking::V3FireInput missing;
-    record.fire_decision = fire_controller_.decide_v3(missing, started);
-    fire_request_next_ = false;
+  const bool snapshot_current =
+    snapshot && started >= snapshot->updated_at &&
+    started - snapshot->updated_at <= snapshot_timeout_ &&
+    snapshot->generation == snapshot_generation_.load();
+  protocol::GimbalReference reference;
+  std::uint32_t reference_time_us = vision_now_us();
+  int target_id = -1;
+  bool fail_safe = !snapshot_current;
+  if (snapshot_current) {
+    reference = snapshot->value.reference;
+    reference_time_us = snapshot->value.vision_time_us;
+    target_id = snapshot->value.target_id;
   } else {
-    auto reference = snapshot->reference;
-    auto reference_time_us = snapshot->vision_time_us;
-    if (!reference.target_valid && state_sample.has_value()) {
-      const bool state_fresh =
-        started >= state_sample->received_at &&
-        started - state_sample->received_at <= state_timeout_;
-      if (state_fresh && state_sample->state.attitude_valid) {
-        reference.pose_epoch = state_sample->state.pose_epoch;
-        reference.yaw_rad = state_sample->state.yaw_rad;
-        reference.pitch_down_rad = state_sample->state.pitch_down_rad;
-        reference_time_us = vision_now_us();
-      }
-    }
-
-    tracking::V3FireInput input;
-    input.reference = reference;
-    if (state_sample) {
-      input.state = state_sample->state;
-      input.state_sequence = state_sample->sequence;
-      input.state_received_at = state_sample->received_at;
-    }
-    input.clock_sync_valid = link_.clock_sync_valid();
-    input.target_id = snapshot->target_id;
-    const bool fire_safe = fire_controller_.v3_fire_safe(input, started);
-    reference.control_enable = control_enable_ && reference.control_enable;
-    reference.fire_request =
-      reference.control_enable && fire_request_next_ && fire_safe;
-
-    const auto send_result = link_.send_checked(reference, reference_time_us);
-    record.reference_sent = send_result.sent();
-    record.send_status = send_result.status;
-    if (send_result.sent()) {
-      record.sent_reference = send_result.reference;
-      record.command_sequence = send_result.sequence;
-      record.clock_offset_us = send_result.clock_offset_us;
-      record.clock_rtt_us = send_result.clock_rtt_us;
-    }
-
-    input.reference = send_result.reference;
-    input.clock_sync_valid = send_result.reference.time_sync_valid;
-    input.reference_sent = send_result.sent();
-    record.fire_decision = fire_controller_.decide_v3(input, std::chrono::steady_clock::now());
-    fire_request_next_ =
-      send_result.sent() && send_result.reference.time_sync_valid &&
-      record.fire_decision.fire;
+    reference.target_valid = false;
+    reference.fire_request = false;
+    reference.control_enable = false;
   }
 
-  record.send_ms = std::chrono::duration<double, std::milli>(
-    std::chrono::steady_clock::now() - started).count();
-  {
-    std::lock_guard<std::mutex> lock(record_mutex_);
-    latest_record_ = record;
+  if (!reference.target_valid && state_before.has_value()) {
+    const bool state_fresh =
+      started >= state_before->received_at &&
+      started - state_before->received_at <= state_timeout_;
+    if (state_fresh && state_before->state.attitude_valid) {
+      reference.pose_epoch = state_before->state.pose_epoch;
+      reference.yaw_rad = state_before->state.yaw_rad;
+      reference.pitch_down_rad = state_before->state.pitch_down_rad;
+      reference.control_enable = control_enable_;
+      reference_time_us = vision_now_us();
+    }
   }
+
+  const auto acknowledged_before = acknowledged_command(state_before);
+  bool fire_safe = false;
+  if (acknowledged_before && state_before) {
+    tracking::V3FireInput safety_input;
+    safety_input.reference = acknowledged_before->reference;
+    safety_input.state = state_before->state;
+    safety_input.state_sequence = state_before->sequence;
+    safety_input.command_sequence = acknowledged_before->sequence;
+    safety_input.state_received_at = state_before->received_at;
+    safety_input.clock_sync_valid = link_.clock_sync_valid();
+    safety_input.reference_sent = true;
+    safety_input.target_id = acknowledged_before->target_id;
+    fire_safe =
+      fire_controller_.v3_fire_safe(
+        safety_input, started + kTransactionSafetyMargin) &&
+      acknowledged_before->target_id == target_id &&
+      acknowledged_before->reference.pose_epoch == reference.pose_epoch;
+  }
+  reference.control_enable = control_enable_ && reference.control_enable;
+  reference.fire_request =
+    !fail_safe && reference.control_enable && fire_request_next_ && fire_safe;
+
+  const auto generation = snapshot ? snapshot->generation : snapshot_generation_.load();
+  const auto valid_until =
+    snapshot_current ? snapshot->updated_at + snapshot_timeout_ :
+    std::chrono::steady_clock::time_point::max();
+  const auto still_valid = [this, generation, valid_until] {
+      return snapshot_generation_.load() == generation &&
+             std::chrono::steady_clock::now() <= valid_until;
+    };
+  if (pre_send_hook_) {
+    pre_send_hook_();
+  }
+  const auto send_result =
+    link_.send_checked(reference, reference_time_us, still_valid, enforce_rate_limit);
+  record.reference_sent = send_result.sent();
+  record.send_status = send_result.status;
+  if (send_result.sent()) {
+    record.sent_reference = send_result.reference;
+    record.command_sequence = send_result.sequence;
+    record.clock_offset_us = send_result.clock_offset_us;
+    record.clock_rtt_us = send_result.clock_rtt_us;
+    sent_commands_.push_back({send_result.sequence, send_result.reference, target_id});
+    if (sent_commands_.size() > 256) {
+      sent_commands_.pop_front();
+    }
+  }
+
+  const auto completed_at = std::chrono::steady_clock::now();
+  const auto state_after = link_.latest_state_sample();
+  record.state_sample = state_after;
+  record.telemetry = link_.latest_telemetry();
+  tracking::V3FireInput evidence;
+  if (state_after) {
+    evidence.state = state_after->state;
+    evidence.state_sequence = state_after->sequence;
+    evidence.state_received_at = state_after->received_at;
+  }
+  evidence.clock_sync_valid = link_.clock_sync_valid();
+  evidence.reference_sent = send_result.sent();
+  if (send_result.sent()) {
+    const auto acknowledged_after = acknowledged_command(state_after);
+    const auto command =
+      acknowledged_after.value_or(SentCommand{
+          send_result.sequence, send_result.reference, target_id});
+    evidence.reference = command.reference;
+    evidence.command_sequence = command.sequence;
+    evidence.target_id = command.target_id;
+  } else {
+    evidence.reference = send_result.reference;
+    evidence.target_id = target_id;
+  }
+  record.fire_decision = fire_controller_.decide_v3(evidence, completed_at);
+  fire_request_next_ =
+    send_result.sent() && send_result.reference.time_sync_valid &&
+    record.fire_decision.fire;
+
+  record.send_ms =
+    std::chrono::duration<double, std::milli>(completed_at - started).count();
+  store_record(record);
   return record;
+}
+
+std::optional<V3CommandPublisher::SentCommand>
+V3CommandPublisher::acknowledged_command(
+  const std::optional<io::GimbalV3StateSample> & state) const
+{
+  if (!state) {
+    return std::nullopt;
+  }
+  for (auto iterator = sent_commands_.rbegin(); iterator != sent_commands_.rend(); ++iterator) {
+    if (iterator->sequence == state->state.last_command_sequence &&
+        iterator->reference.reference_time_ec_us ==
+        state->state.echo_reference_time_ec_us)
+    {
+      return *iterator;
+    }
+  }
+  return std::nullopt;
+}
+
+void V3CommandPublisher::store_record(const V3PublishRecord & record)
+{
+  std::lock_guard<std::mutex> lock(record_mutex_);
+  latest_record_ = record;
+  records_.push_back(record);
 }
 
 V3PublishRecord V3CommandPublisher::latest_record() const
@@ -147,28 +243,39 @@ V3PublishRecord V3CommandPublisher::latest_record() const
   return latest_record_;
 }
 
+std::vector<V3PublishRecord> V3CommandPublisher::drain_records()
+{
+  std::lock_guard<std::mutex> lock(record_mutex_);
+  std::vector<V3PublishRecord> records(
+    std::make_move_iterator(records_.begin()),
+    std::make_move_iterator(records_.end()));
+  records_.clear();
+  return records;
+}
+
 void V3CommandPublisher::run()
 {
+  auto next_deadline = std::chrono::steady_clock::now();
   while (!stop_.load()) {
-    publish_once();
-    const auto wake_at = std::chrono::steady_clock::now() + publish_interval_;
-    std::this_thread::sleep_until(wake_at);
+    publish_once_impl(false);
+    next_deadline += publish_interval_;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_deadline) {
+      const auto periods =
+        (now - next_deadline) / publish_interval_ + 1;
+      next_deadline += periods * publish_interval_;
+    }
+    std::this_thread::sleep_until(next_deadline);
   }
 }
 
 void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
 {
-  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  clear_v3_transaction_debug(debug);
+  debug.v3_event_new = true;
+  debug.v3_transaction_sequence = record.transaction_sequence;
+  debug.v3_send_status = static_cast<int>(record.send_status);
   debug.v3_reference_sent = record.reference_sent;
-  debug.v3_pose_epoch = invalid;
-  debug.v3_reference_time_ec_us = invalid;
-  debug.v3_command_sequence = invalid;
-  debug.v3_yaw_ref_rad = invalid;
-  debug.v3_pitch_ref_rad = invalid;
-  debug.v3_yaw_rate_ref_rad_s = invalid;
-  debug.v3_pitch_rate_ref_rad_s = invalid;
-  debug.v3_yaw_error_rad = invalid;
-  debug.v3_pitch_error_rad = invalid;
   if (record.reference_sent && record.sent_reference) {
     debug.v3_pose_epoch = record.sent_reference->pose_epoch;
     debug.v3_reference_time_ec_us = record.sent_reference->reference_time_ec_us;
@@ -178,8 +285,12 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     debug.v3_yaw_rate_ref_rad_s = record.sent_reference->yaw_rate_rad_s;
     debug.v3_pitch_rate_ref_rad_s = record.sent_reference->pitch_down_rate_rad_s;
     if (record.state_sample) {
-      debug.v3_yaw_error_rad = record.fire_decision.yaw_error_rad;
-      debug.v3_pitch_error_rad = record.fire_decision.pitch_error_rad;
+      debug.v3_yaw_error_rad = std::remainder(
+        record.sent_reference->yaw_rad - record.state_sample->state.yaw_rad,
+        2.0 * std::numbers::pi);
+      debug.v3_pitch_error_rad =
+        record.sent_reference->pitch_down_rad -
+        record.state_sample->state.pitch_down_rad;
     }
   }
   if (record.state_sample) {
@@ -206,6 +317,25 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.fire_pitch_error_deg = record.fire_decision.pitch_error_deg;
   debug.fire_stable_count = record.fire_decision.stable_count;
   debug.fire = record.sent_reference && record.sent_reference->fire_request;
+}
+
+void clear_v3_transaction_debug(DebugFrameState & debug)
+{
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  debug.v3_event_new = false;
+  debug.v3_transaction_sequence = 0;
+  debug.v3_send_status = -1;
+  debug.v3_reference_sent = false;
+  debug.v3_pose_epoch = invalid;
+  debug.v3_reference_time_ec_us = invalid;
+  debug.v3_command_sequence = invalid;
+  debug.v3_yaw_ref_rad = invalid;
+  debug.v3_pitch_ref_rad = invalid;
+  debug.v3_yaw_rate_ref_rad_s = invalid;
+  debug.v3_pitch_rate_ref_rad_s = invalid;
+  debug.v3_yaw_error_rad = invalid;
+  debug.v3_pitch_error_rad = invalid;
+  debug.fire = false;
 }
 
 }  // namespace app

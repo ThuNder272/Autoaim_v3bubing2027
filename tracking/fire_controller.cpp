@@ -194,7 +194,9 @@ constexpr std::uint16_t kV3UnsafeFlags =
 bool FireController::v3_fire_safe(
   const V3FireInput & input, const std::chrono::steady_clock::time_point now) const
 {
-  if (!enabled_ || !input.reference || !input.state || !input.state_sequence) {
+  if (!enabled_ || !input.reference || !input.state || !input.state_sequence ||
+      !input.command_sequence)
+  {
     return false;
   }
   const auto & reference = *input.reference;
@@ -208,8 +210,11 @@ bool FireController::v3_fire_safe(
   const double pitch_error = reference.pitch_down_rad - state.pitch_down_rad;
   const bool same_target = !v3_target_id_ || *v3_target_id_ == input.target_id;
   const bool same_epoch = !v3_pose_epoch_ || *v3_pose_epoch_ == reference.pose_epoch;
+  const bool exact_command_ack =
+    state.last_command_sequence == *input.command_sequence &&
+    state.echo_reference_time_ec_us == reference.reference_time_ec_us;
   return reference.target_valid && input.clock_sync_valid && reference.time_sync_valid &&
-         receive_time_valid && same_target && same_epoch &&
+         receive_time_valid && same_target && same_epoch && exact_command_ack &&
          reference.pose_epoch == state.pose_epoch &&
          state.attitude_valid && (state.status_flags & kV3ImuValid) != 0u &&
          state.command_age_ms <= v3_state_timeout_ms_ &&
@@ -255,6 +260,12 @@ FireDecision FireController::decide_v3(
     reset("reference_missing");
   } else if (!input.state || !input.state_sequence) {
     reset("state_missing");
+  } else if (
+    !input.command_sequence ||
+    input.state->last_command_sequence != *input.command_sequence ||
+    input.state->echo_reference_time_ec_us != input.reference->reference_time_ec_us)
+  {
+    reset("command_unacknowledged");
   } else if (!input.reference->target_valid) {
     reset("no_target");
   } else if (!input.clock_sync_valid || !input.reference->time_sync_valid) {
@@ -304,10 +315,20 @@ FireDecision FireController::decide_v3(
     decision.state = FireState::tracking;
     decision.fire = v3_stable_count_ >= stable_frames_;
     decision.block_reason = decision.fire ? "ready" : "duplicate_state";
+  } else if (
+    v3_last_command_sequence_ == input.command_sequence &&
+    v3_last_reference_time_ec_us_ == input.reference->reference_time_ec_us)
+  {
+    v3_last_state_sequence_ = input.state_sequence;
+    decision.state = FireState::tracking;
+    decision.fire = v3_stable_count_ >= stable_frames_;
+    decision.block_reason = decision.fire ? "ready" : "duplicate_command_ack";
   } else {
     v3_target_id_ = input.target_id;
     v3_pose_epoch_ = input.reference->pose_epoch;
     v3_last_state_sequence_ = input.state_sequence;
+    v3_last_command_sequence_ = input.command_sequence;
+    v3_last_reference_time_ec_us_ = input.reference->reference_time_ec_us;
     if (v3_stable_count_ < stable_frames_) {
       ++v3_stable_count_;
     }
@@ -329,6 +350,8 @@ void FireController::reset_v3_stability()
 {
   v3_stable_count_ = 0;
   v3_last_state_sequence_.reset();
+  v3_last_command_sequence_.reset();
+  v3_last_reference_time_ec_us_.reset();
   v3_pose_epoch_.reset();
   v3_target_id_.reset();
 }

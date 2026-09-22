@@ -4,9 +4,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include "app/debug_frame_state.hpp"
 #include "io/gimbal_v3_link.hpp"
@@ -27,6 +30,7 @@ struct V3CommandSnapshot
 
 struct V3PublishRecord
 {
+  std::uint64_t transaction_sequence = 0;
   bool reference_sent = false;
   io::GimbalV3SendStatus send_status = io::GimbalV3SendStatus::failed;
   std::optional<protocol::GimbalReference> sent_reference;
@@ -45,7 +49,9 @@ public:
   V3CommandPublisher(
     io::GimbalV3Link & link, tracking::FireController & fire_controller,
     bool control_enable, std::chrono::milliseconds publish_interval,
-    bool autostart = true, std::chrono::milliseconds state_timeout = std::chrono::milliseconds(50));
+    bool autostart = true, std::chrono::milliseconds state_timeout = std::chrono::milliseconds(50),
+    std::chrono::milliseconds snapshot_timeout = std::chrono::milliseconds(100),
+    std::function<void()> pre_send_hook = {});
   ~V3CommandPublisher();
 
   V3CommandPublisher(const V3CommandPublisher &) = delete;
@@ -57,27 +63,53 @@ public:
   void stop();
   V3PublishRecord publish_once();
   V3PublishRecord latest_record() const;
+  std::vector<V3PublishRecord> drain_records();
 
 private:
+  struct StoredSnapshot
+  {
+    V3CommandSnapshot value;
+    std::chrono::steady_clock::time_point updated_at;
+    std::uint64_t generation = 0;
+  };
+
+  struct SentCommand
+  {
+    std::uint16_t sequence = 0;
+    protocol::GimbalReference reference;
+    int target_id = -1;
+  };
+
   io::GimbalV3Link & link_;
   tracking::FireController & fire_controller_;
   bool control_enable_ = false;
   std::chrono::milliseconds publish_interval_;
   std::chrono::milliseconds state_timeout_;
+  std::chrono::milliseconds snapshot_timeout_;
+  std::function<void()> pre_send_hook_;
   std::atomic<bool> stop_{true};
   std::thread thread_;
   mutable std::mutex publish_mutex_;
   mutable std::mutex snapshot_mutex_;
   mutable std::mutex record_mutex_;
-  std::optional<V3CommandSnapshot> snapshot_;
+  std::optional<StoredSnapshot> snapshot_;
   V3PublishRecord latest_record_;
+  std::deque<V3PublishRecord> records_;
+  std::deque<SentCommand> sent_commands_;
+  std::atomic<std::uint64_t> snapshot_generation_{0};
+  std::uint64_t next_transaction_sequence_ = 1;
   bool fire_request_next_ = false;
 
   static std::uint32_t vision_now_us();
+  V3PublishRecord publish_once_impl(bool enforce_rate_limit);
+  std::optional<SentCommand> acknowledged_command(
+    const std::optional<io::GimbalV3StateSample> & state) const;
+  void store_record(const V3PublishRecord & record);
   void run();
 };
 
 void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record);
+void clear_v3_transaction_debug(DebugFrameState & debug);
 
 }  // namespace app
 }  // namespace sf2

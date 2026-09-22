@@ -44,6 +44,7 @@ struct V3FireInput
   std::optional<protocol::GimbalReference> reference;
   std::optional<protocol::GimbalState> state;
   std::optional<std::uint16_t> state_sequence;
+  std::optional<std::uint16_t> command_sequence;
   std::chrono::steady_clock::time_point state_received_at =
     std::chrono::steady_clock::time_point::min();
   bool clock_sync_valid = false;
@@ -89,6 +90,8 @@ private:
   int stable_count_ = 0;
   int v3_stable_count_ = 0;
   std::optional<std::uint16_t> v3_last_state_sequence_;
+  std::optional<std::uint16_t> v3_last_command_sequence_;
+  std::optional<std::uint32_t> v3_last_reference_time_ec_us_;
   std::optional<std::uint16_t> v3_pose_epoch_;
   std::optional<int> v3_target_id_;
 

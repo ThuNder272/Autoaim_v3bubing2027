@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -74,6 +75,7 @@ enum class GimbalV3SendStatus
 {
   sent,
   rate_limited,
+  canceled,
   failed,
 };
 
@@ -99,20 +101,30 @@ public:
 
   bool send(protocol::GimbalReference reference, std::uint32_t vision_time_us);
   GimbalV3SendResult send_checked(
-    protocol::GimbalReference reference, std::uint32_t vision_time_us);
+    protocol::GimbalReference reference, std::uint32_t vision_time_us,
+    const std::function<bool()> & still_valid = {}, bool enforce_rate_limit = true);
   std::optional<GimbalV3Pose> pose_at(std::uint32_t vision_time_us) const;
   std::optional<protocol::GimbalState> latest_state() const;
   std::optional<GimbalV3StateSample> latest_state_sample() const;
   std::optional<protocol::ControlTelemetry> latest_telemetry() const;
   bool state_fresh() const;
   bool clock_sync_valid() const;
+  std::int64_t clock_sync_remaining_us() const;
   std::optional<std::uint32_t> ec_time_for(std::uint32_t vision_time_us) const;
   double clock_offset_us() const;
   double clock_rtt_us() const;
   GimbalV3LinkCounters counters() const;
 
 private:
+  enum class WriteResult
+  {
+    success,
+    canceled,
+    failed,
+  };
+
   int fd_ = -1;
+  int baud_ = 115200;
   std::atomic<bool> stop_{false};
   std::thread reader_;
   mutable std::mutex tx_mutex_;
@@ -149,7 +161,10 @@ private:
     const gimbal_v3_frame_t & frame, std::chrono::steady_clock::time_point received_at);
   void process_telemetry(const gimbal_v3_frame_t & frame);
   void process_sync_response(const gimbal_v3_frame_t & frame);
-  bool write_full_locked(const std::vector<std::uint8_t> & bytes, const char * purpose);
+  WriteResult write_full_locked(
+    const std::vector<std::uint8_t> & bytes, const char * purpose,
+    std::chrono::milliseconds timeout,
+    const std::function<bool()> & still_valid = {});
   void refresh_parser_counters();
   void record_error(const std::string & error, bool write_error);
 };
