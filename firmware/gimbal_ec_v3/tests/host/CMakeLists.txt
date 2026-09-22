@@ -41,3 +41,14 @@ target_include_directories(test_v3_mailbox PRIVATE
 target_link_libraries(test_v3_mailbox PRIVATE v3_protocol_host GTest::gtest_main)
 target_compile_options(test_v3_mailbox PRIVATE -Wall -Wextra -Werror)
 gtest_discover_tests(test_v3_mailbox)
+
+add_executable(test_v3_aim_world
+  test_v3_aim_world.cpp
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3AimWorld.c"
+)
+target_include_directories(test_v3_aim_world PRIVATE
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Inc"
+)
+target_link_libraries(test_v3_aim_world PRIVATE GTest::gtest_main m)
+target_compile_options(test_v3_aim_world PRIVATE -Wall -Wextra -Werror)
+gtest_discover_tests(test_v3_aim_world TEST_PREFIX "v3_aim_world.")

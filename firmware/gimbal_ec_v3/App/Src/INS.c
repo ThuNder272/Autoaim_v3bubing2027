@@ -61,6 +61,8 @@ static float INS_accel[3] = {0.0f, 0.0f, 0.0f};
 static float INS_mag[3] = {0.0f, 0.0f, 0.0f};
 static float INS_quat[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 float INS_angle[3] = {0.0f, 0.0f, 0.0f};
+static v3_sensor_snapshot_t INS_v3_sensor_snapshot = {0};
+static bool INS_v3_sensor_snapshot_valid = false;
 
 static const float timing_time = 0.001f;
 
@@ -163,6 +165,17 @@ void INS_Task(void const * argument)
         accel_fliter_3[2] = accel_fliter_2[2] * fliter_num[0] + accel_fliter_1[2] * fliter_num[1] + INS_accel[2] * fliter_num[2];
 
         AHRS_update(INS_quat, timing_time, INS_gyro, accel_fliter_3, INS_mag);
+        taskENTER_CRITICAL();
+        INS_v3_sensor_snapshot.q_earth_from_sensor.w = INS_quat[0];
+        INS_v3_sensor_snapshot.q_earth_from_sensor.x = INS_quat[1];
+        INS_v3_sensor_snapshot.q_earth_from_sensor.y = INS_quat[2];
+        INS_v3_sensor_snapshot.q_earth_from_sensor.z = INS_quat[3];
+        INS_v3_sensor_snapshot.gyro_sensor_rad_s.x = INS_gyro[0];
+        INS_v3_sensor_snapshot.gyro_sensor_rad_s.y = INS_gyro[1];
+        INS_v3_sensor_snapshot.gyro_sensor_rad_s.z = INS_gyro[2];
+        INS_v3_sensor_snapshot.sample_time_us = HAL_GetTick() * 1000u;
+        INS_v3_sensor_snapshot_valid = true;
+        taskEXIT_CRITICAL();
         //MahonyAHRSupdate(INS_quat , data_ins.gyro_p , data_ins.gyro_y , data_ins.gyro_r , data_ins.accel_x , data_ins.accel_y , data_ins.accel_z , data_ins.ist8310_a , data_ins.ist8310_b , data_ins.ist8310_c);
         //MahonyAHRSupdate(INS_quat , INS_gyro[0] , INS_gyro[1] , INS_gyro[2] , INS_accel[0] , INS_accel[1] , INS_accel[2] , INS_mag[0] , INS_mag[1] , INS_mag[2]);
         //MahonyAHRSupdateIMU(INS_quat , data_ins.gyro_p , data_ins.gyro_y , data_ins.gyro_r , data_ins.accel_x , data_ins.accel_y , data_ins.accel_z);
@@ -245,6 +258,25 @@ void INS_set_cali_gyro(float cali_scale[3], float cali_offset[3])
 const float *get_INS_quat_point(void)
 {
     return INS_quat;
+}
+
+bool INS_GetV3SensorSnapshot(v3_sensor_snapshot_t *out)
+{
+    bool available;
+
+    if (out == NULL)
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    available = INS_v3_sensor_snapshot_valid;
+    if (available)
+    {
+        *out = INS_v3_sensor_snapshot;
+    }
+    taskEXIT_CRITICAL();
+    return available;
 }
 
 const float *get_INS_angle_point(void)

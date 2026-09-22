@@ -6,6 +6,7 @@
 #include "IST8310.h"
 #include "stdbool.h"
 #include "MahonyAHRS.h"
+#include "V3AimWorld.h"
 
 /**
   * @brief                  C板获取的原始数据信息
@@ -70,5 +71,6 @@ const float *get_INS_angle_point(void);
 const float *get_INS_gryo_point(void);
 const float *get_INS_accel_point(void);
 const float *get_INS_mag_point(void);
+bool INS_GetV3SensorSnapshot(v3_sensor_snapshot_t *out);
 
 #endif
