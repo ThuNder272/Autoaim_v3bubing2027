@@ -114,3 +114,7 @@
   - Fresh Task 7 verification passed the full build and all 8 focused `aim_world_ekf`, `gimbal_frame_ekf`, association, sequential-update, and outpost regressions.
   - Completed and reviewed Task 8 after three focused test-repair rounds: v3 now emits angle-only absolute references from the world AimPoint, while the complete pixel-servo/pulse path remains isolated to legacy mode.
   - Task 8 behavioral coverage now traverses the real `AutoAimBridge::process_frame()` path and detects any eager execution of the legacy pixel-servo helper in v3 mode.
+  - Completed and reviewed Task 9 after four safety-focused fix rounds: runtime now selects one transport, publishes v3 references on an independent 100 Hz schedule, supports shadow mode, traces coherent one-shot TX events, and gates fire on exact acknowledged wire-domain setpoints.
+  - Task 9 added serialized cancellation, snapshot expiry with wire-completion reserve, bounded/drop-accounted trace records, shutdown tail draining, and canonical refresh identity so unchanged 210 FPS updates can accumulate stable evidence without transferring readiness to changed setpoints.
+  - Fresh handoff verification passed the complete build, 5 focused v3/EKF/fire tests, and all 28 project tests with zero failures.
+  - Execution paused after Task 9 for handoff; Task 10 is the next implementation task.
