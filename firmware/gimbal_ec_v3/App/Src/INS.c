@@ -70,6 +70,8 @@ static const float timing_time = 0.001f;
 /*
  * Caller holds the task critical section. Sampling the pending bit on both
  * sides of SysTick->VAL detects a counter reload before composing the time.
+ * This requires the configured 1 kHz SysTick to run continuously (no tickless
+ * idle); see the pure helper contract in V3McuTime.h.
  */
 static uint32_t INS_get_mcu_time_us_locked(void)
 {
@@ -88,7 +90,8 @@ static uint32_t INS_get_mcu_time_us_locked(void)
         current_value = SysTick->VAL;
         pending_after = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
     }
-    while (pending_before != pending_after);
+    while (v3_mcu_time_sample_needs_retry(
+        pending_before, pending_after));
 
     if (!v3_mcu_time_from_systick(
             tick_ms,

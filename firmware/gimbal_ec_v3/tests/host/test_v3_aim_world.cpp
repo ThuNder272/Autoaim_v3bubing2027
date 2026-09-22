@@ -285,6 +285,40 @@ TEST(V3McuTime, ResolvesDistinctSubMillisecondSamplesAndPendingTick)
   EXPECT_LT(first, second);
 }
 
+TEST(V3McuTime, RemainsMonotonicAcrossZeroReloadAndHandledTick)
+{
+  constexpr std::uint32_t reload = 167999U;
+  std::uint32_t before_zero = 0U;
+  std::uint32_t at_zero_pending = 0U;
+  std::uint32_t after_reload_pending = 0U;
+  std::uint32_t after_tick_handled = 0U;
+
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, 1U, false, &before_zero));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, 0U, true, &at_zero_pending));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    42U, reload, reload, true, &after_reload_pending));
+  ASSERT_TRUE(v3_mcu_time_from_systick(
+    43U, reload, 167831U, false, &after_tick_handled));
+
+  EXPECT_EQ(before_zero, 42999U);
+  EXPECT_EQ(at_zero_pending, 43000U);
+  EXPECT_EQ(after_reload_pending, 43000U);
+  EXPECT_EQ(after_tick_handled, 43001U);
+  EXPECT_LE(at_zero_pending - before_zero, 1U);
+  EXPECT_LE(after_reload_pending - at_zero_pending, 1U);
+  EXPECT_LE(after_tick_handled - after_reload_pending, 1U);
+}
+
+TEST(V3McuTime, RetriesWhenPendingChangesAroundCounterRead)
+{
+  EXPECT_FALSE(v3_mcu_time_sample_needs_retry(false, false));
+  EXPECT_FALSE(v3_mcu_time_sample_needs_retry(true, true));
+  EXPECT_TRUE(v3_mcu_time_sample_needs_retry(false, true));
+  EXPECT_TRUE(v3_mcu_time_sample_needs_retry(true, false));
+}
+
 TEST(V3McuTime, PreservesUint32MicrosecondWrapAndRejectsInvalidCounter)
 {
   constexpr std::uint32_t reload = 167999U;
