@@ -10,6 +10,12 @@
 #define V3_AIM_CONTROL_WATCHDOG_HOLD_US UINT32_C(50000)
 #define V3_AIM_CONTROL_WATCHDOG_EXPIRE_US UINT32_C(150000)
 #define V3_AIM_CONTROL_REFERENCE_LIMIT_US INT32_C(50000)
+#define V3_HOLD_REASON_TARGET_LOSS UINT8_C(0x01)
+#define V3_HOLD_REASON_WATCHDOG_STALE UINT8_C(0x02)
+#define V3_HOLD_REASON_WATCHDOG_EXPIRED UINT8_C(0x04)
+#define V3_HOLD_REASON_REFERENCE_TIME UINT8_C(0x08)
+#define V3_HOLD_REASON_EPOCH UINT8_C(0x10)
+#define V3_HOLD_REASON_MECHANICAL UINT8_C(0x20)
 
 typedef struct {
   float angle_set_rad;
@@ -26,6 +32,16 @@ static float clamp_symmetric(float value, float limit)
     return -limit;
   }
   return value;
+}
+
+static float clamp_reference(
+  float value, float limit, bool *was_clamped)
+{
+  const float clamped = clamp_symmetric(value, limit);
+  if (clamped != value) {
+    *was_clamped = true;
+  }
+  return clamped;
 }
 
 static float normalized_limit(float configured_limit)
@@ -72,10 +88,12 @@ static bool reference_values_are_finite(
   return
     isfinite(reference->yaw_ref_rad) &&
     isfinite(reference->pitch_ref_rad) &&
-    isfinite(reference->yaw_rate_ref_rad_s) &&
-    isfinite(reference->pitch_rate_ref_rad_s) &&
-    isfinite(reference->yaw_acc_ref_rad_s2) &&
-    isfinite(reference->pitch_acc_ref_rad_s2);
+    (!reference->velocity_valid ||
+     (isfinite(reference->yaw_rate_ref_rad_s) &&
+      isfinite(reference->pitch_rate_ref_rad_s))) &&
+    (!reference->acceleration_valid ||
+     (isfinite(reference->yaw_acc_ref_rad_s2) &&
+      isfinite(reference->pitch_acc_ref_rad_s2)));
 }
 
 static void reset_axis(v3_axis_control_state_t *axis)
@@ -91,10 +109,104 @@ static void reset_loops(v3_aim_control_t *controller)
   reset_axis(&controller->pitch);
 }
 
+static bool axis_config_is_valid(
+  const v3_axis_control_config_t *config)
+{
+  return
+    isfinite(config->position_kp) &&
+    isfinite(config->rate_kp) &&
+    isfinite(config->rate_ki) &&
+    isfinite(config->rate_kd) &&
+    isfinite(config->integrator_limit) &&
+    config->integrator_limit >= 0.0f &&
+    isfinite(config->rate_limit_rad_s) &&
+    config->rate_limit_rad_s > 0.0f &&
+    isfinite(config->output_limit_normalized) &&
+    config->output_limit_normalized > 0.0f &&
+    config->output_limit_normalized <= 1.0f &&
+    isfinite(config->acceleration_kff) &&
+    isfinite(config->reference_angle_limit_rad) &&
+    config->reference_angle_limit_rad > 0.0f &&
+    isfinite(config->reference_rate_limit_rad_s) &&
+    config->reference_rate_limit_rad_s > 0.0f &&
+    isfinite(config->reference_acceleration_limit_rad_s2) &&
+    config->reference_acceleration_limit_rad_s2 > 0.0f;
+}
+
+static bool control_config_is_valid(
+  const v3_aim_control_config_t *config)
+{
+  return
+    axis_config_is_valid(&config->yaw) &&
+    axis_config_is_valid(&config->pitch) &&
+    isfinite(config->pitch_gravity_k) &&
+    isfinite(config->pitch_gravity_offset_rad) &&
+    isfinite(config->fire_position_tolerance_rad) &&
+    config->fire_position_tolerance_rad >= 0.0f &&
+    isfinite(config->fire_rate_tolerance_rad_s) &&
+    config->fire_rate_tolerance_rad_s >= 0.0f &&
+    isfinite(config->minimum_dt_s) &&
+    isfinite(config->maximum_dt_s) &&
+    config->minimum_dt_s > 0.0f &&
+    config->maximum_dt_s >= config->minimum_dt_s;
+}
+
+static bool attitude_is_finite(
+  const v3_aim_world_snapshot_t *attitude)
+{
+  return
+    isfinite(attitude->yaw_rad) &&
+    isfinite(attitude->pitch_down_rad) &&
+    isfinite(attitude->yaw_rate_rad_s) &&
+    isfinite(attitude->pitch_rate_rad_s);
+}
+
+static bool controller_state_is_finite(
+  const v3_aim_control_t *controller)
+{
+  return
+    isfinite(controller->yaw.integrator) &&
+    isfinite(controller->yaw.previous_error) &&
+    isfinite(controller->pitch.integrator) &&
+    isfinite(controller->pitch.previous_error) &&
+    (!controller->hold_latched ||
+     (isfinite(controller->hold_yaw_rad) &&
+      isfinite(controller->hold_pitch_down_rad)));
+}
+
+static bool output_is_finite(
+  const v3_aim_control_output_t *output)
+{
+  return
+    isfinite(output->yaw_angle_set_rad) &&
+    isfinite(output->pitch_angle_set_rad) &&
+    isfinite(output->yaw_position_error_rad) &&
+    isfinite(output->pitch_position_error_rad) &&
+    isfinite(output->yaw_rate_feedforward_rad_s) &&
+    isfinite(output->pitch_rate_feedforward_rad_s) &&
+    isfinite(output->yaw_rate_request_rad_s) &&
+    isfinite(output->pitch_velocity_request_rad_s) &&
+    isfinite(output->yaw_rate_error_rad_s) &&
+    isfinite(output->pitch_rate_error_rad_s) &&
+    isfinite(output->yaw_current_request_normalized) &&
+    isfinite(output->pitch_torque_request_normalized) &&
+    isfinite(output->yaw_pid.p) &&
+    isfinite(output->yaw_pid.i) &&
+    isfinite(output->yaw_pid.d) &&
+    isfinite(output->yaw_pid.feedforward) &&
+    isfinite(output->pitch_pid.p) &&
+    isfinite(output->pitch_pid.i) &&
+    isfinite(output->pitch_pid.d) &&
+    isfinite(output->pitch_pid.feedforward);
+}
+
 static int32_t float_to_i32_scaled(float value, float scale)
 {
   const double scaled = (double)value * (double)scale;
-  if (!isfinite(value) || scaled >= (double)INT32_MAX) {
+  if (!isfinite(value)) {
+    return 0;
+  }
+  if (scaled >= (double)INT32_MAX) {
     return INT32_MAX;
   }
   if (scaled <= (double)INT32_MIN) {
@@ -106,7 +218,10 @@ static int32_t float_to_i32_scaled(float value, float scale)
 static int16_t float_to_i16_scaled(float value, float scale)
 {
   const double scaled = (double)value * (double)scale;
-  if (!isfinite(value) || scaled >= (double)INT16_MAX) {
+  if (!isfinite(value)) {
+    return 0;
+  }
+  if (scaled >= (double)INT16_MAX) {
     return INT16_MAX;
   }
   if (scaled <= (double)INT16_MIN) {
@@ -226,9 +341,15 @@ static void populate_telemetry(
     float_to_i32_scaled(
       output->pitch_rate_error_rad_s, V3_AIM_CONTROL_MICRO_SCALE);
   output->telemetry.yaw_output_permille =
-    float_to_i16_scaled(output->yaw_current_request_normalized, 1000.0f);
+    float_to_i16_scaled(
+      clamp_symmetric(
+        output->yaw_current_request_normalized, 1.0f),
+      1000.0f);
   output->telemetry.pitch_output_permille =
-    float_to_i16_scaled(output->pitch_torque_request_normalized, 1000.0f);
+    float_to_i16_scaled(
+      clamp_symmetric(
+        output->pitch_torque_request_normalized, 1.0f),
+      1000.0f);
   output->telemetry.yaw_encoder = limits->yaw_encoder;
   output->telemetry.pitch_motor_mdeg = float_to_i16_scaled(
     limits->pitch_motor_rad, 180000.0f / V3_AIM_CONTROL_PI);
@@ -243,12 +364,42 @@ static void populate_telemetry(
     controller->pitch_saturation_count;
 }
 
+static v3_aim_control_output_t numeric_fault_output(
+  v3_aim_control_t *controller,
+  const v3_reference_input_t *reference,
+  const v3_aim_world_snapshot_t *attitude,
+  const v3_aim_control_limits_t *limits,
+  float dt_s)
+{
+  v3_aim_control_output_t output = {0};
+  reset_loops(controller);
+  controller->hold_latched = false;
+  controller->previous_mode = V3_CONTROL_FAULT;
+  controller->previous_watchdog_state = 0u;
+  controller->previous_hold_reasons = 0u;
+  controller->previous_reference_epoch =
+    reference != NULL ? reference->pose_epoch : 0u;
+  controller->previous_attitude_epoch =
+    attitude != NULL ? attitude->pose_epoch : 0u;
+  controller->initialized = true;
+
+  output.mode = V3_CONTROL_FAULT;
+  output.status_flags = V3_STATUS_LOOP_TIMING_FAULT;
+  output.fault_flags = V3_CONTROL_FAULT_NUMERIC;
+  if (limits != NULL) {
+    populate_telemetry(controller, &output, limits, dt_s);
+  }
+  return output;
+}
+
 v3_aim_control_config_t v3_aim_control_default_config(void)
 {
   const v3_axis_control_config_t yaw = {
-    4.0f, 0.5f, 0.1f, 0.0f, 0.3f, 3.0f, 1.0f, 0.0f};
+    4.0f, 0.5f, 0.1f, 0.0f, 0.3f, 3.0f, 1.0f, 0.0f,
+    V3_AIM_CONTROL_PI, 20.0f, 200.0f};
   const v3_axis_control_config_t pitch = {
-    4.0f, 0.5f, 0.1f, 0.0f, 0.3f, 3.0f, 1.0f, 0.0f};
+    4.0f, 0.5f, 0.1f, 0.0f, 0.3f, 3.0f, 1.0f, 0.0f,
+    0.5f * V3_AIM_CONTROL_PI, 20.0f, 200.0f};
   v3_aim_control_config_t config;
   config.yaw = yaw;
   config.pitch = pitch;
@@ -256,6 +407,7 @@ v3_aim_control_config_t v3_aim_control_default_config(void)
   config.pitch_gravity_offset_rad = 0.0f;
   config.fire_position_tolerance_rad = 0.01f;
   config.fire_rate_tolerance_rad_s = 0.1f;
+  config.minimum_dt_s = 0.0001f;
   config.maximum_dt_s = 0.02f;
   return config;
 }
@@ -267,6 +419,18 @@ void v3_aim_control_init(v3_aim_control_t *controller)
     *controller = empty;
     controller->previous_mode = V3_CONTROL_MANUAL_OR_IDLE;
   }
+}
+
+uint16_t v3_aim_control_take_dt_max_us(
+  v3_aim_control_t *controller)
+{
+  uint16_t maximum;
+  if (controller == NULL) {
+    return 0u;
+  }
+  maximum = controller->control_loop_dt_max_us;
+  controller->control_loop_dt_max_us = 0u;
+  return maximum;
 }
 
 v3_reference_input_t v3_reference_input_from_mailbox(
@@ -333,8 +497,12 @@ v3_aim_control_output_t v3_aim_control_step(
   bool mode_transition;
   bool epoch_transition;
   bool watchdog_transition;
+  bool hold_reason_transition;
   bool yaw_saturated = false;
   bool pitch_saturated = false;
+  bool yaw_reference_clamped = false;
+  bool pitch_reference_clamped = false;
+  uint8_t hold_reasons = 0u;
   float yaw_acceleration_feedforward;
   float pitch_feedforward;
 
@@ -343,14 +511,23 @@ v3_aim_control_output_t v3_aim_control_step(
       attitude == NULL || limits == NULL || config == NULL) {
     output.mode = V3_CONTROL_FAULT;
     output.status_flags = V3_STATUS_LOOP_TIMING_FAULT;
+    output.fault_flags = V3_CONTROL_FAULT_NUMERIC;
     return output;
   }
 
   timing_valid =
-    isfinite(dt_s) && dt_s > 0.0f &&
-    isfinite(config->maximum_dt_s) &&
-    config->maximum_dt_s > 0.0f &&
+    isfinite(dt_s) &&
+    dt_s >= config->minimum_dt_s &&
     dt_s <= config->maximum_dt_s;
+  if (!control_config_is_valid(config) ||
+      !timing_valid ||
+      !attitude_is_finite(attitude) ||
+      !isfinite(limits->pitch_motor_rad) ||
+      !reference_values_are_finite(reference) ||
+      !controller_state_is_finite(controller)) {
+    return numeric_fault_output(
+      controller, reference, attitude, limits, dt_s);
+  }
   if (attitude->valid) {
     output.status_flags |=
       V3_STATUS_IMU_VALID | V3_STATUS_ATTITUDE_VALID;
@@ -380,9 +557,7 @@ v3_aim_control_output_t v3_aim_control_step(
       output.status_flags |= V3_STATUS_POSE_EPOCH_MISMATCH;
     }
 
-    if (!reference_values_are_finite(reference)) {
-      reference_time_fault = true;
-    } else if (reference->time_sync_valid) {
+    if (reference->time_sync_valid) {
       dt_ref_us = modular_us_delta(
         now_us, reference->reference_time_ec_us);
       if (dt_ref_us < -V3_AIM_CONTROL_REFERENCE_LIMIT_US ||
@@ -392,12 +567,26 @@ v3_aim_control_output_t v3_aim_control_step(
     }
     if (reference_time_fault) {
       output.status_flags |= V3_STATUS_REFERENCE_TIME_FAULT;
-      if (watchdog_state == 0u) {
-        watchdog_state = 1u;
-      }
     }
     if (watchdog_state != 0u) {
       output.status_flags |= V3_STATUS_WATCHDOG_HOLD;
+    }
+    if (!reference->target_valid) {
+      hold_reasons |= V3_HOLD_REASON_TARGET_LOSS;
+    }
+    if (watchdog_state == 1u) {
+      hold_reasons |= V3_HOLD_REASON_WATCHDOG_STALE;
+    } else if (watchdog_state == 2u) {
+      hold_reasons |= V3_HOLD_REASON_WATCHDOG_EXPIRED;
+    }
+    if (reference_time_fault) {
+      hold_reasons |= V3_HOLD_REASON_REFERENCE_TIME;
+    }
+    if (epoch_mismatch) {
+      hold_reasons |= V3_HOLD_REASON_EPOCH;
+    }
+    if (limits->yaw_limit_active || limits->pitch_limit_active) {
+      hold_reasons |= V3_HOLD_REASON_MECHANICAL;
     }
 
     if (reference->target_valid &&
@@ -407,7 +596,8 @@ v3_aim_control_output_t v3_aim_control_step(
     }
 
     if (!reference->target_valid || epoch_mismatch ||
-        reference_time_fault || watchdog_state != 0u) {
+        reference_time_fault || watchdog_state != 0u ||
+        limits->yaw_limit_active || limits->pitch_limit_active) {
       output.mode = V3_CONTROL_AUTO_HOLD;
     } else {
       output.mode = V3_CONTROL_AUTO_TRACK;
@@ -424,12 +614,17 @@ v3_aim_control_output_t v3_aim_control_step(
   watchdog_transition =
     controller->initialized &&
     watchdog_state != controller->previous_watchdog_state;
-  if (mode_transition || epoch_transition || watchdog_transition) {
+  hold_reason_transition =
+    controller->initialized &&
+    hold_reasons != controller->previous_hold_reasons;
+  if (mode_transition || epoch_transition || watchdog_transition ||
+      hold_reason_transition) {
     reset_loops(controller);
   }
 
   if (output.mode == V3_CONTROL_AUTO_HOLD && attitude->valid) {
-    if (!controller->hold_latched || mode_transition || epoch_transition) {
+    if (!controller->hold_latched || mode_transition || epoch_transition ||
+        hold_reason_transition) {
       controller->hold_yaw_rad = attitude->yaw_rad;
       controller->hold_pitch_down_rad = attitude->pitch_down_rad;
       controller->hold_latched = true;
@@ -439,28 +634,68 @@ v3_aim_control_output_t v3_aim_control_step(
   } else if (output.mode == V3_CONTROL_AUTO_TRACK) {
     const float dt_ref_s =
       (float)dt_ref_us / V3_AIM_CONTROL_MICRO_SCALE;
-    const float yaw_rate = reference->velocity_valid ?
+    float yaw_angle = clamp_reference(
+      reference->yaw_ref_rad,
+      config->yaw.reference_angle_limit_rad,
+      &yaw_reference_clamped);
+    float pitch_angle = clamp_reference(
+      reference->pitch_ref_rad,
+      config->pitch.reference_angle_limit_rad,
+      &pitch_reference_clamped);
+    float yaw_rate = reference->velocity_valid ?
       reference->yaw_rate_ref_rad_s : 0.0f;
-    const float pitch_rate = reference->velocity_valid ?
+    float pitch_rate = reference->velocity_valid ?
       reference->pitch_rate_ref_rad_s : 0.0f;
-    const float yaw_acceleration = reference->acceleration_valid ?
+    float yaw_acceleration = reference->acceleration_valid ?
       reference->yaw_acc_ref_rad_s2 : 0.0f;
-    const float pitch_acceleration = reference->acceleration_valid ?
+    float pitch_acceleration = reference->acceleration_valid ?
       reference->pitch_acc_ref_rad_s2 : 0.0f;
 
+    yaw_rate = clamp_reference(
+      yaw_rate,
+      config->yaw.reference_rate_limit_rad_s,
+      &yaw_reference_clamped);
+    pitch_rate = clamp_reference(
+      pitch_rate,
+      config->pitch.reference_rate_limit_rad_s,
+      &pitch_reference_clamped);
+    yaw_acceleration = clamp_reference(
+      yaw_acceleration,
+      config->yaw.reference_acceleration_limit_rad_s2,
+      &yaw_reference_clamped);
+    pitch_acceleration = clamp_reference(
+      pitch_acceleration,
+      config->pitch.reference_acceleration_limit_rad_s2,
+      &pitch_reference_clamped);
     controller->hold_latched = false;
     yaw_reference = evaluate_axis_reference(
-      reference->yaw_ref_rad,
+      yaw_angle,
       yaw_rate,
       yaw_acceleration,
       dt_ref_s,
       reference->time_sync_valid);
     pitch_reference = evaluate_axis_reference(
-      reference->pitch_ref_rad,
+      pitch_angle,
       pitch_rate,
       pitch_acceleration,
       dt_ref_s,
       reference->time_sync_valid);
+    yaw_reference.angle_set_rad = clamp_reference(
+      yaw_reference.angle_set_rad,
+      config->yaw.reference_angle_limit_rad,
+      &yaw_reference_clamped);
+    pitch_reference.angle_set_rad = clamp_reference(
+      pitch_reference.angle_set_rad,
+      config->pitch.reference_angle_limit_rad,
+      &pitch_reference_clamped);
+    yaw_reference.rate_feedforward_rad_s = clamp_reference(
+      yaw_reference.rate_feedforward_rad_s,
+      config->yaw.reference_rate_limit_rad_s,
+      &yaw_reference_clamped);
+    pitch_reference.rate_feedforward_rad_s = clamp_reference(
+      pitch_reference.rate_feedforward_rad_s,
+      config->pitch.reference_rate_limit_rad_s,
+      &pitch_reference_clamped);
   } else {
     controller->hold_latched = false;
   }
@@ -517,31 +752,44 @@ v3_aim_control_output_t v3_aim_control_step(
       config->pitch_gravity_k *
       sinf(limits->pitch_motor_rad +
            config->pitch_gravity_offset_rad);
-    output.yaw_current_request_normalized = run_rate_pid(
-      &controller->yaw,
-      &config->yaw,
-      output.yaw_rate_error_rad_s,
-      dt_s,
-      yaw_acceleration_feedforward,
-      &output.yaw_pid,
-      &yaw_saturated);
-    output.pitch_torque_request_normalized = run_rate_pid(
-      &controller->pitch,
-      &config->pitch,
-      output.pitch_rate_error_rad_s,
-      dt_s,
-      pitch_feedforward,
-      &output.pitch_pid,
-      &pitch_saturated);
-    yaw_saturated = yaw_saturated || yaw_rate_saturated;
-    pitch_saturated = pitch_saturated || pitch_rate_saturated;
-
     if (limits->yaw_limit_active) {
-      output.yaw_current_request_normalized = 0.0f;
+      reset_axis(&controller->yaw);
+    } else {
+      output.yaw_current_request_normalized = run_rate_pid(
+        &controller->yaw,
+        &config->yaw,
+        output.yaw_rate_error_rad_s,
+        dt_s,
+        yaw_acceleration_feedforward,
+        &output.yaw_pid,
+        &yaw_saturated);
     }
     if (limits->pitch_limit_active) {
-      output.pitch_torque_request_normalized = 0.0f;
+      reset_axis(&controller->pitch);
+    } else {
+      output.pitch_torque_request_normalized = run_rate_pid(
+        &controller->pitch,
+        &config->pitch,
+        output.pitch_rate_error_rad_s,
+        dt_s,
+        pitch_feedforward,
+        &output.pitch_pid,
+        &pitch_saturated);
     }
+    yaw_saturated =
+      yaw_saturated || yaw_rate_saturated || yaw_reference_clamped;
+    pitch_saturated =
+      pitch_saturated || pitch_rate_saturated || pitch_reference_clamped;
+  }
+
+  if (yaw_reference_clamped || pitch_reference_clamped) {
+    output.fault_flags |= V3_CONTROL_FAULT_REFERENCE_CLAMPED;
+  }
+
+  if (!output_is_finite(&output) ||
+      !controller_state_is_finite(controller)) {
+    return numeric_fault_output(
+      controller, reference, attitude, limits, dt_s);
   }
 
   if (yaw_saturated) {
@@ -583,6 +831,7 @@ v3_aim_control_output_t v3_aim_control_step(
   populate_telemetry(controller, &output, limits, dt_s);
   controller->previous_mode = output.mode;
   controller->previous_watchdog_state = watchdog_state;
+  controller->previous_hold_reasons = hold_reasons;
   controller->previous_reference_epoch = reference->pose_epoch;
   controller->previous_attitude_epoch = attitude->pose_epoch;
   controller->initialized = true;

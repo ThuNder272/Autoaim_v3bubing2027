@@ -33,6 +33,10 @@ extern "C" {
 #define V3_STATUS_LOOP_TIMING_FAULT UINT16_C(0x0800)
 #define V3_STATUS_REFERENCE_TIME_FAULT UINT16_C(0x1000)
 
+/* Controller-local diagnostics; 0x81 status bits 13..15 remain reserved. */
+#define V3_CONTROL_FAULT_NUMERIC UINT16_C(0x0001)
+#define V3_CONTROL_FAULT_REFERENCE_CLAMPED UINT16_C(0x0002)
+
 typedef enum {
   V3_CONTROL_MANUAL_OR_IDLE = GIMBAL_V3_CONTROL_MODE_MANUAL_OR_IDLE,
   V3_CONTROL_AUTO_HOLD = GIMBAL_V3_CONTROL_MODE_AUTO_HOLD,
@@ -69,6 +73,9 @@ typedef struct {
   float rate_limit_rad_s;
   float output_limit_normalized;
   float acceleration_kff;
+  float reference_angle_limit_rad;
+  float reference_rate_limit_rad_s;
+  float reference_acceleration_limit_rad_s2;
 } v3_axis_control_config_t;
 
 typedef struct {
@@ -78,10 +85,16 @@ typedef struct {
   float pitch_gravity_offset_rad;
   float fire_position_tolerance_rad;
   float fire_rate_tolerance_rad_s;
+  float minimum_dt_s;
   float maximum_dt_s;
 } v3_aim_control_config_t;
 
 typedef struct {
+  /*
+   * The current hardware boundary reports non-directional limit switches.
+   * While active, the controller therefore fails safe by holding both axes
+   * and resetting/skipping PID state on the affected axis.
+   */
   bool yaw_limit_active;
   bool pitch_limit_active;
   bool safety_fire_permitted;
@@ -116,6 +129,7 @@ typedef struct {
   uint16_t control_loop_dt_max_us;
   v3_control_mode_t previous_mode;
   uint8_t previous_watchdog_state;
+  uint8_t previous_hold_reasons;
   bool hold_latched;
   bool initialized;
 } v3_aim_control_t;
@@ -123,6 +137,7 @@ typedef struct {
 typedef struct {
   v3_control_mode_t mode;
   uint16_t status_flags;
+  uint16_t fault_flags;
   bool fire_output;
   float yaw_angle_set_rad;
   float pitch_angle_set_rad;
@@ -143,6 +158,13 @@ typedef struct {
 
 v3_aim_control_config_t v3_aim_control_default_config(void);
 void v3_aim_control_init(v3_aim_control_t *controller);
+
+/*
+ * Same-owner-context telemetry boundary: returns the largest valid measured
+ * loop period since the previous take, then starts a new 20 Hz window.
+ */
+uint16_t v3_aim_control_take_dt_max_us(
+  v3_aim_control_t *controller);
 
 v3_reference_input_t v3_reference_input_from_mailbox(
   const v3_command_snapshot_t *snapshot, bool available);

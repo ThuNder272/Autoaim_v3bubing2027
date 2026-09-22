@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace {
 
@@ -59,6 +60,27 @@ class V3AimControlTest : public ::testing::Test {
   v3_aim_control_limits_t limits_{};
   v3_aim_world_snapshot_t attitude_{};
 };
+
+void expect_numeric_fault(const v3_aim_control_output_t &output)
+{
+  EXPECT_EQ(output.mode, V3_CONTROL_FAULT);
+  EXPECT_NE(output.fault_flags & V3_CONTROL_FAULT_NUMERIC, 0U);
+  EXPECT_FALSE(output.fire_output);
+  EXPECT_FLOAT_EQ(output.yaw_current_request_normalized, 0.0F);
+  EXPECT_FLOAT_EQ(output.pitch_torque_request_normalized, 0.0F);
+  EXPECT_FLOAT_EQ(output.yaw_rate_request_rad_s, 0.0F);
+  EXPECT_FLOAT_EQ(output.pitch_velocity_request_rad_s, 0.0F);
+  EXPECT_TRUE(std::isfinite(output.yaw_pid.p));
+  EXPECT_TRUE(std::isfinite(output.yaw_pid.i));
+  EXPECT_TRUE(std::isfinite(output.yaw_pid.d));
+  EXPECT_TRUE(std::isfinite(output.pitch_pid.p));
+  EXPECT_TRUE(std::isfinite(output.pitch_pid.i));
+  EXPECT_TRUE(std::isfinite(output.pitch_pid.d));
+  EXPECT_GE(output.telemetry.yaw_output_permille, -1000);
+  EXPECT_LE(output.telemetry.yaw_output_permille, 1000);
+  EXPECT_GE(output.telemetry.pitch_output_permille, -1000);
+  EXPECT_LE(output.telemetry.pitch_output_permille, 1000);
+}
 
 TEST_F(V3AimControlTest, SelectsManualHoldTrackAndEpochMismatchModes)
 {
@@ -120,6 +142,33 @@ TEST_F(V3AimControlTest, FirstTargetLossLatchesMeasuredAnglesNotZeroSentinel)
   const auto latched_hold = run(reference);
   EXPECT_NEAR(latched_hold.yaw_angle_set_rad, 0.42F, 1.0e-6F);
   EXPECT_NEAR(latched_hold.pitch_angle_set_rad, -0.17F, 1.0e-6F);
+}
+
+TEST_F(V3AimControlTest, SameModeHoldReasonChangesRelatchMeasuredAttitude)
+{
+  auto reference = valid_reference();
+  attitude_.yaw_rad = 0.2F;
+  attitude_.pitch_down_rad = -0.1F;
+  const auto watchdog_hold = run(reference, 60U);
+  ASSERT_EQ(watchdog_hold.mode, V3_CONTROL_AUTO_HOLD);
+  ASSERT_NEAR(watchdog_hold.yaw_angle_set_rad, 0.2F, 1.0e-6F);
+
+  attitude_.yaw_rad = 0.6F;
+  attitude_.pitch_down_rad = 0.3F;
+  reference.target_valid = false;
+  const auto no_target_hold = run(reference, 10U);
+  EXPECT_EQ(no_target_hold.mode, V3_CONTROL_AUTO_HOLD);
+  EXPECT_NEAR(no_target_hold.yaw_angle_set_rad, 0.6F, 1.0e-6F);
+  EXPECT_NEAR(no_target_hold.pitch_angle_set_rad, 0.3F, 1.0e-6F);
+
+  attitude_.yaw_rad = -0.4F;
+  attitude_.pitch_down_rad = -0.2F;
+  reference.target_valid = true;
+  reference.reference_time_ec_us = kNowUs - 51'000U;
+  const auto reference_time_hold = run(reference, 10U);
+  EXPECT_EQ(reference_time_hold.mode, V3_CONTROL_AUTO_HOLD);
+  EXPECT_NEAR(reference_time_hold.yaw_angle_set_rad, -0.4F, 1.0e-6F);
+  EXPECT_NEAR(reference_time_hold.pitch_angle_set_rad, -0.2F, 1.0e-6F);
 }
 
 TEST_F(V3AimControlTest, PositiveYawErrorProducesPositiveRateAndCurrent)
@@ -184,6 +233,29 @@ TEST_F(V3AimControlTest, SaturationClampsOutputSetsFlagAndPreventsWindup)
   EXPECT_NEAR(repeated.yaw_pid.i, 0.0F, 1.0e-7F);
 }
 
+TEST_F(V3AimControlTest, ClampsReferenceToConfiguredAxisSafetyBounds)
+{
+  config_.yaw.reference_angle_limit_rad = 0.2F;
+  config_.yaw.reference_rate_limit_rad_s = 0.3F;
+  config_.yaw.reference_acceleration_limit_rad_s2 = 0.4F;
+  config_.yaw.position_kp = 0.0F;
+  config_.yaw.rate_kp = 0.0F;
+  config_.yaw.acceleration_kff = 1.0F;
+  auto reference = valid_reference();
+  reference.yaw_ref_rad = 0.5F;
+  reference.yaw_rate_ref_rad_s = 0.6F;
+  reference.yaw_acc_ref_rad_s2 = 0.7F;
+
+  const auto output = run(reference);
+  EXPECT_FLOAT_EQ(output.yaw_angle_set_rad, 0.2F);
+  EXPECT_FLOAT_EQ(output.yaw_rate_feedforward_rad_s, 0.3F);
+  EXPECT_FLOAT_EQ(output.yaw_pid.feedforward, 0.4F);
+  EXPECT_NE(output.status_flags & V3_STATUS_YAW_SATURATED, 0U);
+  EXPECT_NE(
+    output.fault_flags & V3_CONTROL_FAULT_REFERENCE_CLAMPED, 0U);
+  EXPECT_FALSE(output.fire_output);
+}
+
 TEST_F(V3AimControlTest, ModeEpochAndWatchdogTransitionsResetIntegrators)
 {
   config_.yaw.position_kp = 1.0F;
@@ -218,7 +290,7 @@ TEST_F(V3AimControlTest, DerivativeUsesMeasuredDt)
   config_.yaw.rate_ki = 0.0F;
   config_.yaw.rate_kd = 1.0F;
   config_.yaw.rate_limit_rad_s = 10.0F;
-  config_.yaw.output_limit_normalized = 10.0F;
+  config_.yaw.output_limit_normalized = 1.0F;
   auto reference = valid_reference();
   reference.time_sync_valid = false;
   reference.yaw_rate_ref_rad_s = 0.0F;
@@ -234,6 +306,70 @@ TEST_F(V3AimControlTest, DerivativeUsesMeasuredDt)
   reference.yaw_rate_ref_rad_s = 0.001F;
   const auto fast = run(reference, 10U, 0.002F, kNowUs + 2'000U);
   EXPECT_NEAR(fast.yaw_pid.d, 0.5F, 1.0e-5F);
+}
+
+TEST_F(V3AimControlTest, RejectsTinyNonfiniteAndOutOfRangeMeasuredDt)
+{
+  const float bad_dt_values[] = {
+    0.0F,
+    1.0e-8F,
+    config_.maximum_dt_s + 0.001F,
+    std::numeric_limits<float>::quiet_NaN(),
+    std::numeric_limits<float>::infinity()};
+
+  for (const float bad_dt : bad_dt_values) {
+    SCOPED_TRACE(bad_dt);
+    v3_aim_control_init(&controller_);
+    expect_numeric_fault(run(valid_reference(), 10U, bad_dt));
+    EXPECT_FLOAT_EQ(controller_.yaw.integrator, 0.0F);
+    EXPECT_FALSE(controller_.yaw.derivative_initialized);
+  }
+}
+
+TEST_F(V3AimControlTest, RejectsNonfiniteAttitudeConfigLimitsAndIntermediate)
+{
+  attitude_.yaw_rad = std::numeric_limits<float>::quiet_NaN();
+  expect_numeric_fault(run(valid_reference()));
+
+  attitude_.yaw_rad = 0.0F;
+  config_.yaw.rate_kp = std::numeric_limits<float>::infinity();
+  expect_numeric_fault(run(valid_reference()));
+
+  config_ = v3_aim_control_default_config();
+  limits_.pitch_motor_rad = std::numeric_limits<float>::infinity();
+  expect_numeric_fault(run(valid_reference()));
+
+  limits_.pitch_motor_rad = 0.0F;
+  config_.yaw.output_limit_normalized = 1.5F;
+  expect_numeric_fault(run(valid_reference()));
+
+  config_ = v3_aim_control_default_config();
+  config_.yaw.rate_kp = std::numeric_limits<float>::max();
+  auto reference = valid_reference();
+  reference.yaw_ref_rad = 1.0F;
+  expect_numeric_fault(run(reference));
+}
+
+TEST_F(V3AimControlTest, NumericFaultResetsPoisonedPidAndRecoversCleanly)
+{
+  config_.yaw.position_kp = 1.0F;
+  config_.yaw.rate_kp = 0.0F;
+  config_.yaw.rate_ki = 1.0F;
+  config_.yaw.rate_kd = 1.0F;
+  auto reference = valid_reference();
+  reference.yaw_ref_rad = 0.2F;
+  ASSERT_GT(run(reference).yaw_pid.i, 0.0F);
+
+  reference.yaw_ref_rad = std::numeric_limits<float>::quiet_NaN();
+  expect_numeric_fault(run(reference));
+  EXPECT_FLOAT_EQ(controller_.yaw.integrator, 0.0F);
+  EXPECT_FALSE(controller_.yaw.derivative_initialized);
+
+  reference.yaw_ref_rad = attitude_.yaw_rad;
+  const auto recovered = run(reference);
+  EXPECT_EQ(recovered.mode, V3_CONTROL_AUTO_TRACK);
+  EXPECT_NEAR(recovered.yaw_current_request_normalized, 0.0F, 1.0e-7F);
+  EXPECT_NEAR(recovered.yaw_pid.d, 0.0F, 1.0e-7F);
 }
 
 TEST_F(V3AimControlTest, SynchronizedReferenceExtrapolatesAngleRateAndAcceleration)
@@ -260,7 +396,8 @@ TEST_F(V3AimControlTest, ReferenceTimestampFaultIsIndependentOfReceiveAge)
   const auto output = run(reference, 10U);
 
   EXPECT_NE(output.status_flags & V3_STATUS_REFERENCE_TIME_FAULT, 0U);
-  EXPECT_NE(output.status_flags & V3_STATUS_WATCHDOG_HOLD, 0U);
+  EXPECT_EQ(output.status_flags & V3_STATUS_WATCHDOG_HOLD, 0U);
+  EXPECT_EQ(controller_.previous_watchdog_state, 0U);
   EXPECT_EQ(output.mode, V3_CONTROL_AUTO_HOLD);
   EXPECT_FALSE(output.fire_output);
 }
@@ -296,6 +433,29 @@ TEST_F(V3AimControlTest, MechanicalLimitAndInvalidTimingFailSafeFire)
   EXPECT_NE(bad_dt.status_flags & V3_STATUS_LOOP_TIMING_FAULT, 0U);
   EXPECT_EQ(bad_dt.mode, V3_CONTROL_FAULT);
   EXPECT_FALSE(bad_dt.fire_output);
+}
+
+TEST_F(V3AimControlTest, MechanicalLimitResetsAxisPidAndHasNoReleaseKick)
+{
+  config_.yaw.position_kp = 1.0F;
+  config_.yaw.rate_kp = 0.0F;
+  config_.yaw.rate_ki = 1.0F;
+  auto reference = valid_reference();
+  reference.yaw_ref_rad = 0.2F;
+  ASSERT_GT(run(reference).yaw_pid.i, 0.0F);
+
+  limits_.yaw_limit_active = true;
+  const auto limited = run(reference);
+  EXPECT_EQ(limited.mode, V3_CONTROL_AUTO_HOLD);
+  EXPECT_FLOAT_EQ(limited.yaw_current_request_normalized, 0.0F);
+  EXPECT_FLOAT_EQ(controller_.yaw.integrator, 0.0F);
+  EXPECT_FALSE(controller_.yaw.derivative_initialized);
+
+  limits_.yaw_limit_active = false;
+  reference.yaw_ref_rad = attitude_.yaw_rad;
+  const auto released = run(reference);
+  EXPECT_NEAR(released.yaw_current_request_normalized, 0.0F, 1.0e-7F);
+  EXPECT_NEAR(released.yaw_pid.i, 0.0F, 1.0e-7F);
 }
 
 TEST_F(V3AimControlTest, FireOutputRequiresEverySafetyGate)
@@ -381,6 +541,26 @@ TEST_F(V3AimControlTest, ProducesExactWireTelemetryAndPidTerms)
   EXPECT_EQ(output.telemetry.rx_drop_count, 9U);
   EXPECT_GT(output.yaw_pid.p, 0.0F);
   EXPECT_GT(output.yaw_pid.i, 0.0F);
+}
+
+TEST_F(V3AimControlTest, TakesAndResetsTelemetryDtMaximumWindow)
+{
+  auto reference = valid_reference();
+  EXPECT_EQ(
+    run(reference, 10U, 0.002F).telemetry.control_loop_dt_max_us,
+    2000U);
+  EXPECT_EQ(
+    run(reference, 10U, 0.004F, kNowUs + 4'000U)
+      .telemetry.control_loop_dt_max_us,
+    4000U);
+
+  EXPECT_EQ(v3_aim_control_take_dt_max_us(&controller_), 4000U);
+  EXPECT_EQ(v3_aim_control_take_dt_max_us(&controller_), 0U);
+  EXPECT_EQ(v3_aim_control_take_dt_max_us(nullptr), 0U);
+  EXPECT_EQ(
+    run(reference, 10U, 0.003F, kNowUs + 7'000U)
+      .telemetry.control_loop_dt_max_us,
+    3000U);
 }
 
 TEST(V3AimControlConversions, KeepMotorUnitsAtNamedIntegrationBoundaries)
