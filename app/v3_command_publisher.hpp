@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -31,6 +32,7 @@ struct V3CommandSnapshot
 struct V3PublishRecord
 {
   std::uint64_t transaction_sequence = 0;
+  std::uint64_t dropped_events_total = 0;
   bool reference_sent = false;
   io::GimbalV3SendStatus send_status = io::GimbalV3SendStatus::failed;
   std::optional<protocol::GimbalReference> sent_reference;
@@ -51,7 +53,7 @@ public:
     bool control_enable, std::chrono::milliseconds publish_interval,
     bool autostart = true, std::chrono::milliseconds state_timeout = std::chrono::milliseconds(50),
     std::chrono::milliseconds snapshot_timeout = std::chrono::milliseconds(100),
-    std::function<void()> pre_send_hook = {});
+    std::function<void()> pre_send_hook = {}, std::size_t record_capacity = 128);
   ~V3CommandPublisher();
 
   V3CommandPublisher(const V3CommandPublisher &) = delete;
@@ -64,6 +66,8 @@ public:
   V3PublishRecord publish_once();
   V3PublishRecord latest_record() const;
   std::vector<V3PublishRecord> drain_records();
+  std::vector<V3PublishRecord> stop_and_drain_records();
+  std::uint64_t dropped_record_count() const;
 
 private:
   struct StoredSnapshot
@@ -87,6 +91,7 @@ private:
   std::chrono::milliseconds state_timeout_;
   std::chrono::milliseconds snapshot_timeout_;
   std::function<void()> pre_send_hook_;
+  std::size_t record_capacity_ = 128;
   std::atomic<bool> stop_{true};
   std::thread thread_;
   mutable std::mutex publish_mutex_;
@@ -98,13 +103,15 @@ private:
   std::deque<SentCommand> sent_commands_;
   std::atomic<std::uint64_t> snapshot_generation_{0};
   std::uint64_t next_transaction_sequence_ = 1;
+  std::uint64_t dropped_record_count_ = 0;
   bool fire_request_next_ = false;
 
   static std::uint32_t vision_now_us();
   V3PublishRecord publish_once_impl(bool enforce_rate_limit);
   std::optional<SentCommand> acknowledged_command(
     const std::optional<io::GimbalV3StateSample> & state) const;
-  void store_record(const V3PublishRecord & record);
+  void invalidate_fire_readiness();
+  void store_record(V3PublishRecord & record);
   void run();
 };
 

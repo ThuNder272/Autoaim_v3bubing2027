@@ -598,7 +598,23 @@ int Runtime::run()
   }
 
   if (v3_publisher_) {
-    v3_publisher_->stop();
+    const auto tail_records = v3_publisher_->stop_and_drain_records();
+    if (trace_writer_.enabled()) {
+      const cv::Size no_frame;
+      const std::vector<vision::Detection2D> no_detections;
+      const protocol::AimPacketCommand no_packet;
+      const tracking::TrackResult no_track;
+      for (const auto & record : tail_records) {
+        DebugFrameState tail_debug;
+        tail_debug.frame_id = frame_index_;
+        tail_debug.status = "SHUTDOWN";
+        populate_v3_debug(tail_debug, record);
+        trace_writer_.write(
+          FrameTrace::build(
+            no_frame, std::chrono::steady_clock::now(), no_detections,
+            no_packet, no_track, tail_debug));
+      }
+    }
   }
   trace_writer_.flush();
   session_recorder_.flush();

@@ -1,5 +1,6 @@
 #include "app/v3_command_publisher.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <limits>
@@ -13,6 +14,44 @@ namespace app
 namespace
 {
 constexpr auto kTransactionSafetyMargin = std::chrono::milliseconds(20);
+
+bool same_setpoint(
+  const protocol::GimbalReference & desired,
+  const protocol::GimbalReference & acknowledged,
+  const std::optional<std::uint32_t> expected_reference_time)
+{
+  constexpr double kWireTolerance = 1.1e-6;
+  if (!expected_reference_time ||
+      acknowledged.reference_time_ec_us != *expected_reference_time ||
+      desired.pose_epoch != acknowledged.pose_epoch ||
+      desired.target_valid != acknowledged.target_valid ||
+      desired.velocity_valid != acknowledged.velocity_valid ||
+      desired.acceleration_valid != acknowledged.acceleration_valid ||
+      std::abs(std::remainder(
+        desired.yaw_rad - acknowledged.yaw_rad, 2.0 * std::numbers::pi)) >
+      kWireTolerance ||
+      std::abs(desired.pitch_down_rad - acknowledged.pitch_down_rad) >
+      kWireTolerance)
+  {
+    return false;
+  }
+  if (desired.velocity_valid &&
+      (std::abs(desired.yaw_rate_rad_s - acknowledged.yaw_rate_rad_s) >
+      kWireTolerance ||
+      std::abs(
+        desired.pitch_down_rate_rad_s - acknowledged.pitch_down_rate_rad_s) >
+      kWireTolerance))
+  {
+    return false;
+  }
+  return !desired.acceleration_valid ||
+         (std::abs(
+            desired.yaw_acceleration_rad_s2 -
+            acknowledged.yaw_acceleration_rad_s2) <= kWireTolerance &&
+          std::abs(
+            desired.pitch_down_acceleration_rad_s2 -
+            acknowledged.pitch_down_acceleration_rad_s2) <= kWireTolerance);
+}
 }
 
 V3CommandPublisher::V3CommandPublisher(
@@ -20,14 +59,15 @@ V3CommandPublisher::V3CommandPublisher(
   const bool control_enable, const std::chrono::milliseconds publish_interval,
   const bool autostart, const std::chrono::milliseconds state_timeout,
   const std::chrono::milliseconds snapshot_timeout,
-  std::function<void()> pre_send_hook)
+  std::function<void()> pre_send_hook, const std::size_t record_capacity)
 : link_(link),
   fire_controller_(fire_controller),
   control_enable_(control_enable),
   publish_interval_(publish_interval),
   state_timeout_(state_timeout),
   snapshot_timeout_(snapshot_timeout),
-  pre_send_hook_(std::move(pre_send_hook))
+  pre_send_hook_(std::move(pre_send_hook)),
+  record_capacity_(std::max<std::size_t>(1, record_capacity))
 {
   if (autostart) {
     start();
@@ -41,16 +81,20 @@ V3CommandPublisher::~V3CommandPublisher()
 
 void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
 {
+  std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   const auto generation = snapshot_generation_.fetch_add(1) + 1;
   snapshot_ = StoredSnapshot{snapshot, std::chrono::steady_clock::now(), generation};
+  invalidate_fire_readiness();
 }
 
 void V3CommandPublisher::clear()
 {
-  snapshot_generation_.fetch_add(1);
+  std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
+  snapshot_generation_.fetch_add(1);
   snapshot_.reset();
+  invalidate_fire_readiness();
 }
 
 void V3CommandPublisher::start()
@@ -100,7 +144,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
 
   const bool snapshot_current =
     snapshot && started >= snapshot->updated_at &&
-    started - snapshot->updated_at <= snapshot_timeout_ &&
+    started + kTransactionSafetyMargin <=
+    snapshot->updated_at + snapshot_timeout_ &&
     snapshot->generation == snapshot_generation_.load();
   protocol::GimbalReference reference;
   std::uint32_t reference_time_us = vision_now_us();
@@ -111,6 +156,7 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     reference_time_us = snapshot->value.vision_time_us;
     target_id = snapshot->value.target_id;
   } else {
+    invalidate_fire_readiness();
     reference.target_valid = false;
     reference.fire_request = false;
     reference.control_enable = false;
@@ -130,6 +176,7 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   }
 
   const auto acknowledged_before = acknowledged_command(state_before);
+  const auto expected_reference_time = link_.ec_time_for(reference_time_us);
   bool fire_safe = false;
   if (acknowledged_before && state_before) {
     tracking::V3FireInput safety_input;
@@ -145,7 +192,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
       fire_controller_.v3_fire_safe(
         safety_input, started + kTransactionSafetyMargin) &&
       acknowledged_before->target_id == target_id &&
-      acknowledged_before->reference.pose_epoch == reference.pose_epoch;
+      same_setpoint(
+        reference, acknowledged_before->reference, expected_reference_time);
   }
   reference.control_enable = control_enable_ && reference.control_enable;
   reference.fire_request =
@@ -153,7 +201,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
 
   const auto generation = snapshot ? snapshot->generation : snapshot_generation_.load();
   const auto valid_until =
-    snapshot_current ? snapshot->updated_at + snapshot_timeout_ :
+    snapshot_current ?
+    snapshot->updated_at + snapshot_timeout_ - kTransactionSafetyMargin :
     std::chrono::steady_clock::time_point::max();
   const auto still_valid = [this, generation, valid_until] {
       return snapshot_generation_.load() == generation &&
@@ -230,9 +279,21 @@ V3CommandPublisher::acknowledged_command(
   return std::nullopt;
 }
 
-void V3CommandPublisher::store_record(const V3PublishRecord & record)
+void V3CommandPublisher::invalidate_fire_readiness()
+{
+  fire_request_next_ = false;
+  sent_commands_.clear();
+  fire_controller_.reset_v3();
+}
+
+void V3CommandPublisher::store_record(V3PublishRecord & record)
 {
   std::lock_guard<std::mutex> lock(record_mutex_);
+  if (records_.size() >= record_capacity_) {
+    records_.pop_front();
+    ++dropped_record_count_;
+  }
+  record.dropped_events_total = dropped_record_count_;
   latest_record_ = record;
   records_.push_back(record);
 }
@@ -251,6 +312,18 @@ std::vector<V3PublishRecord> V3CommandPublisher::drain_records()
     std::make_move_iterator(records_.end()));
   records_.clear();
   return records;
+}
+
+std::vector<V3PublishRecord> V3CommandPublisher::stop_and_drain_records()
+{
+  stop();
+  return drain_records();
+}
+
+std::uint64_t V3CommandPublisher::dropped_record_count() const
+{
+  std::lock_guard<std::mutex> lock(record_mutex_);
+  return dropped_record_count_;
 }
 
 void V3CommandPublisher::run()
@@ -274,6 +347,7 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   clear_v3_transaction_debug(debug);
   debug.v3_event_new = true;
   debug.v3_transaction_sequence = record.transaction_sequence;
+  debug.v3_dropped_events_total = record.dropped_events_total;
   debug.v3_send_status = static_cast<int>(record.send_status);
   debug.v3_reference_sent = record.reference_sent;
   if (record.reference_sent && record.sent_reference) {
@@ -324,6 +398,7 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   const double invalid = std::numeric_limits<double>::quiet_NaN();
   debug.v3_event_new = false;
   debug.v3_transaction_sequence = 0;
+  debug.v3_dropped_events_total = 0;
   debug.v3_send_status = -1;
   debug.v3_reference_sent = false;
   debug.v3_pose_epoch = invalid;

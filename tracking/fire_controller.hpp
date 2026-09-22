@@ -65,6 +65,7 @@ public:
     const V3FireInput & input, std::chrono::steady_clock::time_point now);
   bool v3_fire_safe(
     const V3FireInput & input, std::chrono::steady_clock::time_point now) const;
+  void reset_v3();
 
   static const char * state_name(FireState state);
 

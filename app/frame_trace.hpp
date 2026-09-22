@@ -156,6 +156,7 @@ struct FrameTrace
 
   bool v3_event_new = false;
   std::uint64_t v3_transaction_sequence = 0;
+  std::uint64_t v3_dropped_events_total = 0;
   int v3_send_status = -1;
   bool v3_reference_sent = false;
   double v3_pose_epoch = 0.0;

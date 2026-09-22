@@ -356,6 +356,11 @@ void FireController::reset_v3_stability()
   v3_target_id_.reset();
 }
 
+void FireController::reset_v3()
+{
+  reset_v3_stability();
+}
+
 const char * FireController::state_name(const FireState state)
 {
   switch (state) {
