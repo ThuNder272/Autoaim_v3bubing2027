@@ -121,3 +121,5 @@
   - User resumed execution and requested completion of Tasks 10–18 under the same Superpowers task/review gates.
   - Completed and reviewed Task 10 after one fix round: firmware host tests now exercise the shared wire decoder and a HAL-free double-buffered command mailbox with wire-authoritative sequence validation, replay protection, and idempotent epoch handling.
   - Task 10 verification passed 10/10 firmware host tests, 2/2 shared protocol regressions, and the ARM firmware build.
+  - Completed and reviewed Task 11 after two fix rounds: firmware now publishes calibrated `aim_world` gun attitude, down-positive pitch, body/Euler rates, pose epochs, and coherent INS sensor snapshots.
+  - Task 11 hardened near-vertical singularity handling and added a monotonic sub-millisecond SysTick timestamp with tested zero/reload/pending-tick behavior; 15/15 focused host tests and the ARM build passed.
