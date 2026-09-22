@@ -75,6 +75,7 @@ private:
     V3CommandSnapshot value;
     std::chrono::steady_clock::time_point updated_at;
     std::uint64_t generation = 0;
+    std::vector<std::uint8_t> wire_identity;
   };
 
   struct SentCommand
@@ -82,6 +83,7 @@ private:
     std::uint16_t sequence = 0;
     protocol::GimbalReference reference;
     int target_id = -1;
+    std::vector<std::uint8_t> wire_identity;
   };
 
   io::GimbalV3Link & link_;

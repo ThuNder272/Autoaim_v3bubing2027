@@ -15,42 +15,12 @@ namespace
 {
 constexpr auto kTransactionSafetyMargin = std::chrono::milliseconds(20);
 
-bool same_setpoint(
-  const protocol::GimbalReference & desired,
-  const protocol::GimbalReference & acknowledged,
-  const std::optional<std::uint32_t> expected_reference_time)
+std::vector<std::uint8_t> wire_identity(protocol::GimbalReference reference)
 {
-  constexpr double kWireTolerance = 1.1e-6;
-  if (!expected_reference_time ||
-      acknowledged.reference_time_ec_us != *expected_reference_time ||
-      desired.pose_epoch != acknowledged.pose_epoch ||
-      desired.target_valid != acknowledged.target_valid ||
-      desired.velocity_valid != acknowledged.velocity_valid ||
-      desired.acceleration_valid != acknowledged.acceleration_valid ||
-      std::abs(std::remainder(
-        desired.yaw_rad - acknowledged.yaw_rad, 2.0 * std::numbers::pi)) >
-      kWireTolerance ||
-      std::abs(desired.pitch_down_rad - acknowledged.pitch_down_rad) >
-      kWireTolerance)
-  {
-    return false;
-  }
-  if (desired.velocity_valid &&
-      (std::abs(desired.yaw_rate_rad_s - acknowledged.yaw_rate_rad_s) >
-      kWireTolerance ||
-      std::abs(
-        desired.pitch_down_rate_rad_s - acknowledged.pitch_down_rate_rad_s) >
-      kWireTolerance))
-  {
-    return false;
-  }
-  return !desired.acceleration_valid ||
-         (std::abs(
-            desired.yaw_acceleration_rad_s2 -
-            acknowledged.yaw_acceleration_rad_s2) <= kWireTolerance &&
-          std::abs(
-            desired.pitch_down_acceleration_rad_s2 -
-            acknowledged.pitch_down_acceleration_rad_s2) <= kWireTolerance);
+  // Reference time is refreshed from each camera sample. The remaining fixed
+  // frame bytes are the exact quantized setpoint and safety-intent identity.
+  reference.reference_time_ec_us = 0;
+  return protocol::encode_reference(reference, 0, 0);
 }
 }
 
@@ -81,10 +51,20 @@ V3CommandPublisher::~V3CommandPublisher()
 
 void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
 {
+  const auto identity = wire_identity(snapshot.reference);
   std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
+  const auto now = std::chrono::steady_clock::now();
+  if (snapshot_ && !identity.empty() &&
+      snapshot_->value.target_id == snapshot.target_id &&
+      snapshot_->wire_identity == identity)
+  {
+    snapshot_->value = snapshot;
+    snapshot_->updated_at = now;
+    return;
+  }
   const auto generation = snapshot_generation_.fetch_add(1) + 1;
-  snapshot_ = StoredSnapshot{snapshot, std::chrono::steady_clock::now(), generation};
+  snapshot_ = StoredSnapshot{snapshot, now, generation, identity};
   invalidate_fire_readiness();
 }
 
@@ -176,7 +156,6 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   }
 
   const auto acknowledged_before = acknowledged_command(state_before);
-  const auto expected_reference_time = link_.ec_time_for(reference_time_us);
   bool fire_safe = false;
   if (acknowledged_before && state_before) {
     tracking::V3FireInput safety_input;
@@ -192,8 +171,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
       fire_controller_.v3_fire_safe(
         safety_input, started + kTransactionSafetyMargin) &&
       acknowledged_before->target_id == target_id &&
-      same_setpoint(
-        reference, acknowledged_before->reference, expected_reference_time);
+      snapshot_current &&
+      acknowledged_before->wire_identity == snapshot->wire_identity;
   }
   reference.control_enable = control_enable_ && reference.control_enable;
   reference.fire_request =
@@ -220,7 +199,9 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     record.command_sequence = send_result.sequence;
     record.clock_offset_us = send_result.clock_offset_us;
     record.clock_rtt_us = send_result.clock_rtt_us;
-    sent_commands_.push_back({send_result.sequence, send_result.reference, target_id});
+    sent_commands_.push_back(
+      {send_result.sequence, send_result.reference, target_id,
+        snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{}});
     if (sent_commands_.size() > 256) {
       sent_commands_.pop_front();
     }
@@ -242,7 +223,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     const auto acknowledged_after = acknowledged_command(state_after);
     const auto command =
       acknowledged_after.value_or(SentCommand{
-          send_result.sequence, send_result.reference, target_id});
+          send_result.sequence, send_result.reference, target_id,
+          snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{}});
     evidence.reference = command.reference;
     evidence.command_sequence = command.sequence;
     evidence.target_id = command.target_id;

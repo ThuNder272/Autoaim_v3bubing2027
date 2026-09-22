@@ -68,7 +68,7 @@ GimbalState tracking_state()
   return state;
 }
 
-std::string write_fire_config()
+std::string write_fire_config(const int stable_frames = 2)
 {
   const auto path = std::filesystem::temp_directory_path() /
                     ("sf2_v3_fire_" +
@@ -81,7 +81,7 @@ std::string write_fire_config()
     << "  state_timeout_ms: 50\n"
     << "fire:\n"
     << "  enabled: true\n"
-    << "  stable_frames: 2\n"
+    << "  stable_frames: " << stable_frames << "\n"
     << "  yaw_tolerance_deg: 1.0\n"
     << "  pitch_tolerance_deg: 1.0\n"
     << "  max_gimbal_rate_dps: 5.0\n";
@@ -713,6 +713,179 @@ TEST(V3RuntimePolicy, ChangedSetpointCannotInheritAcknowledgedFireReadiness)
     ASSERT_TRUE(after_clear.sent_reference.has_value());
     EXPECT_FALSE(after_clear.sent_reference->fire_request);
     EXPECT_EQ(after_clear.fire_decision.stable_count, 0);
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, UnchangedWireSetpointReachesFireUnder210FpsRefreshes)
+{
+  const auto path = write_fire_config(3);
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    const auto request_frame = read_frame(master_fd);
+    ASSERT_TRUE(request_frame.has_value());
+    const auto request = sf2::protocol::decode_sync_request(
+      std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+    ASSERT_TRUE(request.has_value());
+    const sf2::protocol::SyncResponse response{
+      request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+      vision_now_us() + 1000u};
+    write_all(
+      master_fd,
+      sf2::protocol::encode_sync_response(response, 2, response.t3_ec_send_us));
+    const auto sync_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.clock_sync_valid() && std::chrono::steady_clock::now() < sync_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(link.clock_sync_valid());
+
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, true, std::chrono::milliseconds(10), false);
+    const auto reference = tracking_reference();
+    publisher.update({reference, vision_now_us(), 3});
+    auto command = publisher.publish_once();
+    ASSERT_TRUE(command.reference_sent);
+
+    std::uint16_t state_frame_sequence = 100;
+    const auto acknowledge_after_camera_refreshes =
+      [&](const sf2::app::V3PublishRecord & acknowledged) {
+        EXPECT_TRUE(acknowledged.sent_reference.has_value());
+        if (!acknowledged.sent_reference) {
+          return sf2::app::V3PublishRecord{};
+        }
+        auto state = tracking_state();
+        state.yaw_rad = acknowledged.sent_reference->yaw_rad;
+        state.pitch_down_rad = acknowledged.sent_reference->pitch_down_rad;
+        state.last_command_sequence = acknowledged.command_sequence;
+        state.echo_reference_time_ec_us =
+          acknowledged.sent_reference->reference_time_ec_us;
+        const auto frame_sequence = state_frame_sequence++;
+        write_all(
+          master_fd,
+          sf2::protocol::encode_state(
+            state, frame_sequence, vision_now_us() + 1000u));
+        const auto state_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while ((!link.latest_state_sample() ||
+                link.latest_state_sample()->sequence != frame_sequence) &&
+               std::chrono::steady_clock::now() < state_deadline)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (int refresh = 0; refresh < 3; ++refresh) {
+          std::this_thread::sleep_for(std::chrono::microseconds(4762));
+          publisher.update({reference, vision_now_us(), 3});
+        }
+        return publisher.publish_once();
+      };
+
+    for (int interval = 0; interval < 4; ++interval) {
+      command = acknowledge_after_camera_refreshes(command);
+      ASSERT_TRUE(command.reference_sent);
+    }
+    ASSERT_TRUE(command.sent_reference.has_value());
+    EXPECT_EQ(command.fire_decision.stable_count, 3);
+    EXPECT_TRUE(command.sent_reference->fire_request);
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
+TEST(V3RuntimePolicy, OneWireUnitYawAndPitchChangesResetFireReadiness)
+{
+  const auto path = write_fire_config(3);
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    const auto request_frame = read_frame(master_fd);
+    ASSERT_TRUE(request_frame.has_value());
+    const auto request = sf2::protocol::decode_sync_request(
+      std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+    ASSERT_TRUE(request.has_value());
+    const sf2::protocol::SyncResponse response{
+      request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+      vision_now_us() + 1000u};
+    write_all(
+      master_fd,
+      sf2::protocol::encode_sync_response(response, 2, response.t3_ec_send_us));
+    const auto sync_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!link.clock_sync_valid() && std::chrono::steady_clock::now() < sync_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(link.clock_sync_valid());
+
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, true, std::chrono::milliseconds(10), false);
+    auto reference = tracking_reference();
+    publisher.update({reference, vision_now_us(), 3});
+    auto command = publisher.publish_once();
+    ASSERT_TRUE(command.reference_sent);
+
+    std::uint16_t state_frame_sequence = 120;
+    const auto acknowledge_after_camera_refreshes =
+      [&](const sf2::app::V3PublishRecord & acknowledged) {
+        EXPECT_TRUE(acknowledged.sent_reference.has_value());
+        if (!acknowledged.sent_reference) {
+          return sf2::app::V3PublishRecord{};
+        }
+        auto state = tracking_state();
+        state.yaw_rad = acknowledged.sent_reference->yaw_rad;
+        state.pitch_down_rad = acknowledged.sent_reference->pitch_down_rad;
+        state.last_command_sequence = acknowledged.command_sequence;
+        state.echo_reference_time_ec_us =
+          acknowledged.sent_reference->reference_time_ec_us;
+        const auto frame_sequence = state_frame_sequence++;
+        write_all(
+          master_fd,
+          sf2::protocol::encode_state(
+            state, frame_sequence, vision_now_us() + 1000u));
+        const auto state_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while ((!link.latest_state_sample() ||
+                link.latest_state_sample()->sequence != frame_sequence) &&
+               std::chrono::steady_clock::now() < state_deadline)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (int refresh = 0; refresh < 3; ++refresh) {
+          std::this_thread::sleep_for(std::chrono::microseconds(4762));
+          publisher.update({reference, vision_now_us(), 3});
+        }
+        return publisher.publish_once();
+      };
+
+    for (int axis = 0; axis < 2; ++axis) {
+      for (int interval = 0; interval < 4; ++interval) {
+        command = acknowledge_after_camera_refreshes(command);
+        ASSERT_TRUE(command.reference_sent);
+      }
+      ASSERT_TRUE(command.sent_reference.has_value());
+      ASSERT_TRUE(command.sent_reference->fire_request);
+
+      if (axis == 0) {
+        reference.yaw_rad += 0.000001;
+      } else {
+        reference.pitch_down_rad += 0.000001;
+      }
+      publisher.update({reference, vision_now_us(), 3});
+      std::this_thread::sleep_for(std::chrono::milliseconds(11));
+      command = publisher.publish_once();
+      ASSERT_TRUE(command.sent_reference.has_value());
+      EXPECT_FALSE(command.sent_reference->fire_request);
+      EXPECT_EQ(command.fire_decision.stable_count, 0);
+    }
   }
   ::close(master_fd);
   ::close(slave_fd);
