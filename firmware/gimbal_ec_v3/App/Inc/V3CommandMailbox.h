@@ -22,9 +22,22 @@ typedef struct {
   uint16_t pose_epoch;
   volatile uint8_t active_index;
   volatile bool has_snapshot;
+  volatile bool publisher_active;
 } v3_command_mailbox_t;
 
 void v3_command_mailbox_init(v3_command_mailbox_t *box, uint16_t pose_epoch);
+
+/*
+ * Single-publisher task-context contract:
+ * - Exactly one designated RX task may call publish; it is not ISR-safe or
+ *   reentrant. An overlapping call triggers the platform assertion and fails.
+ * - The caller retains ownership of frame and must keep its first
+ *   GIMBAL_V3_REFERENCE_FRAME_SIZE bytes immutable until publish returns.
+ * - Frame metadata fields are untrusted and ignored. The copied wire bytes are
+ *   the sole authority for type, payload length, sequence, sender time, flags,
+ *   epoch, and CRC.
+ * Snapshot readers may run concurrently with the publisher.
+ */
 bool v3_command_mailbox_publish(
   v3_command_mailbox_t *box, const gimbal_v3_frame_t *frame, uint32_t received_at_us);
 bool v3_command_mailbox_snapshot(

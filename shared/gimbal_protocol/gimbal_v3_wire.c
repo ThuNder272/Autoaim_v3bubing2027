@@ -188,6 +188,33 @@ uint16_t gimbal_v3_crc16_ccitt_false(const uint8_t *bytes, size_t size)
   return crc;
 }
 
+bool gimbal_v3_decode_envelope(
+  const uint8_t *frame, size_t size, gimbal_v3_envelope_t *out)
+{
+  uint16_t payload_length;
+  if (frame == NULL || out == NULL || size < GIMBAL_V3_FRAME_OVERHEAD ||
+      frame[0] != GIMBAL_V3_SOF0 || frame[1] != GIMBAL_V3_SOF1 ||
+      frame[2] != GIMBAL_V3_VERSION) {
+    return false;
+  }
+
+  payload_length = read_u16_le(frame + 4u);
+  if (payload_length > GIMBAL_V3_MAX_PAYLOAD ||
+      size != GIMBAL_V3_FRAME_OVERHEAD + (size_t)payload_length ||
+      frame[size - 2u] != GIMBAL_V3_TAIL0 ||
+      frame[size - 1u] != GIMBAL_V3_TAIL1 ||
+      read_u16_le(frame + size - 4u) !=
+        gimbal_v3_crc16_ccitt_false(frame + 2u, size - 6u)) {
+    return false;
+  }
+
+  out->message_type = frame[3];
+  out->payload_length = payload_length;
+  out->sequence = read_u16_le(frame + 6u);
+  out->sender_time_us = read_u32_le(frame + 8u);
+  return true;
+}
+
 static size_t begin_frame(uint8_t *out, size_t capacity, uint8_t message_type,
                           uint16_t payload_size, uint16_t sequence, uint32_t sender_time_us)
 {
@@ -217,16 +244,10 @@ static size_t finish_frame(uint8_t *out, size_t frame_size)
 static bool validate_frame(const uint8_t *frame, size_t size, uint8_t message_type,
                            uint16_t payload_size)
 {
-  const size_t expected_size = GIMBAL_V3_FRAME_OVERHEAD + (size_t)payload_size;
-  if (frame == NULL || size != expected_size || frame[0] != GIMBAL_V3_SOF0 ||
-      frame[1] != GIMBAL_V3_SOF1 || frame[2] != GIMBAL_V3_VERSION ||
-      frame[3] != message_type || read_u16_le(frame + 4) != payload_size ||
-      frame[expected_size - 2u] != GIMBAL_V3_TAIL0 ||
-      frame[expected_size - 1u] != GIMBAL_V3_TAIL1) {
-    return false;
-  }
-  return read_u16_le(frame + expected_size - 4u) ==
-         gimbal_v3_crc16_ccitt_false(frame + 2, expected_size - 6u);
+  gimbal_v3_envelope_t envelope;
+  return gimbal_v3_decode_envelope(frame, size, &envelope) &&
+         envelope.message_type == message_type &&
+         envelope.payload_length == payload_size;
 }
 
 static bool reference_is_valid(const gimbal_v3_reference_t *value)

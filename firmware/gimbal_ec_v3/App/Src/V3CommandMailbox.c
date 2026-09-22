@@ -7,6 +7,7 @@
 #include "task.h"
 #define V3_MAILBOX_ENTER_CRITICAL() taskENTER_CRITICAL()
 #define V3_MAILBOX_EXIT_CRITICAL() taskEXIT_CRITICAL()
+#define V3_MAILBOX_ASSERT(condition) configASSERT(condition)
 #endif
 
 void v3_command_mailbox_init(v3_command_mailbox_t *box, uint16_t pose_epoch)
@@ -20,30 +21,49 @@ void v3_command_mailbox_init(v3_command_mailbox_t *box, uint16_t pose_epoch)
   box->pose_epoch = pose_epoch;
   box->active_index = 0u;
   box->has_snapshot = false;
+  box->publisher_active = false;
 }
 
 bool v3_command_mailbox_publish(
   v3_command_mailbox_t *box, const gimbal_v3_frame_t *frame, uint32_t received_at_us)
 {
+  uint8_t wire[GIMBAL_V3_REFERENCE_FRAME_SIZE];
+  size_t index;
   uint8_t inactive_index;
   v3_command_snapshot_t *candidate;
+  gimbal_v3_envelope_t envelope;
   bool accepted = false;
 
-  if (box == NULL || frame == NULL ||
-      frame->message_type != GIMBAL_V3_MSG_REFERENCE ||
-      frame->payload_length != GIMBAL_V3_REFERENCE_PAYLOAD_SIZE ||
-      frame->size != GIMBAL_V3_REFERENCE_FRAME_SIZE) {
+  if (box == NULL || frame == NULL) {
     return false;
+  }
+
+  V3_MAILBOX_ENTER_CRITICAL();
+  if (box->publisher_active) {
+    V3_MAILBOX_ASSERT(false);
+    V3_MAILBOX_EXIT_CRITICAL();
+    return false;
+  }
+  box->publisher_active = true;
+  V3_MAILBOX_EXIT_CRITICAL();
+
+  for (index = 0u; index < GIMBAL_V3_REFERENCE_FRAME_SIZE; ++index) {
+    wire[index] = frame->bytes[index];
+  }
+  if (!gimbal_v3_decode_envelope(wire, sizeof(wire), &envelope) ||
+      envelope.message_type != GIMBAL_V3_MSG_REFERENCE ||
+      envelope.payload_length != GIMBAL_V3_REFERENCE_PAYLOAD_SIZE) {
+    goto release_publisher;
   }
 
   inactive_index = (uint8_t)(box->active_index ^ 1u);
   candidate = &box->slots[inactive_index];
   if (!gimbal_v3_decode_reference(
-        frame->bytes, frame->size, &candidate->reference)) {
-    return false;
+        wire, sizeof(wire), &candidate->reference)) {
+    goto release_publisher;
   }
-  candidate->sequence = frame->sequence;
-  candidate->sender_time_us = frame->sender_time_us;
+  candidate->sequence = envelope.sequence;
+  candidate->sender_time_us = envelope.sender_time_us;
   candidate->received_at_us = received_at_us;
 
   V3_MAILBOX_ENTER_CRITICAL();
@@ -55,8 +75,15 @@ bool v3_command_mailbox_publish(
     box->has_snapshot = true;
     accepted = true;
   }
+  box->publisher_active = false;
   V3_MAILBOX_EXIT_CRITICAL();
   return accepted;
+
+release_publisher:
+  V3_MAILBOX_ENTER_CRITICAL();
+  box->publisher_active = false;
+  V3_MAILBOX_EXIT_CRITICAL();
+  return false;
 }
 
 bool v3_command_mailbox_snapshot(
@@ -83,7 +110,9 @@ void v3_command_mailbox_set_epoch(v3_command_mailbox_t *box, uint16_t pose_epoch
   }
 
   V3_MAILBOX_ENTER_CRITICAL();
-  box->pose_epoch = pose_epoch;
-  box->has_snapshot = false;
+  if (box->pose_epoch != pose_epoch) {
+    box->pose_epoch = pose_epoch;
+    box->has_snapshot = false;
+  }
   V3_MAILBOX_EXIT_CRITICAL();
 }

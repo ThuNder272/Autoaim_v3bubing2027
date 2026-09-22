@@ -38,3 +38,19 @@ TEST(V3FirmwareProtocol, DecodesApprovedReferenceGoldenVector)
   ASSERT_TRUE(gimbal_v3_parser_feed_byte(&parser, kApprovedReference.back(), &frame));
   EXPECT_EQ(frame.sequence, 0x1234u);
 }
+
+TEST(V3FirmwareProtocol, DecodesValidatedEnvelopeFromWireBytes)
+{
+  gimbal_v3_envelope_t envelope{};
+  ASSERT_TRUE(gimbal_v3_decode_envelope(
+    kApprovedReference.data(), kApprovedReference.size(), &envelope));
+  EXPECT_EQ(envelope.message_type, GIMBAL_V3_MSG_REFERENCE);
+  EXPECT_EQ(envelope.payload_length, GIMBAL_V3_REFERENCE_PAYLOAD_SIZE);
+  EXPECT_EQ(envelope.sequence, 0x1234u);
+  EXPECT_EQ(envelope.sender_time_us, 0x01000000u);
+
+  auto corrupted = kApprovedReference;
+  corrupted[6] ^= 0x01u;
+  EXPECT_FALSE(gimbal_v3_decode_envelope(
+    corrupted.data(), corrupted.size(), &envelope));
+}

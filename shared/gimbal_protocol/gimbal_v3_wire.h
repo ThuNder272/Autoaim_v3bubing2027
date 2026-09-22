@@ -106,6 +106,13 @@ typedef struct {
 } gimbal_v3_sync_response_t;
 
 typedef struct {
+  uint8_t message_type;
+  uint16_t payload_length;
+  uint16_t sequence;
+  uint32_t sender_time_us;
+} gimbal_v3_envelope_t;
+
+typedef struct {
   uint8_t bytes[GIMBAL_V3_FRAME_OVERHEAD + GIMBAL_V3_MAX_PAYLOAD];
   size_t size;
   uint8_t message_type;
@@ -125,6 +132,8 @@ typedef struct {
 } gimbal_v3_parser_t;
 
 uint16_t gimbal_v3_crc16_ccitt_false(const uint8_t *bytes, size_t size);
+bool gimbal_v3_decode_envelope(
+  const uint8_t *frame, size_t size, gimbal_v3_envelope_t *out);
 
 void gimbal_v3_parser_init(gimbal_v3_parser_t *parser);
 bool gimbal_v3_parser_feed_byte(gimbal_v3_parser_t *parser, uint8_t byte,

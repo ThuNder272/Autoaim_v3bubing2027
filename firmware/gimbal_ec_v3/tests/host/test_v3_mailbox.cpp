@@ -100,7 +100,8 @@ TEST(V3CommandMailbox, RejectsTypeFlagsAndCrcWithoutMutatingAcceptedSnapshot)
 
   gimbal_v3_frame_t wrong_type =
     encode_and_parse(11u, reference_for_epoch(11u));
-  wrong_type.message_type = GIMBAL_V3_MSG_STATE;
+  wrong_type.bytes[3] = GIMBAL_V3_MSG_STATE;
+  write_crc(&wrong_type);
   EXPECT_FALSE(v3_command_mailbox_publish(&mailbox, &wrong_type, 3100u));
 
   gimbal_v3_frame_t invalid_flags =
@@ -140,4 +141,80 @@ TEST(V3CommandMailbox, EpochChangeInvalidatesSnapshotAndStartsNewSequence)
   ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
   EXPECT_EQ(snapshot.sequence, 1u);
   EXPECT_EQ(snapshot.reference.pose_epoch, 21u);
+}
+
+TEST(V3CommandMailbox, RejectsReplayWhoseOnlyNewSequenceIsUntrustedMetadata)
+{
+  v3_command_mailbox_t mailbox{};
+  v3_command_mailbox_init(&mailbox, 30u);
+  const gimbal_v3_frame_t accepted =
+    encode_and_parse(100u, reference_for_epoch(30u));
+  ASSERT_TRUE(v3_command_mailbox_publish(&mailbox, &accepted, 5000u));
+
+  gimbal_v3_frame_t replay = accepted;
+  replay.sequence = 101u;
+  EXPECT_FALSE(v3_command_mailbox_publish(&mailbox, &replay, 5100u));
+
+  v3_command_snapshot_t snapshot{};
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
+  EXPECT_EQ(snapshot.sequence, 100u);
+  EXPECT_EQ(snapshot.received_at_us, 5000u);
+}
+
+TEST(V3CommandMailbox, UsesOwnedWireSnapshotInsteadOfMutableFrameMetadata)
+{
+  v3_command_mailbox_t mailbox{};
+  v3_command_mailbox_init(&mailbox, 31u);
+  gimbal_v3_frame_t frame = encode_and_parse(22u, reference_for_epoch(31u));
+  frame.size = 0u;
+  frame.message_type = GIMBAL_V3_MSG_STATE;
+  frame.payload_length = 0u;
+  frame.sequence = 999u;
+  frame.sender_time_us = 0xDEADBEEFu;
+
+  ASSERT_TRUE(v3_command_mailbox_publish(&mailbox, &frame, 5200u));
+  frame.bytes[6] = 0xFFu;
+  frame.bytes[7] = 0xFFu;
+  frame.bytes[20] ^= 0xFFu;
+
+  v3_command_snapshot_t snapshot{};
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
+  EXPECT_EQ(snapshot.sequence, 22u);
+  EXPECT_EQ(snapshot.sender_time_us, 0x01000000u);
+  EXPECT_EQ(snapshot.reference.yaw_ref_urad, 100000);
+  EXPECT_EQ(snapshot.received_at_us, 5200u);
+}
+
+TEST(V3CommandMailbox, SettingCurrentEpochPreservesSnapshotAndReplayState)
+{
+  v3_command_mailbox_t mailbox{};
+  v3_command_mailbox_init(&mailbox, 32u);
+  const gimbal_v3_frame_t accepted =
+    encode_and_parse(500u, reference_for_epoch(32u));
+  ASSERT_TRUE(v3_command_mailbox_publish(&mailbox, &accepted, 5300u));
+
+  v3_command_mailbox_set_epoch(&mailbox, 32u);
+
+  v3_command_snapshot_t snapshot{};
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
+  EXPECT_EQ(snapshot.sequence, 500u);
+  EXPECT_EQ(snapshot.received_at_us, 5300u);
+  EXPECT_FALSE(v3_command_mailbox_publish(&mailbox, &accepted, 5400u));
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
+  EXPECT_EQ(snapshot.received_at_us, 5300u);
+}
+
+TEST(V3CommandMailbox, RejectsReentrantPublisherContractViolation)
+{
+  v3_command_mailbox_t mailbox{};
+  v3_command_mailbox_init(&mailbox, 33u);
+  const gimbal_v3_frame_t frame =
+    encode_and_parse(1u, reference_for_epoch(33u));
+
+  mailbox.publisher_active = true;
+  EXPECT_FALSE(v3_command_mailbox_publish(&mailbox, &frame, 5500u));
+  EXPECT_TRUE(mailbox.publisher_active);
+
+  v3_command_snapshot_t snapshot{};
+  EXPECT_FALSE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
 }
