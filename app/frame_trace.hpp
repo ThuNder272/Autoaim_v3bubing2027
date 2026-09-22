@@ -154,6 +154,26 @@ struct FrameTrace
   int packet_armor_x = 0;
   int packet_armor_y = 0;
 
+  std::uint16_t v3_pose_epoch = 0;
+  std::uint32_t v3_reference_time_ec_us = 0;
+  std::uint16_t v3_command_sequence = 0;
+  double v3_yaw_ref_rad = 0.0;
+  double v3_pitch_ref_rad = 0.0;
+  double v3_yaw_rate_ref_rad_s = 0.0;
+  double v3_pitch_rate_ref_rad_s = 0.0;
+  double v3_yaw_actual_rad = 0.0;
+  double v3_pitch_actual_rad = 0.0;
+  double v3_yaw_rate_actual_rad_s = 0.0;
+  double v3_pitch_rate_actual_rad_s = 0.0;
+  double v3_yaw_error_rad = 0.0;
+  double v3_pitch_error_rad = 0.0;
+  double v3_yaw_output_permille = 0.0;
+  double v3_pitch_output_permille = 0.0;
+  std::uint16_t v3_command_age_ms = 0;
+  std::uint16_t v3_status_flags = 0;
+  double v3_clock_offset_us = 0.0;
+  double v3_clock_rtt_us = 0.0;
+
   static FrameTrace build(
     const cv::Size & frame_size,
     std::chrono::steady_clock::time_point timestamp,

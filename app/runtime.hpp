@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,9 +19,12 @@
 #include "app/uart_command_policy.hpp"
 #include "app/yaw_continuity.hpp"
 #include "io/daheng_camera.hpp"
+#include "io/gimbal_v3_link.hpp"
 #include "io/uart_link.hpp"
 #include "protocol/armor_packet.hpp"
+#include "protocol/gimbal_v3.hpp"
 #include "tracking/auto_aim_bridge.hpp"
+#include "tracking/bridge_config.hpp"
 #include "tracking/fire_controller.hpp"
 #include "vision/detection_types.hpp"
 #include "vision/yolo_detector.hpp"
@@ -47,7 +51,38 @@ struct RuntimeConfig
   double uart_deadzone_pitch_deg = 0.0;
   bool no_target_scan = false;
   YawControlMode yaw_control_mode = YawControlMode::LegacyBangBang;
+  tracking::config::SerialProtocol serial_protocol =
+    tracking::config::SerialProtocol::legacy_relative_v1;
+  bool require_quaternion = false;
+  bool v3_control_enable = false;
+  std::string serial_port;
+  int serial_baud = 115200;
+  std::uint16_t v3_state_timeout_ms = 50;
+  double fixed_bullet_speed_m_s = 27.0;
   LatencyPlotConfig latency_viz;
+};
+
+class V3RuntimePolicy
+{
+public:
+  V3RuntimePolicy(bool v3_control_enable, std::uint16_t state_timeout_ms);
+
+  bool control_enable(bool requested) const;
+  bool fire_allowed(
+    const protocol::GimbalState & state, const protocol::GimbalReference & reference,
+    bool state_fresh, bool clock_sync_valid) const;
+  bool pose_usable(
+    const std::optional<io::GimbalV3Pose> & pose,
+    const std::optional<protocol::GimbalState> & state, bool state_fresh,
+    bool clock_sync_valid) const;
+  protocol::GimbalReference apply_output_policy(
+    protocol::GimbalReference reference, bool fire_allowed) const;
+  protocol::GimbalReference make_pose_hold(const io::GimbalV3Pose & pose) const;
+  protocol::GimbalReference make_state_hold(const protocol::GimbalState & state) const;
+
+private:
+  bool v3_control_enable_ = false;
+  std::uint16_t state_timeout_ms_ = 50;
 };
 
 class Runtime
@@ -61,7 +96,9 @@ private:
   std::string config_path_;
   RuntimeConfig config_;
   io::DahengCamera camera_;
-  io::UartLink uart_;
+  std::unique_ptr<io::UartLink> uart_;
+  std::unique_ptr<io::GimbalV3Link> gimbal_v3_;
+  V3RuntimePolicy v3_policy_;
   vision::YoloDetector detector_;
   tracking::AutoAimBridge bridge_;
   tracking::FireController fire_controller_;

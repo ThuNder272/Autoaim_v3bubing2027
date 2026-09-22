@@ -478,6 +478,27 @@ bool GimbalV3Link::clock_sync_valid() const
   return clock_sync_.valid(vision_now_us());
 }
 
+std::optional<std::uint32_t> GimbalV3Link::ec_time_for(const std::uint32_t vision_time_us) const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  if (!clock_sync_.valid(vision_now_us())) {
+    return std::nullopt;
+  }
+  return clock_sync_.vision_to_ec(vision_time_us);
+}
+
+double GimbalV3Link::clock_offset_us() const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  return clock_sync_.valid(vision_now_us()) ? clock_sync_.offset_us() : 0.0;
+}
+
+double GimbalV3Link::clock_rtt_us() const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  return clock_sync_.valid(vision_now_us()) ? clock_sync_.round_trip_us() : 0.0;
+}
+
 GimbalV3LinkCounters GimbalV3Link::counters() const
 {
   std::lock_guard<std::mutex> lock(counters_mutex_);

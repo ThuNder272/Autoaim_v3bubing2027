@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
+
+#include "gimbal_v3_wire.h"
 
 namespace sf2
 {
@@ -41,6 +44,7 @@ bool read_fire_bool(const YAML::Node & root, const std::string & key, const bool
 FireController::FireController(const std::string & config_path)
 {
   const auto yaml = YAML::LoadFile(config_path);
+  constexpr double kRadPerDeg = std::numbers::pi / 180.0;
   enabled_ = read_fire_bool(yaml, "enabled", false);
   require_fresh_feedback_ = read_fire_bool(yaml, "require_fresh_feedback", true);
   stable_frames_ = std::max(1, read_fire_int(yaml, "stable_frames", 3));
@@ -52,6 +56,15 @@ FireController::FireController(const std::string & config_path)
   max_command_step_pitch_deg_ =
     std::max(0.0, read_fire_double(yaml, "max_command_step_pitch_deg", 1.0));
   max_pnp_error_ = std::max(0.0, read_fire_double(yaml, "max_pnp_error", 1.0));
+  yaw_tolerance_rad_ =
+    std::max(0.0, read_fire_double(yaml, "yaw_tolerance_deg", 1.0)) * kRadPerDeg;
+  pitch_tolerance_rad_ =
+    std::max(0.0, read_fire_double(yaml, "pitch_tolerance_deg", 1.0)) * kRadPerDeg;
+  max_gimbal_rate_rad_s_ = max_gimbal_rate_dps_ * kRadPerDeg;
+  if (yaml["serial"] && yaml["serial"]["state_timeout_ms"]) {
+    v3_state_timeout_ms_ = static_cast<std::uint16_t>(
+      std::clamp(yaml["serial"]["state_timeout_ms"].as<int>(), 0, 65535));
+  }
 }
 
 FireDecision FireController::decide(
@@ -167,6 +180,77 @@ FireDecision FireController::decide(
 
   last_command_ = packet_command;
   have_last_command_ = true;
+  return decision;
+}
+
+FireDecision FireController::decide_v3(
+  const protocol::GimbalReference & reference, const protocol::GimbalState & state,
+  const bool state_fresh, const bool clock_sync_valid)
+{
+  constexpr std::uint16_t kImuValid = 1u << 0;
+  constexpr std::uint16_t kUnsafeFlags =
+    (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 9) | (1u << 10) |
+    (1u << 11) | (1u << 12);
+
+  FireDecision decision;
+  decision.enabled = enabled_;
+  decision.yaw_error_rad =
+    std::remainder(reference.yaw_rad - state.yaw_rad, 2.0 * std::numbers::pi);
+  decision.pitch_error_rad = reference.pitch_down_rad - state.pitch_down_rad;
+  decision.yaw_error_deg = decision.yaw_error_rad * 180.0 / std::numbers::pi;
+  decision.pitch_error_deg = decision.pitch_error_rad * 180.0 / std::numbers::pi;
+  decision.gimbal_rate_dps =
+    std::max(std::abs(state.yaw_rate_rad_s), std::abs(state.pitch_down_rate_rad_s)) *
+    180.0 / std::numbers::pi;
+
+  const auto block = [&](const char * reason) {
+    v3_stable_count_ = 0;
+    decision.state = FireState::tracking;
+    decision.block_reason = reason;
+  };
+
+  if (!enabled_) {
+    v3_stable_count_ = 0;
+    decision.block_reason = "disabled";
+  } else if (!reference.target_valid) {
+    block("no_target");
+  } else if (!state_fresh) {
+    block("state_stale");
+  } else if (!clock_sync_valid || !reference.time_sync_valid) {
+    block("time_unsynchronized");
+  } else if (reference.pose_epoch != state.pose_epoch) {
+    block("pose_epoch_mismatch");
+  } else if (!state.attitude_valid || (state.status_flags & kImuValid) == 0u) {
+    block("attitude_invalid");
+  } else if (state.command_age_ms > v3_state_timeout_ms_) {
+    block("command_stale");
+  } else if (state.control_mode != GIMBAL_V3_CONTROL_MODE_AUTO_TRACK) {
+    block("control_mode");
+  } else if ((state.status_flags & kUnsafeFlags) != 0u) {
+    block("ec_fault");
+  } else if (
+    std::abs(decision.yaw_error_rad) > yaw_tolerance_rad_ ||
+    std::abs(decision.pitch_error_rad) > pitch_tolerance_rad_)
+  {
+    block("position_error");
+  } else if (
+    std::abs(state.yaw_rate_rad_s) > max_gimbal_rate_rad_s_ ||
+    std::abs(state.pitch_down_rate_rad_s) > max_gimbal_rate_rad_s_)
+  {
+    block("gimbal_moving");
+  } else {
+    ++v3_stable_count_;
+    decision.state = FireState::tracking;
+    if (v3_stable_count_ < stable_frames_) {
+      decision.block_reason = "stable_frames";
+    } else {
+      decision.state = FireState::shoot_now;
+      decision.fire = true;
+      decision.block_reason = "ready";
+    }
+  }
+
+  decision.stable_count = v3_stable_count_;
   return decision;
 }
 

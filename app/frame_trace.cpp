@@ -215,7 +215,26 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.yaw_stop_rate << ','
     << trace.yaw_cmd_on_pct << ','
     << trace.yaw_exec_mismatch_pct << ','
-    << std::setprecision(6) << trace.aim_pitch_drop_rad
+    << std::setprecision(6) << trace.aim_pitch_drop_rad << ','
+    << trace.v3_pose_epoch << ','
+    << trace.v3_reference_time_ec_us << ','
+    << trace.v3_command_sequence << ','
+    << trace.v3_yaw_ref_rad << ','
+    << trace.v3_pitch_ref_rad << ','
+    << trace.v3_yaw_rate_ref_rad_s << ','
+    << trace.v3_pitch_rate_ref_rad_s << ','
+    << trace.v3_yaw_actual_rad << ','
+    << trace.v3_pitch_actual_rad << ','
+    << trace.v3_yaw_rate_actual_rad_s << ','
+    << trace.v3_pitch_rate_actual_rad_s << ','
+    << trace.v3_yaw_error_rad << ','
+    << trace.v3_pitch_error_rad << ','
+    << trace.v3_yaw_output_permille << ','
+    << trace.v3_pitch_output_permille << ','
+    << trace.v3_command_age_ms << ','
+    << trace.v3_status_flags << ','
+    << trace.v3_clock_offset_us << ','
+    << trace.v3_clock_rtt_us
     << '\n';
 
   ++pending_writes_;
@@ -265,7 +284,13 @@ void FrameTraceWriter::write_header()
     << "packet_armor_x,packet_armor_y,"
     << "assoc_d2,assoc_gate_pass,n_updated_armors,nis,"
     << "yaw_rate_smooth_dps,yaw_stall_pct,yaw_stop_rate,yaw_cmd_on_pct,yaw_exec_mismatch_pct,"
-    << "aim_pitch_drop_rad\n";
+    << "aim_pitch_drop_rad,"
+    << "v3_pose_epoch,v3_reference_time_ec_us,v3_command_sequence,"
+    << "v3_yaw_ref_rad,v3_pitch_ref_rad,v3_yaw_rate_ref_rad_s,v3_pitch_rate_ref_rad_s,"
+    << "v3_yaw_actual_rad,v3_pitch_actual_rad,v3_yaw_rate_actual_rad_s,"
+    << "v3_pitch_rate_actual_rad_s,v3_yaw_error_rad,v3_pitch_error_rad,"
+    << "v3_yaw_output_permille,v3_pitch_output_permille,v3_command_age_ms,"
+    << "v3_status_flags,v3_clock_offset_us,v3_clock_rtt_us\n";
 }
 
 FrameTrace FrameTrace::build(
@@ -386,6 +411,25 @@ FrameTrace FrameTrace::build(
   trace.yaw_stop_rate = debug_state.yaw_stop_rate;
   trace.yaw_cmd_on_pct = debug_state.yaw_cmd_on_pct;
   trace.yaw_exec_mismatch_pct = debug_state.yaw_exec_mismatch_pct;
+  trace.v3_pose_epoch = debug_state.v3_pose_epoch;
+  trace.v3_reference_time_ec_us = debug_state.v3_reference_time_ec_us;
+  trace.v3_command_sequence = debug_state.v3_command_sequence;
+  trace.v3_yaw_ref_rad = debug_state.v3_yaw_ref_rad;
+  trace.v3_pitch_ref_rad = debug_state.v3_pitch_ref_rad;
+  trace.v3_yaw_rate_ref_rad_s = debug_state.v3_yaw_rate_ref_rad_s;
+  trace.v3_pitch_rate_ref_rad_s = debug_state.v3_pitch_rate_ref_rad_s;
+  trace.v3_yaw_actual_rad = debug_state.v3_yaw_actual_rad;
+  trace.v3_pitch_actual_rad = debug_state.v3_pitch_actual_rad;
+  trace.v3_yaw_rate_actual_rad_s = debug_state.v3_yaw_rate_actual_rad_s;
+  trace.v3_pitch_rate_actual_rad_s = debug_state.v3_pitch_rate_actual_rad_s;
+  trace.v3_yaw_error_rad = debug_state.v3_yaw_error_rad;
+  trace.v3_pitch_error_rad = debug_state.v3_pitch_error_rad;
+  trace.v3_yaw_output_permille = debug_state.v3_yaw_output_permille;
+  trace.v3_pitch_output_permille = debug_state.v3_pitch_output_permille;
+  trace.v3_command_age_ms = debug_state.v3_command_age_ms;
+  trace.v3_status_flags = debug_state.v3_status_flags;
+  trace.v3_clock_offset_us = debug_state.v3_clock_offset_us;
+  trace.v3_clock_rtt_us = debug_state.v3_clock_rtt_us;
 
   if (!detections.empty()) {
     const auto & detection = detections.front();

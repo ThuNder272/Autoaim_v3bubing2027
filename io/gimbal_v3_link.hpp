@@ -76,6 +76,9 @@ public:
   std::optional<protocol::ControlTelemetry> latest_telemetry() const;
   bool state_fresh() const;
   bool clock_sync_valid() const;
+  std::optional<std::uint32_t> ec_time_for(std::uint32_t vision_time_us) const;
+  double clock_offset_us() const;
+  double clock_rtt_us() const;
   GimbalV3LinkCounters counters() const;
 
 private:

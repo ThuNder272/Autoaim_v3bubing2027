@@ -46,6 +46,7 @@ add_sf2_test(test_aim_pixel_center sf2_tracking)
 add_sf2_test(test_absolute_aim_reference sf2_tracking)
 add_sf2_test(test_fire_controller sf2_tracking)
 add_sf2_test(test_v3_config sf2_tracking)
+add_sf2_test(test_v3_runtime_policy sf2_app util)
 
 # Unit tests are added here as modules are split out (see plan phases 1-4):
 #   add_sf2_test(test_math_tools        sf2_tools)

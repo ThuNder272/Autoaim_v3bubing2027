@@ -62,6 +62,10 @@ pnp:
 fire:
   enabled: false
   require_fresh_feedback: true
+  stable_frames: 3
+  yaw_tolerance_deg: 1.0
+  pitch_tolerance_deg: 1.0
+  max_gimbal_rate_dps: 10.0
 
 trace:
   enabled: true
