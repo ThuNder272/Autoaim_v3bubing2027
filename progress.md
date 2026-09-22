@@ -119,3 +119,5 @@
   - Fresh handoff verification passed the complete build, 5 focused v3/EKF/fire tests, and all 28 project tests with zero failures.
   - Execution paused after Task 9 for handoff; Task 10 is the next implementation task.
   - User resumed execution and requested completion of Tasks 10–18 under the same Superpowers task/review gates.
+  - Completed and reviewed Task 10 after one fix round: firmware host tests now exercise the shared wire decoder and a HAL-free double-buffered command mailbox with wire-authoritative sequence validation, replay protection, and idempotent epoch handling.
+  - Task 10 verification passed 10/10 firmware host tests, 2/2 shared protocol regressions, and the ARM firmware build.
