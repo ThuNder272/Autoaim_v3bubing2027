@@ -39,6 +39,8 @@ BUILD_DIR = build
 ######################################
 # C sources
 C_SOURCES =  \
+../../shared/gimbal_protocol/gimbal_v3_wire.c \
+App/Src/V3CommandMailbox.c \
 Core/Src/main.c \
 Core/Src/gpio.c \
 Core/Src/stm32f4xx_it.c \
@@ -173,7 +175,8 @@ C_INCLUDES =  \
 -IMiddlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F \
 -I../chain_debug_nx \
 -I../chain_debug_nx/stm32 \
--I../chain_debug_nx/protocol
+-I../chain_debug_nx/protocol \
+-I../../shared/gimbal_protocol
 
 
 # compile gcc flags

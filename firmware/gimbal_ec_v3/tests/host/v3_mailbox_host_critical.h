@@ -1,0 +1,7 @@
+#ifndef V3_MAILBOX_HOST_CRITICAL_H
+#define V3_MAILBOX_HOST_CRITICAL_H
+
+#define V3_MAILBOX_ENTER_CRITICAL() ((void)0)
+#define V3_MAILBOX_EXIT_CRITICAL() ((void)0)
+
+#endif
