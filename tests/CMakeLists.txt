@@ -47,6 +47,14 @@ add_sf2_test(test_absolute_aim_reference sf2_tracking)
 add_sf2_test(test_fire_controller sf2_tracking)
 add_sf2_test(test_v3_config sf2_tracking)
 add_sf2_test(test_v3_runtime_policy sf2_app util)
+add_sf2_test(test_v3_end_to_end_pty sf2_protocol util)
+target_include_directories(test_v3_end_to_end_pty PRIVATE
+  ${CMAKE_SOURCE_DIR}/firmware/gimbal_ec_v3/App/Inc
+)
+target_compile_definitions(test_v3_end_to_end_pty PRIVATE
+  V3_EC_SIMULATOR_PATH="$<TARGET_FILE:v3_ec_simulator>"
+)
+add_dependencies(test_v3_end_to_end_pty v3_ec_simulator)
 
 # Unit tests are added here as modules are split out (see plan phases 1-4):
 #   add_sf2_test(test_math_tools        sf2_tools)
