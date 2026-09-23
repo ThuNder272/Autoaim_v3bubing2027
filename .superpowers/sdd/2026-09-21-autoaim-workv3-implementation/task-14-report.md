@@ -136,3 +136,104 @@ Two earlier full visual CTest runs each hit the existing timing-sensitive
 The unchanged test passed 3/3 in isolated reproduction, and the final exact
 full CTest run passed 29/29. No unrelated fix was made. This remains a
 pre-existing PTY scheduling flake worth tracking separately.
+
+## Fix Round 1
+
+### Review findings addressed
+
+- Wrong-epoch frames now set only an epoch-mismatch condition around the
+  controller input. They do not replace the mailbox snapshot, command payload,
+  sequence, or `received_at_us`. Repeated wrong-epoch traffic therefore cannot
+  refresh the watchdog; age and expiry remain anchored to the last accepted
+  command.
+- The closed-loop loss test now sends synchronized, target-valid,
+  fire-requesting references, explicitly observes `V3_STATUS_FIRE_OUTPUT`, then
+  stops traffic and proves watchdog hold clears fire.
+- The PTY parent is nonblocking. Writes use an EINTR-safe, partial-write-safe,
+  poll-based hard deadline. Startup uses a close-on-exec status pipe so exec
+  failure is immediate and specific. Fork failure closes all descriptors.
+  Teardown uses bounded pidfd/waitpid polling, SIGTERM, SIGKILL fallback, and a
+  bounded final reap.
+- EC timestamps now come from monotonic elapsed host time. Input is timestamped
+  before control dispatch, and delayed scheduler periods are skipped rather
+  than replayed after a newly received command. Fixed-step plant/controller
+  integration remains deterministic.
+- State and telemetry transmit failures are fatal and reported. Shared encoded
+  frames are no longer silently discarded while the process continues.
+- `--rate-hz` now accepts only 50 through 10000 Hz, matching the production
+  controller's 20 ms through 100 us valid `dt` range. Telemetry scheduling is
+  independently maintained at 20 Hz.
+- Tests use nonzero command sequences, post-send acknowledgements, meaningful
+  sync ordering, real state/telemetry sender timestamps, and bounded lifecycle
+  helpers.
+
+### Strict TDD evidence
+
+The expanded regression suite was written before the simulator changes. The
+actual RED command was:
+
+```bash
+cmake --build build-v3 --target test_v3_end_to_end_pty -j2 &&
+./build-v3/tests/test_v3_end_to_end_pty --gtest_color=no
+```
+
+It built successfully and ran 17 tests: 11 passed and 6 failed. The real
+failures were:
+
+```text
+V3EndToEndPty.RepeatedCrossEpochTrafficCannotRefreshAcceptedCommandAge
+V3EndToEndPty.AnswersTimeSyncWithEcReceiveAndSendTimes
+V3EndToEndPty.FreshCommandAfterSchedulerDelayDoesNotInstantlyBecomeStale
+V3EndToEndPty.ParentWriteDeadlineSurvivesStoppedChildBackpressure
+V3EndToEndPty.ChildTerminatesInsteadOfSilentlyDroppingBackpressuredOutput
+V3EndToEndPty.RejectsRatesOutsideControllerDtContract
+```
+
+Observed failures included no watchdog after more than 150 ms of repeated
+wrong-epoch traffic, `t2` equal to the preceding state time, command age
+replaying from 30 through 100 ms immediately after `SIGCONT`, the child
+continuing after output backpressure, and 20 Hz being accepted as a controller
+rate. An initial smaller RED run also independently showed the epoch-watchdog
+and sync timestamp failures (9/11 passed).
+
+The corrected focused suite passes 17/17. The parent backpressure helper test
+uses a deterministically full nonblocking pipe; the child-output test uses the
+real PTY and proves the simulator exits with an explicit error when its bounded
+TX deadline expires.
+
+### Architecture / no-duplication recheck
+
+The fix changes simulator scheduling, process I/O, and integration state only.
+It still directly compiles and calls `V3CommandMailbox.c`, `V3AimWorld.c`, and
+`V3AimControl.c`, and still links the shared `gimbal_v3_wire` parser/codecs.
+There is no local CRC, frame layout, watchdog threshold, yaw-wrap, or controller
+implementation.
+
+### Fix Round 1 verification
+
+Commands required and run on the final tree:
+
+```bash
+cmake --build build-v3 --target test_v3_end_to_end_pty -j2
+./build-v3/tests/test_v3_end_to_end_pty --gtest_color=no
+cmake --build build-v3 -j2
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build --output-on-failure
+git diff --check
+```
+
+Final results:
+
+- Focused Task 14 binary: 17/17 passed in 10.444 s.
+- `cmake --build build-v3 -j2`: passed.
+- Full visual CTest run 1: 29/29 passed in 22.64 s.
+- Full visual CTest run 2: 29/29 passed in 22.62 s.
+- Full visual CTest run 3: 29/29 passed in 22.54 s.
+- Firmware host CTest: 63/63 passed in 0.12 s.
+- `git diff --check`: passed.
+
+All three consecutive full visual runs passed. The prior round's unrelated
+`RetriesPollInterruptedBySignalAndCompletesWrite` flake did not recur, and the
+expanded Task 14 lifecycle suite passed on every full run.

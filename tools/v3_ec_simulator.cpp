@@ -32,6 +32,9 @@ namespace
 constexpr std::uint16_t kPoseEpoch = 1;
 constexpr float kMicroUnits = 1.0e6F;
 constexpr float kQ14Scale = 16384.0F;
+constexpr int kMinimumRateHz = 50;
+constexpr int kMaximumRateHz = 10000;
+constexpr std::uint32_t kTelemetryPeriodUs = 50000;
 
 volatile sig_atomic_t stop_requested = 0;
 
@@ -96,8 +99,10 @@ Options parse_options(int argc, char ** argv)
   if (options.port.empty()) {
     throw std::invalid_argument("--port is required");
   }
-  if (options.rate_hz < 20 || options.rate_hz % 20 != 0) {
-    throw std::invalid_argument("--rate-hz must be a multiple of 20");
+  if (options.rate_hz < kMinimumRateHz || options.rate_hz > kMaximumRateHz) {
+    throw std::invalid_argument(
+            "--rate-hz must be in [50, 10000] Hz "
+            "(controller dt 20 ms through 100 us)");
   }
   return options;
 }
@@ -146,9 +151,12 @@ bool write_full(int fd, const std::uint8_t * bytes, std::size_t size)
       pollfd descriptor{fd, POLLOUT, 0};
       const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - now);
-      if (::poll(&descriptor, 1, static_cast<int>(std::max<std::int64_t>(1, remaining.count()))) < 0
-        && errno != EINTR)
-      {
+      const int ready = ::poll(
+        &descriptor, 1, static_cast<int>(std::max<std::int64_t>(1, remaining.count())));
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      if (ready <= 0 || (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         return false;
       }
       continue;
@@ -221,11 +229,12 @@ public:
   Simulator(int fd, const Options & options)
   : fd_(fd),
     dt_s_(1.0F / static_cast<float>(options.rate_hz)),
-    dt_us_(static_cast<std::uint32_t>(1000000 / options.rate_hz)),
-    telemetry_divider_(options.rate_hz / 20),
+    period_(std::chrono::nanoseconds(
+      static_cast<std::int64_t>(std::llround(1000000000.0 / options.rate_hz)))),
     yaw_tau_s_(options.yaw_tau_ms / 1000.0F),
     pitch_tau_s_(options.pitch_tau_ms / 1000.0F),
-    config_(v3_aim_control_default_config())
+    config_(v3_aim_control_default_config()),
+    started_at_(std::chrono::steady_clock::now())
   {
     gimbal_v3_parser_init(&parser_);
     v3_command_mailbox_init(&mailbox_, kPoseEpoch);
@@ -240,14 +249,20 @@ public:
 
   int run()
   {
-    const auto period = std::chrono::microseconds(dt_us_);
-    auto next_tick = std::chrono::steady_clock::now();
+    auto next_tick = started_at_;
     while (!stop_requested) {
-      drain_input();
       auto now = std::chrono::steady_clock::now();
-      while (now >= next_tick && !stop_requested) {
-        tick();
-        next_tick += period;
+      now_us_ = ec_time_us(now);
+      drain_input(now_us_);
+
+      now = std::chrono::steady_clock::now();
+      if (now >= next_tick && !stop_requested) {
+        now_us_ = ec_time_us(now);
+        tick(now_us_);
+        next_tick += period_;
+        if (next_tick <= now) {
+          next_tick = now + period_;
+        }
         now = std::chrono::steady_clock::now();
       }
 
@@ -265,7 +280,13 @@ public:
   }
 
 private:
-  void drain_input()
+  std::uint32_t ec_time_us(std::chrono::steady_clock::time_point now) const
+  {
+    return static_cast<std::uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now - started_at_).count());
+  }
+
+  void drain_input(std::uint32_t received_at_us)
   {
     std::array<std::uint8_t, 256> bytes{};
     while (!stop_requested) {
@@ -276,7 +297,7 @@ private:
           if (gimbal_v3_parser_feed_byte(
               &parser_, bytes[static_cast<std::size_t>(index)], &frame))
           {
-            process_frame(frame);
+            process_frame(frame, received_at_us);
           }
         }
         continue;
@@ -295,23 +316,26 @@ private:
     }
   }
 
-  void process_frame(const gimbal_v3_frame_t & frame)
+  void process_frame(
+    const gimbal_v3_frame_t & frame, std::uint32_t received_at_us)
   {
     if (frame.message_type == GIMBAL_V3_MSG_REFERENCE) {
-      process_reference(frame);
+      process_reference(frame, received_at_us);
     } else if (frame.message_type == GIMBAL_V3_MSG_SYNC_REQUEST) {
-      answer_sync(frame);
+      answer_sync(frame, received_at_us);
     }
   }
 
-  void process_reference(const gimbal_v3_frame_t & frame)
+  void process_reference(
+    const gimbal_v3_frame_t & frame, std::uint32_t received_at_us)
   {
     gimbal_v3_reference_t decoded{};
     if (!gimbal_v3_decode_reference(frame.bytes, frame.size, &decoded)) {
       return;
     }
 
-    const bool accepted = v3_command_mailbox_publish(&mailbox_, &frame, now_us_);
+    const bool accepted =
+      v3_command_mailbox_publish(&mailbox_, &frame, received_at_us);
     if (accepted) {
       if (last_accepted_sequence_) {
         const std::uint16_t distance =
@@ -322,21 +346,17 @@ private:
         }
       }
       last_accepted_sequence_ = frame.sequence;
-      mismatch_reference_.reset();
+      mismatch_epoch_.reset();
       return;
     }
 
     if (decoded.pose_epoch != kPoseEpoch) {
-      v3_command_snapshot_t mismatch{};
-      mismatch.reference = decoded;
-      mismatch.sequence = frame.sequence;
-      mismatch.sender_time_us = frame.sender_time_us;
-      mismatch.received_at_us = now_us_;
-      mismatch_reference_ = v3_reference_input_from_mailbox(&mismatch, true);
+      mismatch_epoch_ = decoded.pose_epoch;
     }
   }
 
-  void answer_sync(const gimbal_v3_frame_t & frame)
+  void answer_sync(
+    const gimbal_v3_frame_t & frame, std::uint32_t received_at_us)
   {
     gimbal_v3_sync_request_t request{};
     if (!gimbal_v3_decode_sync_request(frame.bytes, frame.size, &request)) {
@@ -345,21 +365,23 @@ private:
     gimbal_v3_sync_response_t response{};
     response.sync_id = request.sync_id;
     response.t1_vision_us = request.t1_vision_us;
-    response.t2_ec_receive_us = now_us_;
-    response.t3_ec_send_us = now_us_;
+    response.t2_ec_receive_us = received_at_us;
+    response.t3_ec_send_us = ec_time_us(std::chrono::steady_clock::now());
+    if (response.t3_ec_send_us < response.t2_ec_receive_us) {
+      response.t3_ec_send_us = response.t2_ec_receive_us;
+    }
     std::array<std::uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE> bytes{};
     const auto size = gimbal_v3_encode_sync_response(
-      bytes.data(), bytes.size(), sync_sequence_++, now_us_, &response);
-    if (size != 0u) {
-      write_full(fd_, bytes.data(), size);
+      bytes.data(), bytes.size(), sync_sequence_++, response.t3_ec_send_us, &response);
+    if (size == 0u || !write_full(fd_, bytes.data(), size)) {
+      throw std::runtime_error("failed to transmit V3 time-sync response");
     }
   }
 
-  void tick()
+  void tick(std::uint32_t tick_time_us)
   {
-    now_us_ += dt_us_;
     if (!v3_aim_world_update(
-        &aim_world_, plant_quaternion(plant_), plant_gyro(plant_), now_us_))
+        &aim_world_, plant_quaternion(plant_), plant_gyro(plant_), tick_time_us))
     {
       throw std::runtime_error("V3AimWorld rejected simulator plant state");
     }
@@ -368,8 +390,13 @@ private:
     v3_command_snapshot_t command{};
     const bool command_available = v3_command_mailbox_snapshot(&mailbox_, &command);
     auto reference = v3_reference_input_from_mailbox(&command, command_available);
-    if (mismatch_reference_) {
-      reference = *mismatch_reference_;
+    if (mismatch_epoch_) {
+      if (!command_available) {
+        reference.available = true;
+        reference.control_enable = true;
+        reference.received_at_us = 0u;
+      }
+      reference.pose_epoch = *mismatch_epoch_;
     }
 
     v3_aim_control_limits_t limits{};
@@ -378,13 +405,16 @@ private:
     limits.rx_crc_error_count = static_cast<std::uint16_t>(parser_.crc_errors);
     limits.rx_drop_count = rx_drop_count_;
     const auto output = v3_aim_control_step(
-      &controller_, &reference, &attitude, &limits, now_us_, dt_s_, &config_);
+      &controller_, &reference, &attitude, &limits, tick_time_us, dt_s_, &config_);
 
     emit_state(attitude, command, command_available, output);
-    if (tick_count_ % static_cast<std::uint64_t>(telemetry_divider_) == 0u) {
+    if (!telemetry_started_ ||
+      static_cast<std::int32_t>(tick_time_us - next_telemetry_time_us_) >= 0)
+    {
       emit_telemetry(output.telemetry);
+      telemetry_started_ = true;
+      next_telemetry_time_us_ = tick_time_us + kTelemetryPeriodUs;
     }
-    ++tick_count_;
     integrate_plant(output);
   }
 
@@ -418,8 +448,8 @@ private:
     std::array<std::uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> bytes{};
     const auto size = gimbal_v3_encode_state(
       bytes.data(), bytes.size(), state_sequence_++, attitude.sample_time_us, &state);
-    if (size != 0u) {
-      write_full(fd_, bytes.data(), size);
+    if (size == 0u || !write_full(fd_, bytes.data(), size)) {
+      throw std::runtime_error("failed to transmit V3 gimbal state");
     }
   }
 
@@ -428,8 +458,8 @@ private:
     std::array<std::uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE> bytes{};
     const auto size = gimbal_v3_encode_telemetry(
       bytes.data(), bytes.size(), telemetry_sequence_++, now_us_, &telemetry);
-    if (size != 0u) {
-      write_full(fd_, bytes.data(), size);
+    if (size == 0u || !write_full(fd_, bytes.data(), size)) {
+      throw std::runtime_error("failed to transmit V3 control telemetry");
     }
   }
 
@@ -450,24 +480,25 @@ private:
 
   int fd_;
   float dt_s_;
-  std::uint32_t dt_us_;
-  int telemetry_divider_;
+  std::chrono::nanoseconds period_;
   float yaw_tau_s_;
   float pitch_tau_s_;
   std::uint32_t now_us_ = 0;
-  std::uint64_t tick_count_ = 0;
+  std::uint32_t next_telemetry_time_us_ = 0;
+  bool telemetry_started_ = false;
   std::uint16_t state_sequence_ = 0;
   std::uint16_t telemetry_sequence_ = 0;
   std::uint16_t sync_sequence_ = 0;
   std::uint16_t rx_drop_count_ = 0;
   std::optional<std::uint16_t> last_accepted_sequence_;
-  std::optional<v3_reference_input_t> mismatch_reference_;
+  std::optional<std::uint16_t> mismatch_epoch_;
   Plant plant_;
   gimbal_v3_parser_t parser_{};
   v3_command_mailbox_t mailbox_{};
   v3_aim_world_t aim_world_{};
   v3_aim_control_t controller_{};
   v3_aim_control_config_t config_{};
+  std::chrono::steady_clock::time_point started_at_;
 };
 
 }  // namespace
