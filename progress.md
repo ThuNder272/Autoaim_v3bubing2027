@@ -131,4 +131,7 @@
   - Replaced the plan's physically invalid 5 ms send/drop slots with a bounded dispatcher because a 60-byte frame takes 5.208 ms at 115200 8N1. State remains highest priority, sync service is bounded, telemetry cannot starve, and coalescing is counted.
   - Restored vehicle power/manual/emergency motor ownership, moved sync `t2` capture ahead of generic HAL callbacks, and preserved v1 exact-length parsing.
   - Task 13 passed independent re-review and fresh verification: 63/63 firmware host tests; clean v3 ARM build 105,476 bytes; clean v1 ARM build 90,272 bytes. Task 13 is complete at `5a4fbf0`.
-  - Task 14 is next: cross-end EC simulator contract testing.
+  - Completed and reviewed Task 14 after two fix rounds: deterministic Linux PTY EC simulator using the shared codec and firmware mailbox/aim-world/controller sources directly.
+  - Hardened wrong-epoch watchdog semantics, synchronized fire-loss proof, bounded PTY process lifecycle and backpressure handling, wrap-safe sync timestamps, and drift-free 20 Hz telemetry across accepted control rates.
+  - Task 14 passed fresh verification: 20/20 focused PTY tests, 29/29 visual tests, and 63/63 firmware host tests. Task 14 is complete at `f289b2a`.
+  - Task 15 is next: shadow-mode software and hardware acceptance entry.
