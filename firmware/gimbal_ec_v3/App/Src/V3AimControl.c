@@ -15,7 +15,8 @@
 #define V3_HOLD_REASON_WATCHDOG_EXPIRED UINT8_C(0x04)
 #define V3_HOLD_REASON_REFERENCE_TIME UINT8_C(0x08)
 #define V3_HOLD_REASON_EPOCH UINT8_C(0x10)
-#define V3_HOLD_REASON_MECHANICAL UINT8_C(0x20)
+#define V3_HOLD_REASON_YAW_LIMIT UINT8_C(0x20)
+#define V3_HOLD_REASON_PITCH_LIMIT UINT8_C(0x40)
 
 typedef struct {
   float angle_set_rad;
@@ -507,12 +508,16 @@ v3_aim_control_output_t v3_aim_control_step(
   float pitch_feedforward;
 
   output.mode = V3_CONTROL_MANUAL_OR_IDLE;
-  if (controller == NULL || reference == NULL ||
-      attitude == NULL || limits == NULL || config == NULL) {
+  if (controller == NULL) {
     output.mode = V3_CONTROL_FAULT;
     output.status_flags = V3_STATUS_LOOP_TIMING_FAULT;
     output.fault_flags = V3_CONTROL_FAULT_NUMERIC;
     return output;
+  }
+  if (reference == NULL || attitude == NULL ||
+      limits == NULL || config == NULL) {
+    return numeric_fault_output(
+      controller, reference, attitude, limits, dt_s);
   }
 
   timing_valid =
@@ -585,8 +590,11 @@ v3_aim_control_output_t v3_aim_control_step(
     if (epoch_mismatch) {
       hold_reasons |= V3_HOLD_REASON_EPOCH;
     }
-    if (limits->yaw_limit_active || limits->pitch_limit_active) {
-      hold_reasons |= V3_HOLD_REASON_MECHANICAL;
+    if (limits->yaw_limit_active) {
+      hold_reasons |= V3_HOLD_REASON_YAW_LIMIT;
+    }
+    if (limits->pitch_limit_active) {
+      hold_reasons |= V3_HOLD_REASON_PITCH_LIMIT;
     }
 
     if (reference->target_valid &&

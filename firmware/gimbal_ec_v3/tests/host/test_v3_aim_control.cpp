@@ -372,6 +372,59 @@ TEST_F(V3AimControlTest, NumericFaultResetsPoisonedPidAndRecoversCleanly)
   EXPECT_NEAR(recovered.yaw_pid.d, 0.0F, 1.0e-7F);
 }
 
+TEST_F(V3AimControlTest, NullRequiredInputResetsStateBeforeValidRecovery)
+{
+  enum class MissingInput {
+    Reference,
+    Attitude,
+    Limits,
+    Config
+  };
+  const MissingInput missing_inputs[] = {
+    MissingInput::Reference,
+    MissingInput::Attitude,
+    MissingInput::Limits,
+    MissingInput::Config};
+
+  for (const auto missing : missing_inputs) {
+    SCOPED_TRACE(static_cast<int>(missing));
+    config_ = v3_aim_control_default_config();
+    config_.yaw.position_kp = 1.0F;
+    config_.yaw.rate_kp = 0.0F;
+    config_.yaw.rate_ki = 1.0F;
+    config_.yaw.rate_kd = 1.0F;
+    v3_aim_control_init(&controller_);
+    auto reference = valid_reference();
+    reference.yaw_ref_rad = 0.2F;
+    ASSERT_GT(run(reference).yaw_pid.i, 0.0F);
+    ASSERT_TRUE(controller_.yaw.derivative_initialized);
+
+    const auto fault = v3_aim_control_step(
+      &controller_,
+      missing == MissingInput::Reference ? nullptr : &reference,
+      missing == MissingInput::Attitude ? nullptr : &attitude_,
+      missing == MissingInput::Limits ? nullptr : &limits_,
+      kNowUs,
+      0.002F,
+      missing == MissingInput::Config ? nullptr : &config_);
+    expect_numeric_fault(fault);
+    EXPECT_TRUE(controller_.initialized);
+    EXPECT_EQ(controller_.previous_mode, V3_CONTROL_FAULT);
+    EXPECT_FLOAT_EQ(controller_.yaw.integrator, 0.0F);
+    EXPECT_FLOAT_EQ(controller_.pitch.integrator, 0.0F);
+    EXPECT_FALSE(controller_.yaw.derivative_initialized);
+    EXPECT_FALSE(controller_.pitch.derivative_initialized);
+    EXPECT_FALSE(controller_.hold_latched);
+
+    reference.yaw_ref_rad = attitude_.yaw_rad;
+    const auto recovered = run(reference);
+    EXPECT_EQ(recovered.mode, V3_CONTROL_AUTO_TRACK);
+    EXPECT_NEAR(recovered.yaw_current_request_normalized, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(recovered.yaw_pid.i, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(recovered.yaw_pid.d, 0.0F, 1.0e-7F);
+  }
+}
+
 TEST_F(V3AimControlTest, SynchronizedReferenceExtrapolatesAngleRateAndAcceleration)
 {
   config_.yaw.position_kp = 1.0F;
@@ -456,6 +509,92 @@ TEST_F(V3AimControlTest, MechanicalLimitResetsAxisPidAndHasNoReleaseKick)
   const auto released = run(reference);
   EXPECT_NEAR(released.yaw_current_request_normalized, 0.0F, 1.0e-7F);
   EXPECT_NEAR(released.yaw_pid.i, 0.0F, 1.0e-7F);
+}
+
+TEST_F(V3AimControlTest, EveryMechanicalLimitSetTransitionRelatchesHold)
+{
+  struct Transition {
+    bool from_yaw;
+    bool from_pitch;
+    bool to_yaw;
+    bool to_pitch;
+    const char *name;
+  };
+  const Transition transitions[] = {
+    {true, false, false, true, "yaw-to-pitch"},
+    {false, true, true, false, "pitch-to-yaw"},
+    {true, false, true, true, "yaw-to-both"},
+    {false, true, true, true, "pitch-to-both"}};
+
+  for (const auto &transition : transitions) {
+    SCOPED_TRACE(transition.name);
+    v3_aim_control_init(&controller_);
+    limits_.yaw_limit_active = transition.from_yaw;
+    limits_.pitch_limit_active = transition.from_pitch;
+    attitude_.yaw_rad = 0.1F;
+    attitude_.pitch_down_rad = -0.2F;
+    ASSERT_EQ(run(valid_reference()).mode, V3_CONTROL_AUTO_HOLD);
+
+    attitude_.yaw_rad = 0.7F;
+    attitude_.pitch_down_rad = 0.4F;
+    limits_.yaw_limit_active = transition.to_yaw;
+    limits_.pitch_limit_active = transition.to_pitch;
+    const auto changed = run(valid_reference());
+
+    EXPECT_EQ(changed.mode, V3_CONTROL_AUTO_HOLD);
+    EXPECT_NEAR(changed.yaw_angle_set_rad, 0.7F, 1.0e-6F);
+    EXPECT_NEAR(changed.pitch_angle_set_rad, 0.4F, 1.0e-6F);
+    EXPECT_NEAR(changed.yaw_current_request_normalized, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(changed.pitch_torque_request_normalized, 0.0F, 1.0e-7F);
+  }
+}
+
+TEST_F(V3AimControlTest, EveryMechanicalLimitSetReleaseHasNoPidKick)
+{
+  struct LimitSet {
+    bool yaw;
+    bool pitch;
+    const char *name;
+  };
+  const LimitSet limit_sets[] = {
+    {true, false, "yaw"},
+    {false, true, "pitch"},
+    {true, true, "both"}};
+
+  for (const auto &limit_set : limit_sets) {
+    SCOPED_TRACE(limit_set.name);
+    config_ = v3_aim_control_default_config();
+    config_.yaw.position_kp = 1.0F;
+    config_.yaw.rate_kp = 0.0F;
+    config_.yaw.rate_ki = 1.0F;
+    config_.yaw.rate_kd = 1.0F;
+    config_.pitch.position_kp = 1.0F;
+    config_.pitch.rate_kp = 0.0F;
+    config_.pitch.rate_ki = 1.0F;
+    config_.pitch.rate_kd = 1.0F;
+    v3_aim_control_init(&controller_);
+    auto reference = valid_reference();
+    reference.yaw_ref_rad = 0.2F;
+    reference.pitch_ref_rad = -0.2F;
+    ASSERT_EQ(run(reference).mode, V3_CONTROL_AUTO_TRACK);
+
+    limits_.yaw_limit_active = limit_set.yaw;
+    limits_.pitch_limit_active = limit_set.pitch;
+    ASSERT_EQ(run(reference).mode, V3_CONTROL_AUTO_HOLD);
+
+    limits_.yaw_limit_active = false;
+    limits_.pitch_limit_active = false;
+    reference.yaw_ref_rad = attitude_.yaw_rad;
+    reference.pitch_ref_rad = attitude_.pitch_down_rad;
+    const auto released = run(reference);
+    EXPECT_EQ(released.mode, V3_CONTROL_AUTO_TRACK);
+    EXPECT_NEAR(released.yaw_current_request_normalized, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(released.pitch_torque_request_normalized, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(released.yaw_pid.i, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(released.pitch_pid.i, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(released.yaw_pid.d, 0.0F, 1.0e-7F);
+    EXPECT_NEAR(released.pitch_pid.d, 0.0F, 1.0e-7F);
+  }
 }
 
 TEST_F(V3AimControlTest, FireOutputRequiresEverySafetyGate)
