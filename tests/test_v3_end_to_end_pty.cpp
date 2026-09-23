@@ -1,7 +1,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pty.h>
-#include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -10,11 +9,13 @@
 
 #include <array>
 #include <algorithm>
+#include <climits>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -26,6 +27,7 @@
 #include "V3AimControl.h"
 #include "gimbal_v3_wire.h"
 #include "protocol/gimbal_v3.hpp"
+#include "tools/v3_ec_simulator_support.hpp"
 
 #ifndef V3_EC_SIMULATOR_PATH
 #error "V3_EC_SIMULATOR_PATH must name the simulator executable"
@@ -37,6 +39,12 @@ namespace
 using namespace std::chrono_literals;
 
 constexpr double kPi = 3.14159265358979323846;
+
+int poll_until_deadline(
+  pollfd & descriptor,
+  std::chrono::steady_clock::time_point deadline,
+  const std::function<std::chrono::steady_clock::time_point()> & now,
+  const std::function<int(pollfd *, nfds_t, int)> & poll_once);
 
 double degrees_to_radians(double degrees)
 {
@@ -88,37 +96,68 @@ void write_all(int fd, std::span<const std::uint8_t> bytes)
   }
 }
 
+int poll_until_deadline(
+  pollfd & descriptor,
+  std::chrono::steady_clock::time_point deadline,
+  const std::function<std::chrono::steady_clock::time_point()> & now,
+  const std::function<int(pollfd *, nfds_t, int)> & poll_once)
+{
+  while (true) {
+    const auto current = now();
+    if (current >= deadline) {
+      return 0;
+    }
+    const auto remaining =
+      std::chrono::ceil<std::chrono::milliseconds>(deadline - current);
+    const auto timeout_ms = static_cast<int>(std::clamp<std::int64_t>(
+      remaining.count(), 1, INT_MAX));
+    const int result = poll_once(&descriptor, 1, timeout_ms);
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+    return result;
+  }
+}
+
+int poll_until_deadline(
+  pollfd & descriptor, std::chrono::steady_clock::time_point deadline)
+{
+  return poll_until_deadline(
+    descriptor, deadline,
+    [] { return std::chrono::steady_clock::now(); },
+    [](pollfd * value, nfds_t count, int timeout_ms) {
+      return ::poll(value, count, timeout_ms);
+    });
+}
+
+int open_pidfd(pid_t child)
+{
+#if defined(SYS_pidfd_open)
+  return static_cast<int>(::syscall(SYS_pidfd_open, child, 0));
+#elif defined(__NR_pidfd_open)
+  return static_cast<int>(::syscall(__NR_pidfd_open, child, 0));
+#else
+  static_cast<void>(child);
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
 bool reap_child_bounded(
   pid_t child, std::chrono::milliseconds timeout, int & status)
 {
-  const int pid_fd = static_cast<int>(::syscall(SYS_pidfd_open, child, 0));
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const int pid_fd = open_pidfd(child);
   if (pid_fd >= 0) {
     pollfd descriptor{pid_fd, POLLIN, 0};
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    int ready = 0;
-    do {
-      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-      if (remaining.count() < 0) {
-        break;
-      }
-      ready = ::poll(
-        &descriptor, 1, static_cast<int>(std::max<std::int64_t>(1, remaining.count())));
-    } while (ready < 0 && errno == EINTR);
+    const int ready = poll_until_deadline(descriptor, deadline);
     ::close(pid_fd);
     if (ready <= 0) {
       return false;
     }
-    while (::waitpid(child, &status, 0) < 0) {
-      if (errno != EINTR) {
-        return false;
-      }
-    }
-    return true;
   }
 
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
+  while (true) {
     const auto result = ::waitpid(child, &status, WNOHANG);
     if (result == child) {
       return true;
@@ -126,9 +165,20 @@ bool reap_child_bounded(
     if (result < 0 && errno != EINTR) {
       return false;
     }
-    ::sched_yield();
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const auto remaining =
+      std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+    const int wait_ms = static_cast<int>(std::clamp<std::int64_t>(
+      remaining.count(), 1, 10));
+    int wait_result = 0;
+    do {
+      wait_result = ::poll(nullptr, 0, wait_ms);
+    } while (wait_result < 0 && errno == EINTR &&
+      std::chrono::steady_clock::now() < deadline);
   }
-  return false;
 }
 
 bool terminate_child_bounded(pid_t child, int & status)
@@ -144,6 +194,55 @@ bool terminate_child_bounded(pid_t child, int & status)
   }
   return reap_child_bounded(child, 250ms, status);
 }
+
+class ChildGuard
+{
+public:
+  explicit ChildGuard(pid_t child) : child_(child) {}
+
+  ~ChildGuard()
+  {
+    if (child_ > 0) {
+      int status = 0;
+      terminate_child_bounded(child_, status);
+    }
+  }
+
+  ChildGuard(const ChildGuard &) = delete;
+  ChildGuard & operator=(const ChildGuard &) = delete;
+
+  void release() { child_ = -1; }
+
+private:
+  pid_t child_;
+};
+
+class FdGuard
+{
+public:
+  explicit FdGuard(int fd = -1) : fd_(fd) {}
+  ~FdGuard()
+  {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+
+  FdGuard(const FdGuard &) = delete;
+  FdGuard & operator=(const FdGuard &) = delete;
+
+  int get() const { return fd_; }
+  void reset(int fd = -1)
+  {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+    fd_ = fd;
+  }
+
+private:
+  int fd_;
+};
 
 void wait_on_timer(std::chrono::milliseconds duration)
 {
@@ -237,15 +336,13 @@ public:
     slave_fd_ = -1;
 
     pollfd descriptor{exec_status[0], POLLIN | POLLHUP, 0};
-    int ready = 0;
-    do {
-      ready = ::poll(&descriptor, 1, 1000);
-    } while (ready < 0 && errno == EINTR);
+    const auto exec_deadline = std::chrono::steady_clock::now() + 1000ms;
+    const int ready = poll_until_deadline(descriptor, exec_deadline);
     int exec_error = 0;
     const auto count = ready > 0 ?
       ::read(exec_status[0], &exec_error, sizeof(exec_error)) : -1;
     ::close(exec_status[0]);
-    if (ready <= 0 || count > 0) {
+    if (ready <= 0 || count != 0) {
       int status = 0;
       terminate_child_bounded(child_, status);
       child_ = -1;
@@ -253,6 +350,9 @@ public:
       if (count > 0) {
         throw std::runtime_error(
                 "simulator exec failed: " + std::string(std::strerror(exec_error)));
+      }
+      if (count < 0) {
+        throw std::runtime_error("simulator exec handshake read failed");
       }
       throw std::runtime_error("simulator exec handshake timed out");
     }
@@ -705,7 +805,37 @@ TEST(V3EndToEndPty, AnswersTimeSyncWithEcReceiveAndSendTimes)
   EXPECT_EQ(response->sync_id, request.sync_id);
   EXPECT_EQ(response->t1_vision_us, request.t1_vision_us);
   EXPECT_GT(response->t2_ec_receive_us, before.frame.sender_time_us);
-  EXPECT_LE(response->t2_ec_receive_us, response->t3_ec_send_us);
+  EXPECT_GE(
+    sf2::tools::v3_ec_modular_time_delta(
+      response->t3_ec_send_us, response->t2_ec_receive_us),
+    0);
+}
+
+TEST(V3EndToEndPty, SyncResponsePreservesValidSendTimeAcrossUint32Wrap)
+{
+  constexpr std::uint32_t receive_time = UINT32_MAX - 5u;
+  constexpr std::uint32_t sampled_send_time = 3u;
+  const auto send_time =
+    sf2::tools::v3_ec_sync_send_time(receive_time, sampled_send_time);
+
+  gimbal_v3_sync_response_t response{};
+  response.sync_id = 91;
+  response.t1_vision_us = UINT32_MAX - 100u;
+  response.t2_ec_receive_us = receive_time;
+  response.t3_ec_send_us = send_time;
+  std::array<std::uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE> bytes{};
+  const auto size = gimbal_v3_encode_sync_response(
+    bytes.data(), bytes.size(), 7, send_time, &response);
+  ASSERT_EQ(size, bytes.size());
+
+  gimbal_v3_sync_response_t decoded{};
+  ASSERT_TRUE(gimbal_v3_decode_sync_response(bytes.data(), bytes.size(), &decoded));
+  EXPECT_EQ(decoded.t2_ec_receive_us, receive_time);
+  EXPECT_EQ(decoded.t3_ec_send_us, sampled_send_time);
+  EXPECT_GT(
+    static_cast<std::int32_t>(
+      decoded.t3_ec_send_us - decoded.t2_ec_receive_us),
+    0);
 }
 
 TEST(V3EndToEndPty, EmitsRealTimestampedHundredAndTwentyHertzCadences)
@@ -746,6 +876,32 @@ TEST(V3EndToEndPty, EmitsRealTimestampedHundredAndTwentyHertzCadences)
   EXPECT_LE(wall_span, 650000);
 }
 
+TEST(V3EndToEndPty, TelemetryMaintainsTwentyHertzAtAcceptedControlRates)
+{
+  for (const int rate_hz : {50, 75}) {
+    SimulatorProcess simulator(rate_hz);
+    std::vector<std::uint32_t> telemetry_times;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (telemetry_times.size() < 21 && std::chrono::steady_clock::now() < deadline) {
+      const auto frame = simulator.read_frame(100ms);
+      ASSERT_TRUE(frame.has_value()) << "rate " << rate_hz;
+      if (frame->message_type == GIMBAL_V3_MSG_TELEMETRY) {
+        telemetry_times.push_back(frame->sender_time_us);
+      }
+    }
+
+    ASSERT_EQ(telemetry_times.size(), 21u) << "rate " << rate_hz;
+    for (std::size_t index = 1; index < telemetry_times.size(); ++index) {
+      const auto interval = telemetry_times[index] - telemetry_times[index - 1];
+      EXPECT_GE(interval, 35000u) << "rate " << rate_hz;
+      EXPECT_LE(interval, 65000u) << "rate " << rate_hz;
+    }
+    const auto span = telemetry_times.back() - telemetry_times.front();
+    EXPECT_GE(span, 950000u) << "rate " << rate_hz;
+    EXPECT_LE(span, 1050000u) << "rate " << rate_hz;
+  }
+}
+
 TEST(V3EndToEndPty, FreshCommandAfterSchedulerDelayDoesNotInstantlyBecomeStale)
 {
   SimulatorProcess simulator;
@@ -780,19 +936,19 @@ TEST(V3EndToEndPty, ParentWriteDeadlineHandlesBackpressure)
 {
   int descriptors[2]{-1, -1};
   ASSERT_EQ(::pipe2(descriptors, O_CLOEXEC | O_NONBLOCK), 0);
+  FdGuard read_end(descriptors[0]);
+  FdGuard write_end(descriptors[1]);
   std::uint8_t byte = 0;
   while (true) {
-    const auto count = ::write(descriptors[1], &byte, 1);
+    const auto count = ::write(write_end.get(), &byte, 1);
     if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       break;
     }
     ASSERT_EQ(count, 1);
   }
   const auto started = std::chrono::steady_clock::now();
-  EXPECT_FALSE(write_all_bounded(descriptors[1], std::span(&byte, 1), 20ms));
+  EXPECT_FALSE(write_all_bounded(write_end.get(), std::span(&byte, 1), 20ms));
   EXPECT_LT(std::chrono::steady_clock::now() - started, 100ms);
-  ::close(descriptors[0]);
-  ::close(descriptors[1]);
 }
 
 TEST(V3EndToEndPty, ChildTerminatesInsteadOfSilentlyDroppingBackpressuredOutput)
@@ -833,32 +989,77 @@ TEST(V3EndToEndPty, ExecFailureIsImmediateSpecificAndLeakFree)
   EXPECT_EQ(open_fd_count(), before);
 }
 
+TEST(V3EndToEndPty, ExecPollInterruptsConsumeOneAbsoluteDeadline)
+{
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::time_point{};
+  std::array<Clock::time_point, 4> times{
+    started, started + 400ms, started + 800ms, started + 1000ms};
+  std::size_t now_index = 0;
+  std::vector<int> timeouts;
+  pollfd descriptor{-1, POLLIN, 0};
+
+  const auto result = poll_until_deadline(
+    descriptor, started + 1000ms,
+    [&] {
+      const auto index = std::min(now_index, times.size() - 1);
+      ++now_index;
+      return times[index];
+    },
+    [&](pollfd *, nfds_t, int timeout_ms) {
+      timeouts.push_back(timeout_ms);
+      errno = EINTR;
+      return -1;
+    });
+
+  EXPECT_EQ(result, 0);
+  EXPECT_EQ(timeouts, (std::vector<int>{1000, 600, 200}));
+}
+
 TEST(V3EndToEndPty, BoundedReaperKillsChildThatIgnoresSigterm)
 {
   int ready_pipe[2]{-1, -1};
   ASSERT_EQ(::pipe2(ready_pipe, O_CLOEXEC), 0);
+  FdGuard read_end(ready_pipe[0]);
+  FdGuard write_end(ready_pipe[1]);
   const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
+  if (child < 0) {
+    ADD_FAILURE() << "fork failed";
+    return;
+  }
   if (child == 0) {
-    ::close(ready_pipe[0]);
+    ::close(read_end.get());
     ::signal(SIGTERM, SIG_IGN);
     const std::uint8_t ready = 1;
-    static_cast<void>(::write(ready_pipe[1], &ready, 1));
+    static_cast<void>(::write(write_end.get(), &ready, 1));
     while (true) {
       ::pause();
     }
   }
 
-  ::close(ready_pipe[1]);
-  pollfd descriptor{ready_pipe[0], POLLIN, 0};
-  ASSERT_EQ(::poll(&descriptor, 1, 500), 1);
+  ChildGuard child_guard(child);
+  write_end.reset();
+  pollfd descriptor{read_end.get(), POLLIN, 0};
+  const int ready_result = ::poll(&descriptor, 1, 500);
+  EXPECT_EQ(ready_result, 1);
+  if (ready_result != 1) {
+    return;
+  }
   std::uint8_t ready = 0;
-  ASSERT_EQ(::read(ready_pipe[0], &ready, 1), 1);
-  ::close(ready_pipe[0]);
+  const auto read_result = ::read(read_end.get(), &ready, 1);
+  EXPECT_EQ(read_result, 1);
+  if (read_result != 1) {
+    return;
+  }
 
   int status = 0;
   const auto started = std::chrono::steady_clock::now();
-  ASSERT_TRUE(terminate_child_bounded(child, status));
+  const bool terminated = terminate_child_bounded(child, status);
+  EXPECT_TRUE(terminated);
+  if (!terminated) {
+    return;
+  }
+  child_guard.release();
   EXPECT_LT(std::chrono::steady_clock::now() - started, 750ms);
   EXPECT_TRUE(WIFSIGNALED(status));
   EXPECT_EQ(WTERMSIG(status), SIGKILL);

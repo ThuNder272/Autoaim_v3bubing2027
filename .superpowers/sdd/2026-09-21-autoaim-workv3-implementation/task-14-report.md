@@ -237,3 +237,80 @@ Final results:
 All three consecutive full visual runs passed. The prior round's unrelated
 `RetriesPollInterruptedBySignalAndCompletesWrite` flake did not recur, and the
 expanded Task 14 lifecycle suite passed on every full run.
+
+## Fix Round 2
+
+### Changes
+
+- Added `tools/v3_ec_simulator_support.hpp` with the approved signed modular
+  `uint32_t` delta semantics. Sync response `t3` validation now uses this helper,
+  so a valid send timestamp after wrap is preserved rather than clamped by
+  ordinary unsigned ordering.
+- Moved telemetry onto its own monotonic 50 ms deadline. Control and telemetry
+  deadlines preserve their original phase and skip missed periods without
+  rebasing or burst replay. `ppoll` uses the earlier deadline with nanosecond
+  resolution, including accepted rates above 1000 Hz without zero-timeout
+  millisecond spinning.
+- Exec handshake polling now consumes one absolute deadline and recomputes a
+  ceil-rounded positive remaining timeout after each `EINTR`.
+- `SYS_pidfd_open` / `__NR_pidfd_open` use is compile-time guarded; unsupported
+  headers and runtime failures use bounded `waitpid(WNOHANG)` polling.
+- Reaper fallback uses bounded poll waits instead of a `sched_yield` busy loop.
+  The intentionally non-terminating child test now has an unconditional RAII
+  kill/reap guard, including assertion-return paths.
+- Handshake read failures are no longer mistaken for successful exec.
+
+### Focused TDD evidence
+
+The telemetry regression was added before changing scheduling. The actual RED
+focused run built and executed one test, which failed 0/1:
+
+```text
+V3EndToEndPty.TelemetryMaintainsTwentyHertzAtAcceptedControlRates
+rate 50: 20 intervals spanned 1,200,062 us (expected <= 1,050,000)
+rate 75: 20 intervals spanned 1,066,664 us (expected <= 1,050,000)
+```
+
+The modular sync test and production-helper include were then added before the
+helper existed. The actual RED build failed with exit 2:
+
+```text
+fatal error: tools/v3_ec_simulator_support.hpp: No such file or directory
+```
+
+The focused final suite now includes:
+
+- shared-codec encode/decode of `t2=UINT32_MAX-5`, wrapped `t3=3`, and positive
+  modular delta;
+- 21 telemetry frames over one second at both 50 Hz and non-divisor 75 Hz,
+  with per-interval and total-span bounds;
+- deterministic repeated-`EINTR` polling that verifies remaining budgets of
+  1000, 600, then 200 ms against one deadline;
+- RAII cleanup of a child that intentionally ignores `SIGTERM`.
+
+### Verification
+
+Commands:
+
+```bash
+cmake --build build-v3 --target test_v3_end_to_end_pty -j2
+./build-v3/tests/test_v3_end_to_end_pty --gtest_color=no
+cmake --build build-v3 -j2
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir build-v3 --output-on-failure
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build --output-on-failure
+git diff --check
+```
+
+Final results:
+
+- Focused Task 14 binary: 20/20 passed in 12.463 s.
+- `cmake --build build-v3 -j2`: passed.
+- Full visual CTest run 1: 29/29 passed in 24.60 s.
+- Full visual CTest run 2: 29/29 passed in 24.58 s.
+- Full visual CTest run 3: 29/29 passed in 24.57 s.
+- Firmware host CTest: 63/63 passed in 0.12 s.
+- `git diff --check`: passed.
+
+All three consecutive full visual runs passed. No PTY lifecycle flake occurred.

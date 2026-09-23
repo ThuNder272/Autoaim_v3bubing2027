@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "v3_ec_simulator_support.hpp"
+
 extern "C"
 {
 #include "V3AimControl.h"
@@ -34,7 +36,7 @@ constexpr float kMicroUnits = 1.0e6F;
 constexpr float kQ14Scale = 16384.0F;
 constexpr int kMinimumRateHz = 50;
 constexpr int kMaximumRateHz = 10000;
-constexpr std::uint32_t kTelemetryPeriodUs = 50000;
+constexpr auto kTelemetryPeriod = std::chrono::milliseconds(50);
 
 volatile sig_atomic_t stop_requested = 0;
 
@@ -250,6 +252,7 @@ public:
   int run()
   {
     auto next_tick = started_at_;
+    auto next_telemetry = started_at_;
     while (!stop_requested) {
       auto now = std::chrono::steady_clock::now();
       now_us_ = ec_time_us(now);
@@ -259,19 +262,30 @@ public:
       if (now >= next_tick && !stop_requested) {
         now_us_ = ec_time_us(now);
         tick(now_us_);
-        next_tick += period_;
-        if (next_tick <= now) {
-          next_tick = now + period_;
-        }
         now = std::chrono::steady_clock::now();
+        advance_deadline(next_tick, period_, now);
       }
 
-      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        next_tick - std::chrono::steady_clock::now());
+      if (latest_telemetry_ && now >= next_telemetry && !stop_requested) {
+        now_us_ = ec_time_us(now);
+        emit_telemetry(*latest_telemetry_, now_us_);
+        now = std::chrono::steady_clock::now();
+        advance_deadline(next_telemetry, kTelemetryPeriod, now);
+      }
+
+      const auto wake_at = std::min(next_tick, next_telemetry);
+      const auto remaining = std::clamp(
+        wake_at - now,
+        std::chrono::steady_clock::duration::zero(),
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::milliseconds(10)));
+      const auto remaining_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining);
+      timespec timeout{};
+      timeout.tv_sec = remaining_ns.count() / 1000000000;
+      timeout.tv_nsec = remaining_ns.count() % 1000000000;
       pollfd descriptor{fd_, POLLIN, 0};
-      const int timeout_ms = static_cast<int>(std::clamp<std::int64_t>(
-        remaining.count(), 0, 10));
-      const int ready = ::poll(&descriptor, 1, timeout_ms);
+      const int ready = ::ppoll(&descriptor, 1, &timeout, nullptr);
       if (ready < 0 && errno != EINTR) {
         return 1;
       }
@@ -280,6 +294,19 @@ public:
   }
 
 private:
+  template<typename Duration>
+  static void advance_deadline(
+    std::chrono::steady_clock::time_point & deadline,
+    Duration period,
+    std::chrono::steady_clock::time_point now)
+  {
+    deadline += period;
+    if (deadline <= now) {
+      const auto periods_to_skip = (now - deadline) / period + 1;
+      deadline += period * periods_to_skip;
+    }
+  }
+
   std::uint32_t ec_time_us(std::chrono::steady_clock::time_point now) const
   {
     return static_cast<std::uint32_t>(
@@ -366,10 +393,9 @@ private:
     response.sync_id = request.sync_id;
     response.t1_vision_us = request.t1_vision_us;
     response.t2_ec_receive_us = received_at_us;
-    response.t3_ec_send_us = ec_time_us(std::chrono::steady_clock::now());
-    if (response.t3_ec_send_us < response.t2_ec_receive_us) {
-      response.t3_ec_send_us = response.t2_ec_receive_us;
-    }
+    response.t3_ec_send_us = sf2::tools::v3_ec_sync_send_time(
+      response.t2_ec_receive_us,
+      ec_time_us(std::chrono::steady_clock::now()));
     std::array<std::uint8_t, GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE> bytes{};
     const auto size = gimbal_v3_encode_sync_response(
       bytes.data(), bytes.size(), sync_sequence_++, response.t3_ec_send_us, &response);
@@ -408,13 +434,7 @@ private:
       &controller_, &reference, &attitude, &limits, tick_time_us, dt_s_, &config_);
 
     emit_state(attitude, command, command_available, output);
-    if (!telemetry_started_ ||
-      static_cast<std::int32_t>(tick_time_us - next_telemetry_time_us_) >= 0)
-    {
-      emit_telemetry(output.telemetry);
-      telemetry_started_ = true;
-      next_telemetry_time_us_ = tick_time_us + kTelemetryPeriodUs;
-    }
+    latest_telemetry_ = output.telemetry;
     integrate_plant(output);
   }
 
@@ -453,11 +473,12 @@ private:
     }
   }
 
-  void emit_telemetry(const gimbal_v3_telemetry_t & telemetry)
+  void emit_telemetry(
+    const gimbal_v3_telemetry_t & telemetry, std::uint32_t sender_time_us)
   {
     std::array<std::uint8_t, GIMBAL_V3_TELEMETRY_FRAME_SIZE> bytes{};
     const auto size = gimbal_v3_encode_telemetry(
-      bytes.data(), bytes.size(), telemetry_sequence_++, now_us_, &telemetry);
+      bytes.data(), bytes.size(), telemetry_sequence_++, sender_time_us, &telemetry);
     if (size == 0u || !write_full(fd_, bytes.data(), size)) {
       throw std::runtime_error("failed to transmit V3 control telemetry");
     }
@@ -484,14 +505,13 @@ private:
   float yaw_tau_s_;
   float pitch_tau_s_;
   std::uint32_t now_us_ = 0;
-  std::uint32_t next_telemetry_time_us_ = 0;
-  bool telemetry_started_ = false;
   std::uint16_t state_sequence_ = 0;
   std::uint16_t telemetry_sequence_ = 0;
   std::uint16_t sync_sequence_ = 0;
   std::uint16_t rx_drop_count_ = 0;
   std::optional<std::uint16_t> last_accepted_sequence_;
   std::optional<std::uint16_t> mismatch_epoch_;
+  std::optional<gimbal_v3_telemetry_t> latest_telemetry_;
   Plant plant_;
   gimbal_v3_parser_t parser_{};
   v3_command_mailbox_t mailbox_{};
