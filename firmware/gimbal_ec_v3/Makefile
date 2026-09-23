@@ -44,6 +44,7 @@ C_SOURCES =  \
 App/Src/V3CommandMailbox.c \
 App/Src/V3AimWorld.c \
 App/Src/V3AimControl.c \
+App/Src/V3GimbalOwnership.c \
 App/Src/V3McuTime.c \
 Core/Src/main.c \
 Core/Src/gpio.c \

@@ -18,6 +18,10 @@
 #define AIM_PROTOCOL_V3 0
 #endif
 
+#define UART_MINI_PC_INFO_AIM_LEN 16u
+#define AIM_HEADER_SOF 0x43u
+#define AIM_HEADER_EOF 0xFFu
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -53,16 +57,32 @@ typedef enum
   V3_UART_TX_TELEMETRY
 } v3_uart_tx_kind_t;
 
-v3_uart_tx_kind_t v3_uart_select_tx(
-  uint32_t tick,
-  bool dma_ready,
-  bool sync_pending,
-  uint32_t *telemetry_skipped);
+typedef struct
+{
+  bool state_pending;
+  bool telemetry_pending;
+  uint8_t sync_streak;
+  uint32_t state_coalesced_count;
+  uint32_t telemetry_coalesced_count;
+} v3_uart_tx_dispatcher_t;
+
+void v3_uart_tx_dispatcher_init(v3_uart_tx_dispatcher_t *dispatcher);
+void v3_uart_tx_dispatcher_note_tick(
+  v3_uart_tx_dispatcher_t *dispatcher, uint32_t tick);
+v3_uart_tx_kind_t v3_uart_tx_dispatcher_peek(
+  const v3_uart_tx_dispatcher_t *dispatcher, bool sync_pending);
+void v3_uart_tx_dispatcher_accept(
+  v3_uart_tx_dispatcher_t *dispatcher, v3_uart_tx_kind_t accepted);
+
+bool uart_miniPC_legacy_find_aim_frame(
+  const uint8_t *bytes,
+  size_t size,
+  size_t start,
+  size_t *offset);
 
 #ifndef V3_UART_HOST_TEST
 
 //#define UART_MINI_PC_INFO_NAV_LEN 8
-#define UART_MINI_PC_INFO_AIM_LEN 16
 #define UART_MINI_PC_INFO_AIM_SEND_LEN 8
 #define UART_MINI_PC_INFO_LATENCY_SEND_LEN 16
 //#define UART_MINI_PC_INFO_NAV_SEND_LEN 11
@@ -77,9 +97,6 @@ v3_uart_tx_kind_t v3_uart_select_tx(
 
 //#define NAV_HEADER_SOF 0xA5
 //#define NAV_HEADER_EOF 0x44
-
-#define AIM_HEADER_SOF 0x43
-#define AIM_HEADER_EOF 0xFF
 
 #define AIM_SEND_HEADER_SOF 0xAA//0x53
 #define AIM_SEND_HEADER_EOF 0xBB//0x45
@@ -174,7 +191,7 @@ typedef struct __attribute__((packed))
 
 void miniPC_aim_Init(void);
 void uart_miniPC_aim_Init(uint8_t *rx1_buf, uint8_t *rx2_buf, uint16_t dma_buf_num);
-void uart_miniPC_aim_unpack_data(int n);
+void uart_miniPC_aim_unpack_data(int n, uint16_t received_length);
 void uart_miniPC_aim_read_data(uint8_t *byte);
 void uart_miniPC_aim_send_data(void);
 void uart_miniPC_send_frames(void);

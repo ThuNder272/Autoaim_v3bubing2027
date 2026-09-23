@@ -183,3 +183,199 @@ the SDD ledger were not modified.
   Task 13 from enabling firing.
 - The clean ARM build still contains the pre-existing project warnings listed
   above, although no new warning is emitted by the Task 13 v3 paths.
+
+## Fix Round 1/5
+
+### Status
+
+DONE_WITH_CONCERNS
+
+Planned commit message:
+
+```text
+fix(firmware): harden v3 UART dispatch and motor ownership
+```
+
+### Blocking findings addressed
+
+1. Replaced the 5 ms slot-time send/drop decision with a bounded pending
+   dispatcher:
+   - state and telemetry each use a one-element latest-value pending slot;
+   - a second due item coalesces into that slot and increments its coalescing
+     counter;
+   - sync requests remain in the bounded eight-entry ring;
+   - state has first priority;
+   - sync and telemetry alternate when both remain pending, preventing
+     telemetry starvation while bounding sync service;
+   - accepted DMA transmission clears pending work and advances its sequence;
+     HAL rejection leaves both pending work and sequence unchanged.
+2. `HAL_UART_TxCpltCallback` immediately pumps the next pending frame after the
+   UART wire transfer completes. Data/control tasks only enqueue and attempt a
+   nonblocking pump. The single TX buffer is never encoded again while DMA owns
+   it.
+3. Added the HAL-free `V3GimbalOwnership` policy. Vehicle gimbal power and the
+   existing RC gimbal mode are authoritative:
+   - power off, RC stop/emergency mode, invalid mode, or auto mode without
+     `CONTROL_ENABLE` selects fail-safe stop;
+   - RC manual mode selects the existing manual motor path;
+   - only power-on + explicit RC auto mode + v3 `CONTROL_ENABLE` selects v3
+     motor output.
+   The three owners are mutually exclusive in the Gimbal loop. Pitch motor
+   enable/disable follows vehicle power transitions rather than unconditional
+   startup.
+4. Moved `t2` capture to the first operation after UART IDLE recognition,
+   before flag clearing, DMA count/reset/switching, or chunk copying. That
+   timestamp remains attached to the queued exact-length chunk and is copied
+   into the later `0x83` response; `t3` remains captured immediately before
+   encode.
+5. Legacy v1 scanning now takes the actual DMA receive length. It searches only
+   `[0, received_length)`, so a valid-looking frame in the enlarged buffer's
+   stale tail cannot publish. The redundant Data-task full-buffer rescan was
+   removed.
+
+### TDD evidence
+
+The fix-round tests were written before their production APIs. The first
+focused build failed because the ownership policy header did not exist:
+
+```text
+fatal error: V3GimbalOwnership.h: No such file or directory
+```
+
+After adding only the ownership policy, the next focused build reached the
+intended scheduler/legacy RED failures:
+
+```text
+error: `v3_uart_tx_dispatcher_t` was not declared
+error: `v3_uart_tx_dispatcher_note_tick` was not declared
+error: `v3_uart_tx_dispatcher_peek` was not declared
+error: `v3_uart_tx_dispatcher_accept` was not declared
+error: `uart_miniPC_legacy_find_aim_frame` was not declared
+```
+
+The final focused suite has nine tests. New regression coverage verifies:
+
+- actual 115200 8N1 occupancy using 5,209 us for 60-byte frames and 2,778 us
+  for 32-byte sync responses over a 1.1-second simulation;
+- 100 accepted states, 20 accepted telemetry frames, and all 50 queued sync
+  requests serviced;
+- maximum modeled sync depth of two or less and latency of 20 ms or less;
+- no state or telemetry coalescing under the modeled nominal load;
+- pending work remains stable until DMA acceptance;
+- telemetry coalescing increments the missed/coalesced counter;
+- stale-tail bytes cannot form a legacy frame;
+- supplied IDLE receive time reaches the sync queue unchanged;
+- every vehicle power/RC/control-enable ownership gate.
+
+### Verification
+
+Focused scheduler/DMA and ownership tests:
+
+```bash
+cmake --build firmware/gimbal_ec_v3/tests/host/build -j2 \
+  --target test_v3_scheduler
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build \
+  -R 'v3_scheduler|V3GimbalOwnership' --output-on-failure
+```
+
+Result:
+
+```text
+100% tests passed, 0 tests failed out of 9
+```
+
+Full host regression:
+
+```bash
+cmake --build firmware/gimbal_ec_v3/tests/host/build -j2
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build --output-on-failure
+```
+
+Result:
+
+```text
+100% tests passed, 0 tests failed out of 62
+```
+
+Clean ARM v3:
+
+```bash
+make -C firmware/gimbal_ec_v3 clean
+make -C firmware/gimbal_ec_v3 AIM_PROTOCOL=v3 -j2
+```
+
+Result: exit 0; ELF, HEX, and BIN generated.
+
+```text
+text 72188, data 280, bss 32944, total 105412
+```
+
+Clean ARM v1:
+
+```bash
+make -C firmware/gimbal_ec_v3 clean
+make -C firmware/gimbal_ec_v3 AIM_PROTOCOL=v1 -j2
+```
+
+Result: exit 0; ELF, HEX, and BIN generated.
+
+```text
+text 56976, data 304, bss 32928, total 90208
+```
+
+Warning audit:
+
+- v3 clean build emitted 46 existing warning lines, the same count observed
+  before this fix round;
+- v1 clean build emitted 47 existing warning lines;
+- neither build emitted a warning from `UART_miniPC.c` or
+  `V3GimbalOwnership.c`;
+- v1 emitted no set-but-unused warning from the enlarged UART RX path;
+- the remaining direct `Gimbal.c` v1 warning is the pre-existing unhandled
+  `STEP_GIMBAL_AUTO_SCAN_ROTATE` enum case in the legacy switch;
+- remaining warnings are the repository baseline BMI088/IST8310/INS/referee/
+  remote-control warnings and the unchanged Data const-qualification warning.
+
+Diff check:
+
+```bash
+git -c core.whitespace=cr-at-eol diff --check
+```
+
+Result: exit 0.
+
+### Self-review
+
+- Confirmed the scheduler uses wire completion, not 5 ms polling, to continue
+  transmission.
+- Confirmed normal modeled occupancy sustains all required periodic counts and
+  does not rely on impossible 5 ms completion of a 60-byte frame.
+- Confirmed state/telemetry pending storage is bounded and sync storage remains
+  bounded.
+- Confirmed task-side snapshot/coalescing updates are inside a FreeRTOS
+  critical section; ISR completion is the only asynchronous consumer.
+- Confirmed TX bytes are immutable from successful DMA acceptance until the
+  completion callback.
+- Confirmed sequence counters advance only after `HAL_UART_Transmit_DMA`
+  returns `HAL_OK`.
+- Confirmed a rejected transmit retains pending work and the same sequence for
+  retry.
+- Confirmed `0x81`, `0x82`, and `0x83` still use the shared encoders.
+- Confirmed sync `t2` is early and `t3` is late.
+- Confirmed v3 motor output cannot run without power, explicit RC auto
+  selection, and `CONTROL_ENABLE`.
+- Confirmed manual, stop/emergency, and v3 auto branches issue mutually
+  exclusive motor calls.
+- Confirmed v1 scans only the exact DMA count and no longer rescans the enlarged
+  buffer from `Data_Task`.
+- Confirmed root planning/progress files, the SDD ledger, and Task 14 remain
+  untouched.
+
+### Remaining concerns
+
+- Direct-axis motor ratios and actuator limits still require low-power bench
+  validation before live tracking.
+- Whole-vehicle fire permission remains conservatively false because no
+  authoritative fire-safety input is available at this boundary.
+- Both ARM configurations retain unrelated repository baseline warnings
+  described above.

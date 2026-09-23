@@ -1,8 +1,11 @@
 #include "UART_miniPC.h"
+#include "V3GimbalOwnership.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -121,67 +124,167 @@ TEST(V3FirmwareScheduler, InactiveProtocolCannotPublishControlReference)
   EXPECT_FALSE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
 }
 
-TEST(V3FirmwareScheduler, SchedulesExactRatesAndRepliesToEverySyncRequest)
+TEST(V3FirmwareScheduler, CarriesIdleReceiveTimestampIntoSyncQueue)
 {
+  const auto frame = make_sync_request(11u, 77u);
   gimbal_v3_parser_t parser{};
   v3_command_mailbox_t mailbox{};
-  SyncQueue sync_queue;
+  SyncQueue queue;
   gimbal_v3_parser_init(&parser);
   v3_command_mailbox_init(&mailbox, 1u);
-  const std::array<std::uint32_t, 4> request_ticks{11u, 71u, 131u, 191u};
-  std::size_t request_index = 0u;
+
+  const auto result = v3_uart_feed_stream(
+    &parser,
+    &mailbox,
+    frame.data(),
+    frame.size(),
+    7654321u,
+    true,
+    queue_sync,
+    &queue);
+
+  ASSERT_EQ(result.sync_requests_queued, 1u);
+  ASSERT_EQ(queue.requests.size(), 1u);
+  EXPECT_EQ(queue.requests.front().sync_id, 77u);
+  EXPECT_EQ(queue.receive_times.front(), 7654321u);
+}
+
+namespace {
+
+constexpr std::uint32_t wire_time_us(std::size_t bytes)
+{
+  return static_cast<std::uint32_t>(
+    (bytes * 10u * 1000000u + 115200u - 1u) / 115200u);
+}
+
+}  // namespace
+
+TEST(V3FirmwareScheduler, SustainsRatesUnderActual115200WireOccupancy)
+{
+  v3_uart_tx_dispatcher_t dispatcher{};
+  v3_uart_tx_dispatcher_init(&dispatcher);
+  std::deque<std::uint32_t> sync_arrivals;
   std::uint32_t state_count = 0u;
   std::uint32_t telemetry_count = 0u;
   std::uint32_t sync_response_count = 0u;
-  std::uint32_t telemetry_skipped = 0u;
+  std::uint32_t maximum_sync_depth = 0u;
+  std::uint32_t maximum_sync_latency_us = 0u;
+  std::uint32_t busy_until_us = 0u;
 
-  for (std::uint32_t tick = 0u; tick < 200u; ++tick) {
-    if (request_index < request_ticks.size() &&
-        tick == request_ticks[request_index]) {
-      const auto frame = make_sync_request(
-        static_cast<std::uint16_t>(request_index + 1u),
-        static_cast<std::uint16_t>(100u + request_index));
-      const auto result = v3_uart_feed_stream(
-        &parser,
-        &mailbox,
-        frame.data(),
-        frame.size(),
-        tick * 5000u,
-        true,
-        queue_sync,
-        &sync_queue);
-      ASSERT_EQ(result.sync_requests_queued, 1u);
-      ++request_index;
+  for (std::uint32_t now_us = 0u; now_us < 1100000u; ++now_us) {
+    if (now_us < 1000000u && (now_us % 5000u) == 0u) {
+      v3_uart_tx_dispatcher_note_tick(&dispatcher, now_us / 5000u);
+    }
+    if (now_us < 1000000u && (now_us % 20000u) == 15000u) {
+      sync_arrivals.push_back(now_us);
+      maximum_sync_depth = std::max(
+        maximum_sync_depth,
+        static_cast<std::uint32_t>(sync_arrivals.size()));
     }
 
-    const auto selected = v3_uart_select_tx(
-      tick, true, sync_response_count < sync_queue.requests.size(),
-      &telemetry_skipped);
+    if (now_us < busy_until_us) {
+      continue;
+    }
+    const auto selected = v3_uart_tx_dispatcher_peek(
+      &dispatcher, !sync_arrivals.empty());
     if (selected == V3_UART_TX_STATE) {
+      v3_uart_tx_dispatcher_accept(&dispatcher, selected);
       ++state_count;
+      busy_until_us = now_us + wire_time_us(GIMBAL_V3_STATE_FRAME_SIZE);
     } else if (selected == V3_UART_TX_SYNC_RESPONSE) {
+      v3_uart_tx_dispatcher_accept(&dispatcher, selected);
+      ASSERT_FALSE(sync_arrivals.empty());
+      maximum_sync_latency_us = std::max(
+        maximum_sync_latency_us, now_us - sync_arrivals.front());
+      sync_arrivals.pop_front();
       ++sync_response_count;
+      busy_until_us =
+        now_us + wire_time_us(GIMBAL_V3_SYNC_RESPONSE_FRAME_SIZE);
     } else if (selected == V3_UART_TX_TELEMETRY) {
+      v3_uart_tx_dispatcher_accept(&dispatcher, selected);
       ++telemetry_count;
+      busy_until_us =
+        now_us + wire_time_us(GIMBAL_V3_TELEMETRY_FRAME_SIZE);
     }
   }
 
   EXPECT_EQ(state_count, 100u);
   EXPECT_EQ(telemetry_count, 20u);
-  EXPECT_EQ(sync_response_count, sync_queue.requests.size());
-  EXPECT_EQ(sync_response_count, request_ticks.size());
-  EXPECT_EQ(telemetry_skipped, 0u);
-  ASSERT_EQ(sync_queue.receive_times.size(), request_ticks.size());
-  EXPECT_EQ(sync_queue.receive_times.front(), request_ticks.front() * 5000u);
+  EXPECT_EQ(sync_response_count, 50u);
+  EXPECT_TRUE(sync_arrivals.empty());
+  EXPECT_LE(maximum_sync_depth, 2u);
+  EXPECT_LE(maximum_sync_latency_us, 20000u);
+  EXPECT_EQ(dispatcher.state_coalesced_count, 0u);
+  EXPECT_EQ(dispatcher.telemetry_coalesced_count, 0u);
 }
 
-TEST(V3FirmwareScheduler, CountsTelemetrySkippedByBusyDmaOrSyncPriority)
+TEST(V3FirmwareScheduler, KeepsPendingWorkUntilDmaAcceptsIt)
 {
-  std::uint32_t skipped = 0u;
-  EXPECT_EQ(v3_uart_select_tx(5u, false, false, &skipped), V3_UART_TX_NONE);
-  EXPECT_EQ(skipped, 1u);
+  v3_uart_tx_dispatcher_t dispatcher{};
+  v3_uart_tx_dispatcher_init(&dispatcher);
+  v3_uart_tx_dispatcher_note_tick(&dispatcher, 0u);
+
   EXPECT_EQ(
-    v3_uart_select_tx(15u, true, true, &skipped),
-    V3_UART_TX_SYNC_RESPONSE);
-  EXPECT_EQ(skipped, 2u);
+    v3_uart_tx_dispatcher_peek(&dispatcher, false),
+    V3_UART_TX_STATE);
+  EXPECT_EQ(
+    v3_uart_tx_dispatcher_peek(&dispatcher, false),
+    V3_UART_TX_STATE);
+  v3_uart_tx_dispatcher_accept(&dispatcher, V3_UART_TX_STATE);
+  EXPECT_EQ(
+    v3_uart_tx_dispatcher_peek(&dispatcher, false),
+    V3_UART_TX_NONE);
+}
+
+TEST(V3FirmwareScheduler, CoalescesAndCountsMissedTelemetry)
+{
+  v3_uart_tx_dispatcher_t dispatcher{};
+  v3_uart_tx_dispatcher_init(&dispatcher);
+
+  v3_uart_tx_dispatcher_note_tick(&dispatcher, 5u);
+  v3_uart_tx_dispatcher_note_tick(&dispatcher, 15u);
+
+  EXPECT_EQ(dispatcher.telemetry_coalesced_count, 1u);
+  EXPECT_EQ(
+    v3_uart_tx_dispatcher_peek(&dispatcher, false),
+    V3_UART_TX_TELEMETRY);
+}
+
+TEST(V3FirmwareScheduler, LegacyParserIgnoresValidFrameInStaleTail)
+{
+  std::array<std::uint8_t, 128> dma_buffer{};
+  dma_buffer[32] = AIM_HEADER_SOF;
+  dma_buffer[32 + UART_MINI_PC_INFO_AIM_LEN - 1u] = AIM_HEADER_EOF;
+  std::size_t offset = 0u;
+
+  EXPECT_FALSE(uart_miniPC_legacy_find_aim_frame(
+    dma_buffer.data(), 7u, 0u, &offset));
+  EXPECT_TRUE(uart_miniPC_legacy_find_aim_frame(
+    dma_buffer.data(),
+    32u + UART_MINI_PC_INFO_AIM_LEN,
+    0u,
+    &offset));
+  EXPECT_EQ(offset, 32u);
+}
+
+TEST(V3GimbalOwnership, EnforcesEveryVehicleOwnershipGate)
+{
+  EXPECT_EQ(
+    v3_gimbal_select_owner(false, 2u, true),
+    V3_GIMBAL_OWNER_STOP);
+  EXPECT_EQ(
+    v3_gimbal_select_owner(true, 0u, true),
+    V3_GIMBAL_OWNER_STOP);
+  EXPECT_EQ(
+    v3_gimbal_select_owner(true, 1u, true),
+    V3_GIMBAL_OWNER_MANUAL);
+  EXPECT_EQ(
+    v3_gimbal_select_owner(true, 2u, false),
+    V3_GIMBAL_OWNER_STOP);
+  EXPECT_EQ(
+    v3_gimbal_select_owner(true, 2u, true),
+    V3_GIMBAL_OWNER_V3_AUTO);
+  EXPECT_EQ(
+    v3_gimbal_select_owner(true, 99u, true),
+    V3_GIMBAL_OWNER_STOP);
 }

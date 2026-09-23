@@ -1,4 +1,5 @@
 #include "Gimbal.h"
+#include "V3GimbalOwnership.h"
 #include "chain_debug.h"
 #include <limits.h>
 #include <math.h>
@@ -159,9 +160,23 @@ void Gimbal_Task()
         uart_miniPC_v3_now_us() - 2000u;
     uint32_t control_tick = 0u;
     uint16_t published_dt_max_us = 0u;
+    bool pitch_motor_enabled = false;
 
     v3_aim_control_init(&controller);
-    DM_motor_enable(&hcan1, CAN_PIT_MOTOR_T_ID + 0x200);
+    PID_init(
+        &PID_yaw_pos_vel[0],
+        PID_yaw_pos_vel_Kp,
+        PID_yaw_pos_vel_Ki,
+        PID_yaw_pos_vel_Kd,
+        PID_yaw_pos_vel_imax,
+        PID_yaw_pos_vel_maxout);
+    PID_init(
+        &PID_yaw_pos[0],
+        PID_yaw_pos_Kp,
+        PID_yaw_pos_Ki,
+        PID_yaw_pos_Kd,
+        PID_yaw_pos_imax,
+        PID_yaw_pos_maxout);
 
     while (1)
     {
@@ -172,6 +187,7 @@ void Gimbal_Task()
         v3_gimbal_status_snapshot_t published;
         v3_reference_input_t reference;
         v3_aim_control_output_t output;
+        v3_gimbal_owner_t owner;
         const uint32_t now_us = uart_miniPC_v3_now_us();
         const float dt_s =
             (float)(now_us - previous_control_time_us) * 1.0e-6f;
@@ -208,6 +224,30 @@ void Gimbal_Task()
         attitude = v3_aim_world_snapshot(&aim_world);
         reference = v3_reference_input_from_mailbox(
             &command, command_available);
+        owner = v3_gimbal_select_owner(
+            data_c2g_gimbal.c2c_info_gimbal_power == 1u,
+            data_rc.status_gimbal,
+            reference.control_enable);
+        if (owner != V3_GIMBAL_OWNER_V3_AUTO)
+        {
+            reference.control_enable = false;
+            reference.fire_request = false;
+        }
+
+        if (data_c2g_gimbal.c2c_info_gimbal_power == 1u &&
+            !pitch_motor_enabled)
+        {
+            DM_motor_enable(
+                &hcan1, CAN_PIT_MOTOR_T_ID + 0x200);
+            pitch_motor_enabled = true;
+        }
+        else if (data_c2g_gimbal.c2c_info_gimbal_power != 1u &&
+                 pitch_motor_enabled)
+        {
+            DM_motor_disable(
+                &hcan1, CAN_PIT_MOTOR_T_ID + 0x200);
+            pitch_motor_enabled = false;
+        }
 
         limits.yaw_limit_active =
             data_motor.yaw_motor_measure[0].ecd <= YAW_POS_MIN ||
@@ -241,28 +281,68 @@ void Gimbal_Task()
         output.telemetry.control_loop_dt_max_us =
             published_dt_max_us;
 
-        DJ_124_ctrl(
-            &hcan1,
-            GIMBAL_yaw_ID,
-            (uint16_t)(int16_t)
-                v3_yaw_normalized_to_motor_current(
-                    output.yaw_current_request_normalized,
-                    V3_GIMBAL_YAW_MAX_CURRENT),
-            0u,
-            0u,
-            0u);
-        DM_motor_MIT_ctrl(
-            &hcan1,
-            CAN_PIT_MOTOR_T_ID,
-            0.0f,
-            v3_pitch_axis_rate_to_dm_velocity(
-                output.pitch_velocity_request_rad_s,
-                V3_GIMBAL_PITCH_MOTOR_TO_AXIS_RATIO),
-            0.0f,
-            0.0f,
-            v3_pitch_normalized_to_dm_torque(
-                output.pitch_torque_request_normalized,
-                V3_GIMBAL_PITCH_MAX_TORQUE));
+        if (owner == V3_GIMBAL_OWNER_V3_AUTO)
+        {
+            DJ_124_ctrl(
+                &hcan1,
+                GIMBAL_yaw_ID,
+                (uint16_t)(int16_t)
+                    v3_yaw_normalized_to_motor_current(
+                        output.yaw_current_request_normalized,
+                        V3_GIMBAL_YAW_MAX_CURRENT),
+                0u,
+                0u,
+                0u);
+            DM_motor_MIT_ctrl(
+                &hcan1,
+                CAN_PIT_MOTOR_T_ID,
+                0.0f,
+                v3_pitch_axis_rate_to_dm_velocity(
+                    output.pitch_velocity_request_rad_s,
+                    V3_GIMBAL_PITCH_MOTOR_TO_AXIS_RATIO),
+                0.0f,
+                0.0f,
+                v3_pitch_normalized_to_dm_torque(
+                    output.pitch_torque_request_normalized,
+                    V3_GIMBAL_PITCH_MAX_TORQUE));
+        }
+        else if (owner == V3_GIMBAL_OWNER_MANUAL)
+        {
+            DM_motor_MIT_ctrl(
+                &hcan1,
+                CAN_PIT_MOTOR_T_ID,
+                pitch_pos_zero,
+                0.0f,
+                19.0f,
+                0.75f,
+                0.4f);
+            DJ_124_ctrl_pos(
+                &hcan1,
+                GIMBAL_yaw_ID,
+                PID_yaw_pos,
+                PID_yaw_pos_vel,
+                data_motor.yaw_motor_measure,
+                yaw_pos_zero,
+                0,
+                0,
+                0);
+        }
+        else
+        {
+            DJ_124_ctrl(
+                &hcan1, GIMBAL_yaw_ID, 0u, 0u, 0u, 0u);
+            if (pitch_motor_enabled)
+            {
+                DM_motor_MIT_ctrl(
+                    &hcan1,
+                    CAN_PIT_MOTOR_T_ID,
+                    0.0f,
+                    0.0f,
+                    0.0f,
+                    0.0f,
+                    0.0f);
+            }
+        }
 
         v3_populate_status(
             &published,

@@ -65,9 +65,6 @@ void Data_Task()
         data_rc.RC_ctrl=get_remote_control_point();
         rc_read_data(&data_rc);
         //referee_unpack_fifo_data();
-#if !AIM_PROTOCOL_V3
-        uart_miniPC_aim_unpack_data(m);
-#endif
         uart_miniPC_nav_unpack_data(n);
         uart_miniPC_nav_send_data();
         //usart_printf(&huart1,"%d,%d\n",);

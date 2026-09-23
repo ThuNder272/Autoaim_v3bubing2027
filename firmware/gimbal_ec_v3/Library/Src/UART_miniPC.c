@@ -51,40 +51,116 @@ v3_uart_feed_result_t v3_uart_feed_stream(
     return result;
 }
 
-v3_uart_tx_kind_t v3_uart_select_tx(
-    uint32_t tick,
-    bool dma_ready,
-    bool sync_pending,
-    uint32_t *telemetry_skipped)
+void v3_uart_tx_dispatcher_init(v3_uart_tx_dispatcher_t *dispatcher)
 {
-    const bool state_due = (tick % 2u) == 0u;
-    const bool telemetry_due = (tick % 10u) == 5u;
-
-    if (!dma_ready)
+    const v3_uart_tx_dispatcher_t empty = {0};
+    if (dispatcher != NULL)
     {
-        if (telemetry_due && telemetry_skipped != NULL)
+        *dispatcher = empty;
+    }
+}
+
+void v3_uart_tx_dispatcher_note_tick(
+    v3_uart_tx_dispatcher_t *dispatcher,
+    uint32_t tick)
+{
+    if (dispatcher == NULL)
+    {
+        return;
+    }
+    if ((tick % 2u) == 0u)
+    {
+        if (dispatcher->state_pending)
         {
-            (*telemetry_skipped)++;
+            dispatcher->state_coalesced_count++;
         }
+        dispatcher->state_pending = true;
+    }
+    if ((tick % 10u) == 5u)
+    {
+        if (dispatcher->telemetry_pending)
+        {
+            dispatcher->telemetry_coalesced_count++;
+        }
+        dispatcher->telemetry_pending = true;
+    }
+}
+
+v3_uart_tx_kind_t v3_uart_tx_dispatcher_peek(
+    const v3_uart_tx_dispatcher_t *dispatcher,
+    bool sync_pending)
+{
+    if (dispatcher == NULL)
+    {
         return V3_UART_TX_NONE;
     }
-    if (state_due)
+    if (dispatcher->state_pending)
     {
         return V3_UART_TX_STATE;
     }
-    if (sync_pending)
+    if (sync_pending &&
+        (!dispatcher->telemetry_pending ||
+         dispatcher->sync_streak == 0u))
     {
-        if (telemetry_due && telemetry_skipped != NULL)
-        {
-            (*telemetry_skipped)++;
-        }
         return V3_UART_TX_SYNC_RESPONSE;
     }
-    if (telemetry_due)
+    if (dispatcher->telemetry_pending)
     {
         return V3_UART_TX_TELEMETRY;
     }
-    return V3_UART_TX_NONE;
+    return sync_pending ?
+        V3_UART_TX_SYNC_RESPONSE : V3_UART_TX_NONE;
+}
+
+void v3_uart_tx_dispatcher_accept(
+    v3_uart_tx_dispatcher_t *dispatcher,
+    v3_uart_tx_kind_t accepted)
+{
+    if (dispatcher == NULL)
+    {
+        return;
+    }
+    if (accepted == V3_UART_TX_STATE)
+    {
+        dispatcher->state_pending = false;
+    }
+    else if (accepted == V3_UART_TX_SYNC_RESPONSE)
+    {
+        dispatcher->sync_streak = 1u;
+    }
+    else if (accepted == V3_UART_TX_TELEMETRY)
+    {
+        dispatcher->telemetry_pending = false;
+        dispatcher->sync_streak = 0u;
+    }
+}
+
+bool uart_miniPC_legacy_find_aim_frame(
+    const uint8_t *bytes,
+    size_t size,
+    size_t start,
+    size_t *offset)
+{
+    size_t index;
+    if (bytes == NULL || offset == NULL ||
+        start > size ||
+        size < UART_MINI_PC_INFO_AIM_LEN)
+    {
+        return false;
+    }
+    for (index = start;
+         index + UART_MINI_PC_INFO_AIM_LEN <= size;
+         ++index)
+    {
+        if (bytes[index] == AIM_HEADER_SOF &&
+            bytes[index + UART_MINI_PC_INFO_AIM_LEN - 1u] ==
+                AIM_HEADER_EOF)
+        {
+            *offset = index;
+            return true;
+        }
+    }
+    return false;
 }
 
 #ifndef V3_UART_HOST_TEST
@@ -131,7 +207,11 @@ static v3_rx_chunk_t v3_rx_chunks[V3_RX_CHUNK_QUEUE_CAPACITY];
 static volatile uint16_t v3_rx_queue_overflow_count;
 static uint16_t v3_reference_drop_count;
 static uint16_t v3_sync_drop_count;
-static uint32_t v3_telemetry_skip_count;
+static v3_uart_tx_dispatcher_t v3_tx_dispatcher;
+static gimbal_v3_state_t v3_pending_state;
+static gimbal_v3_telemetry_t v3_pending_telemetry;
+static uint32_t v3_pending_state_sample_time_us;
+static volatile bool v3_tx_in_flight;
 static uint16_t v3_state_sequence;
 static uint16_t v3_telemetry_sequence;
 static uint16_t v3_sync_sequence;
@@ -257,39 +337,41 @@ uint16_t uart_miniPC_v3_drop_count(void)
 
 uint32_t uart_miniPC_v3_telemetry_skipped(void)
 {
-    return v3_telemetry_skip_count;
+    return v3_tx_dispatcher.telemetry_coalesced_count;
 }
 
-void uart_miniPC_v3_send_scheduled(
-    uint32_t tick,
-    const gimbal_v3_state_t *state,
-    uint32_t state_sample_time_us,
-    const gimbal_v3_telemetry_t *telemetry)
+static void uart_miniPC_v3_pump(void)
 {
-    const bool dma_ready = huart1.gState == HAL_UART_STATE_READY;
     const bool sync_pending = v3_sync_tail != v3_sync_head;
-    const v3_uart_tx_kind_t selected = v3_uart_select_tx(
-        tick,
-        dma_ready,
-        sync_pending,
-        &v3_telemetry_skip_count);
+    const v3_uart_tx_kind_t selected =
+        v3_uart_tx_dispatcher_peek(
+            &v3_tx_dispatcher, sync_pending);
     size_t length = 0u;
     HAL_StatusTypeDef status;
 
-    if (selected == V3_UART_TX_STATE && state != NULL)
+    if (v3_tx_in_flight ||
+        huart1.gState != HAL_UART_STATE_READY)
+    {
+        return;
+    }
+
+    if (selected == V3_UART_TX_STATE)
     {
         length = gimbal_v3_encode_state(
             v3_tx_buffer,
             sizeof(v3_tx_buffer),
             v3_state_sequence,
-            state_sample_time_us,
-            state);
+            v3_pending_state_sample_time_us,
+            &v3_pending_state);
         if (length != 0u)
         {
             status = HAL_UART_Transmit_DMA(
                 &huart1, v3_tx_buffer, (uint16_t)length);
             if (status == HAL_OK)
             {
+                v3_tx_in_flight = true;
+                v3_uart_tx_dispatcher_accept(
+                    &v3_tx_dispatcher, selected);
                 v3_state_sequence++;
             }
         }
@@ -318,14 +400,16 @@ void uart_miniPC_v3_send_scheduled(
                 &huart1, v3_tx_buffer, (uint16_t)length);
             if (status == HAL_OK)
             {
+                v3_tx_in_flight = true;
+                v3_uart_tx_dispatcher_accept(
+                    &v3_tx_dispatcher, selected);
                 v3_sync_sequence++;
                 v3_sync_tail =
                     (uint8_t)((tail + 1u) % V3_SYNC_QUEUE_CAPACITY);
             }
         }
     }
-    else if (selected == V3_UART_TX_TELEMETRY &&
-             telemetry != NULL)
+    else if (selected == V3_UART_TX_TELEMETRY)
     {
         const uint32_t sender_time_us = uart_miniPC_v3_now_us();
         length = gimbal_v3_encode_telemetry(
@@ -333,21 +417,60 @@ void uart_miniPC_v3_send_scheduled(
             sizeof(v3_tx_buffer),
             v3_telemetry_sequence,
             sender_time_us,
-            telemetry);
+            &v3_pending_telemetry);
         if (length != 0u)
         {
             status = HAL_UART_Transmit_DMA(
                 &huart1, v3_tx_buffer, (uint16_t)length);
             if (status == HAL_OK)
             {
+                v3_tx_in_flight = true;
+                v3_uart_tx_dispatcher_accept(
+                    &v3_tx_dispatcher, selected);
                 v3_telemetry_sequence++;
-            }
-            else
-            {
-                v3_telemetry_skip_count++;
             }
         }
     }
+}
+
+void uart_miniPC_v3_send_scheduled(
+    uint32_t tick,
+    const gimbal_v3_state_t *state,
+    uint32_t state_sample_time_us,
+    const gimbal_v3_telemetry_t *telemetry)
+{
+    if (state == NULL || telemetry == NULL)
+    {
+        return;
+    }
+
+    taskENTER_CRITICAL();
+    if ((tick % 2u) == 0u)
+    {
+        v3_pending_state = *state;
+        v3_pending_state_sample_time_us =
+            state_sample_time_us;
+    }
+    if ((tick % 10u) == 5u)
+    {
+        v3_pending_telemetry = *telemetry;
+    }
+    v3_uart_tx_dispatcher_note_tick(&v3_tx_dispatcher, tick);
+    taskEXIT_CRITICAL();
+    uart_miniPC_v3_pump();
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+#if AIM_PROTOCOL_V3
+    if (huart == &huart1)
+    {
+        v3_tx_in_flight = false;
+        uart_miniPC_v3_pump();
+    }
+#else
+    (void)huart;
+#endif
 }
 
 void miniPC_aim_Init(void)
@@ -362,7 +485,8 @@ void miniPC_aim_Init(void)
     v3_rx_queue_overflow_count = 0u;
     v3_reference_drop_count = 0u;
     v3_sync_drop_count = 0u;
-    v3_telemetry_skip_count = 0u;
+    v3_uart_tx_dispatcher_init(&v3_tx_dispatcher);
+    v3_tx_in_flight = false;
     v3_state_sequence = 0u;
     v3_telemetry_sequence = 0u;
     v3_sync_sequence = 0u;
@@ -483,17 +607,22 @@ void uart_miniPC_aim_read_data(uint8_t *frame)
     //last_aim_ready = data_miniPC_aim.aim_ready;
 }
 
-void uart_miniPC_aim_unpack_data(int n)
+void uart_miniPC_aim_unpack_data(
+    int n,
+    uint16_t received_length)
 {
-    const int frame_len = (int)sizeof(data_miniPC_aim_t);
-    for (int i = 0; i <= (int)UART_RX_BUF_LENGHT - frame_len; i++)
+    size_t offset;
+    size_t start = 0u;
+    const size_t size =
+        received_length <= UART_RX_BUF_LENGHT ?
+        received_length : UART_RX_BUF_LENGHT;
+
+    while (uart_miniPC_legacy_find_aim_frame(
+               usart1_buf[n], size, start, &offset))
     {
-        if (usart1_buf[n][i] == AIM_HEADER_SOF && usart1_buf[n][i + frame_len - 1] == AIM_HEADER_EOF)
-        {
-            // 必须用当前缓冲区 n，并从帧头位置 i 开始，否则会读到旧帧/错误帧，表现为“锁定后数据不更新、炮口停住”
-            uart_miniPC_aim_read_data(&usart1_buf[n][i]);
-            aim_mode = 1;
-        }
+        uart_miniPC_aim_read_data(&usart1_buf[n][offset]);
+        aim_mode = 1;
+        start = offset + UART_MINI_PC_INFO_AIM_LEN;
     }
 }
 
@@ -566,6 +695,10 @@ void USART1_IRQHandler(void)
     {
         uint16_t received_length;
         uint8_t completed_buffer;
+#if AIM_PROTOCOL_V3
+        const uint32_t received_at_us =
+            uart_miniPC_v3_now_us();
+#endif
 
         __HAL_UART_CLEAR_PEFLAG(&huart1);
         received_length = (uint16_t)(
@@ -580,7 +713,8 @@ void USART1_IRQHandler(void)
             huart1.hdmarx->Instance->CR |= DMA_SxCR_CT;                                   // 将缓冲区变成1
             __HAL_DMA_ENABLE(huart1.hdmarx);                                              // 使能dma
 #if !AIM_PROTOCOL_V3
-            uart_miniPC_aim_unpack_data(0);
+            uart_miniPC_aim_unpack_data(
+                0, received_length);
 #endif
         }
 
@@ -592,7 +726,8 @@ void USART1_IRQHandler(void)
             huart1.hdmarx->Instance->CR &= ~(DMA_SxCR_CT);                                // 将缓冲区变成0
             __HAL_DMA_ENABLE(huart1.hdmarx);                                              // 使能dma
 #if !AIM_PROTOCOL_V3
-            uart_miniPC_aim_unpack_data(1);      
+            uart_miniPC_aim_unpack_data(
+                1, received_length);
 #endif
         }
 
@@ -610,7 +745,7 @@ void USART1_IRQHandler(void)
                     received_length);
                 v3_rx_chunks[head].size = received_length;
                 v3_rx_chunks[head].received_at_us =
-                    uart_miniPC_v3_now_us();
+                    received_at_us;
                 v3_rx_chunk_head = next;
             }
             else
