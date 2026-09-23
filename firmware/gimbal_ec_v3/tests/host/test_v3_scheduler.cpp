@@ -42,6 +42,25 @@ struct SyncQueue {
   std::vector<std::uint32_t> receive_times;
 };
 
+struct IrqEntryTrace {
+  std::uint32_t now_us;
+  std::vector<char> events;
+};
+
+std::uint32_t capture_irq_time(void *context)
+{
+  auto *trace = static_cast<IrqEntryTrace *>(context);
+  trace->events.push_back('T');
+  return trace->now_us;
+}
+
+void run_generic_irq_handler(void *context)
+{
+  auto *trace = static_cast<IrqEntryTrace *>(context);
+  trace->events.push_back('H');
+  trace->now_us += 700u;
+}
+
 void queue_sync(
   const gimbal_v3_sync_request_t *request,
   std::uint32_t received_at_us,
@@ -147,6 +166,27 @@ TEST(V3FirmwareScheduler, CarriesIdleReceiveTimestampIntoSyncQueue)
   ASSERT_EQ(queue.requests.size(), 1u);
   EXPECT_EQ(queue.requests.front().sync_id, 77u);
   EXPECT_EQ(queue.receive_times.front(), 7654321u);
+}
+
+TEST(V3FirmwareScheduler, CapturesPendingIdleBeforeGenericIrqSideEffects)
+{
+  IrqEntryTrace idle_trace{123456u, {}};
+  const auto idle_entry = uart_miniPC_irq_enter(
+    true, capture_irq_time, run_generic_irq_handler, &idle_trace);
+
+  EXPECT_TRUE(idle_entry.idle_pending);
+  EXPECT_EQ(idle_entry.received_at_us, 123456u);
+  EXPECT_EQ(idle_trace.events, (std::vector<char>{'T', 'H'}));
+  EXPECT_EQ(idle_trace.now_us, 124156u);
+
+  IrqEntryTrace non_idle_trace{9000u, {}};
+  const auto non_idle_entry = uart_miniPC_irq_enter(
+    false, capture_irq_time, run_generic_irq_handler, &non_idle_trace);
+
+  EXPECT_FALSE(non_idle_entry.idle_pending);
+  EXPECT_EQ(non_idle_entry.received_at_us, 0u);
+  EXPECT_EQ(non_idle_trace.events, (std::vector<char>{'H'}));
+  EXPECT_EQ(non_idle_trace.now_us, 9700u);
 }
 
 namespace {

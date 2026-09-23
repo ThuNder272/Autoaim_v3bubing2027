@@ -26,6 +26,21 @@
 extern "C" {
 #endif
 
+typedef uint32_t (*uart_minipc_irq_time_callback_t)(void *context);
+typedef void (*uart_minipc_irq_handler_callback_t)(void *context);
+
+typedef struct
+{
+  bool idle_pending;
+  uint32_t received_at_us;
+} uart_minipc_irq_entry_t;
+
+uart_minipc_irq_entry_t uart_miniPC_irq_enter(
+  bool idle_pending,
+  uart_minipc_irq_time_callback_t capture_time,
+  uart_minipc_irq_handler_callback_t generic_handler,
+  void *context);
+
 typedef struct
 {
   uint32_t frames_decoded;

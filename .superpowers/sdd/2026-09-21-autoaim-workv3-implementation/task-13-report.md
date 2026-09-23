@@ -379,3 +379,154 @@ Result: exit 0.
   authoritative fire-safety input is available at this boundary.
 - Both ARM configurations retain unrelated repository baseline warnings
   described above.
+
+## Fix Round 2/5
+
+### Status
+
+DONE_WITH_CONCERNS
+
+Planned commit message:
+
+```text
+fix(firmware): capture UART idle time before HAL callbacks
+```
+
+### Finding addressed
+
+`USART1_IRQHandler` now snapshots whether RX IDLE is pending immediately on
+IRQ entry. When IDLE is pending under v3, it captures `received_at_us` before
+calling `HAL_UART_IRQHandler`, so a simultaneous TX-complete callback cannot
+dispatch and encode another frame before `t2` is sampled.
+
+The IRQ entry sequencing is implemented through a small HAL-free seam:
+
+- timestamp capture runs first only for a snapshotted pending IDLE;
+- the generic IRQ handler always runs next, including for non-IDLE
+  interrupts;
+- the post-HAL branch uses the entry snapshot instead of rereading a flag
+  which HAL may have cleared;
+- the existing explicit flag clear, DMA count/reset, double-buffer switch,
+  exact-length copy, and queued timestamp propagation remain in the IDLE
+  branch.
+
+This prevents both losing a real IDLE after generic HAL processing and
+processing a stale/non-pending IDLE.
+
+### TDD evidence
+
+The focused regression was added before the sequencing seam existed. The
+first focused build failed with exit code 2:
+
+```text
+test_v3_scheduler.cpp:174:27: error:
+‘uart_miniPC_irq_enter’ was not declared in this scope
+```
+
+The regression then passed after the minimum implementation. It verifies
+that:
+
+- a pending IDLE captures `123456 us` before a simulated generic handler
+  advances time by `700 us`;
+- the observed call order is timestamp capture followed by generic handler;
+- a non-IDLE interrupt does not call the timestamp source, leaves its
+  timestamp at zero, and still invokes the generic handler.
+
+### Verification
+
+Focused scheduler and ownership suite:
+
+```bash
+cmake --build firmware/gimbal_ec_v3/tests/host/build -j2 \
+  --target test_v3_scheduler
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build \
+  -R 'v3_scheduler|V3GimbalOwnership' --output-on-failure
+```
+
+Result:
+
+```text
+100% tests passed, 0 tests failed out of 10
+```
+
+Full host regression:
+
+```bash
+cmake --build firmware/gimbal_ec_v3/tests/host/build -j2
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build --output-on-failure
+```
+
+Result:
+
+```text
+100% tests passed, 0 tests failed out of 63
+```
+
+Clean ARM v3:
+
+```bash
+make -C firmware/gimbal_ec_v3 clean
+make -C firmware/gimbal_ec_v3 AIM_PROTOCOL=v3 -j2
+arm-none-eabi-size \
+  firmware/gimbal_ec_v3/build/shaobing_gimbalchangeul2.elf
+```
+
+Result: exit 0; ELF, HEX, and BIN generated.
+
+```text
+text 72252, data 280, bss 32944, total 105476
+```
+
+Clean ARM v1:
+
+```bash
+make -C firmware/gimbal_ec_v3 clean
+make -C firmware/gimbal_ec_v3 AIM_PROTOCOL=v1 -j2
+arm-none-eabi-size \
+  firmware/gimbal_ec_v3/build/shaobing_gimbalchangeul2.elf
+```
+
+Result: exit 0; ELF, HEX, and BIN generated.
+
+```text
+text 57040, data 304, bss 32928, total 90272
+```
+
+Warning audit:
+
+- v3 emitted the same 46 repository-baseline warning lines;
+- v1 emitted the same 47 repository-baseline warning lines;
+- neither build emitted a warning from `UART_miniPC.c`;
+- no v1 set-but-unused warning was introduced.
+
+CRLF-aware diff check:
+
+```bash
+git -c core.whitespace=cr-at-eol diff --check
+```
+
+Result: exit 0.
+
+### Self-review
+
+- Confirmed the IDLE status bit is sampled before any generic HAL callback can
+  run.
+- Confirmed v3 captures the IRQ-entry time only when that sampled IDLE bit is
+  pending.
+- Confirmed HAL processing runs for both IDLE and non-IDLE interrupts.
+- Confirmed the IDLE branch is controlled by the entry snapshot, not by a
+  possibly changed post-HAL status register.
+- Confirmed the existing IDLE flag clear and DMA double-buffer reset sequence
+  remains after HAL handling.
+- Confirmed the early timestamp remains attached to the copied RX chunk and
+  reaches the sync response as `t2`.
+- Confirmed root planning/progress files, the SDD ledger, and Task 14 remain
+  untouched.
+
+### Remaining concerns
+
+- Direct-axis motor ratios and actuator limits still require low-power bench
+  validation before live tracking.
+- Whole-vehicle fire permission remains conservatively false because no
+  authoritative fire-safety input is available at this boundary.
+- Both ARM configurations retain unrelated repository baseline warnings.

@@ -1,5 +1,24 @@
 #include "UART_miniPC.h"
 
+uart_minipc_irq_entry_t uart_miniPC_irq_enter(
+    bool idle_pending,
+    uart_minipc_irq_time_callback_t capture_time,
+    uart_minipc_irq_handler_callback_t generic_handler,
+    void *context)
+{
+    uart_minipc_irq_entry_t entry = {idle_pending, 0u};
+
+    if (idle_pending && capture_time != NULL)
+    {
+        entry.received_at_us = capture_time(context);
+    }
+    if (generic_handler != NULL)
+    {
+        generic_handler(context);
+    }
+    return entry;
+}
+
 v3_uart_feed_result_t v3_uart_feed_stream(
     gimbal_v3_parser_t *parser,
     v3_command_mailbox_t *mailbox,
@@ -688,17 +707,38 @@ void uart_miniPC_send_frames(void)
     (void)HAL_UART_Transmit_DMA(&huart1, uart_miniPC_tx_buf, tx_length);
 }
 
+#if AIM_PROTOCOL_V3
+static uint32_t uart_miniPC_capture_irq_time(void *context)
+{
+    (void)context;
+    return uart_miniPC_v3_now_us();
+}
+#endif
+
+static void uart_miniPC_run_hal_irq(void *context)
+{
+    HAL_UART_IRQHandler((UART_HandleTypeDef *)context);
+}
+
 void USART1_IRQHandler(void)
 {
-    HAL_UART_IRQHandler(&huart1);
-    if (USART1->SR & UART_FLAG_IDLE)
+    const bool idle_pending =
+        (USART1->SR & UART_FLAG_IDLE) != 0u;
+    const uart_minipc_irq_entry_t entry =
+        uart_miniPC_irq_enter(
+            idle_pending,
+#if AIM_PROTOCOL_V3
+            uart_miniPC_capture_irq_time,
+#else
+            NULL,
+#endif
+            uart_miniPC_run_hal_irq,
+            &huart1);
+
+    if (entry.idle_pending)
     {
         uint16_t received_length;
         uint8_t completed_buffer;
-#if AIM_PROTOCOL_V3
-        const uint32_t received_at_us =
-            uart_miniPC_v3_now_us();
-#endif
 
         __HAL_UART_CLEAR_PEFLAG(&huart1);
         received_length = (uint16_t)(
@@ -745,7 +785,7 @@ void USART1_IRQHandler(void)
                     received_length);
                 v3_rx_chunks[head].size = received_length;
                 v3_rx_chunks[head].received_at_us =
-                    received_at_us;
+                    entry.received_at_us;
                 v3_rx_chunk_head = next;
             }
             else
