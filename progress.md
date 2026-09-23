@@ -123,3 +123,8 @@
   - Task 10 verification passed 10/10 firmware host tests, 2/2 shared protocol regressions, and the ARM firmware build.
   - Completed and reviewed Task 11 after two fix rounds: firmware now publishes calibrated `aim_world` gun attitude, down-positive pitch, body/Euler rates, pose epochs, and coherent INS sensor snapshots.
   - Task 11 hardened near-vertical singularity handling and added a monotonic sub-millisecond SysTick timestamp with tested zero/reload/pending-tick behavior; 15/15 focused host tests and the ARM build passed.
+  - Completed Task 12 implementation at `8ef39fb` and safety fix round 1 at `6a3f814`: HAL-free cascaded absolute-angle controller, watchdog, numeric fail-safe, and windowed `dt_max` telemetry.
+  - Independent review of Task 12 fix round 1 found two Important gaps: yaw/pitch mechanical hold shared one reason bit, and a null required-input FAULT could leave integrator/derivative history for the next TRACK.
+  - Task 12 fix round 2 split yaw/pitch limit identities and routed every non-controller null input through a full controller-state reset.
+  - Task 12 passed independent re-review and fresh verification: 28/28 focused controller tests, 53/53 firmware host tests, and ARM build exit 0. Task 12 is complete at `dd866f4`.
+  - Task 13 is next: firmware DMA integration and deterministic scheduling.
