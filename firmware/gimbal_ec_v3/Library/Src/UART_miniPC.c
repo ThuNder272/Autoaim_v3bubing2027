@@ -1,5 +1,112 @@
 #include "UART_miniPC.h"
+
+v3_uart_feed_result_t v3_uart_feed_stream(
+    gimbal_v3_parser_t *parser,
+    v3_command_mailbox_t *mailbox,
+    const uint8_t *bytes,
+    size_t size,
+    uint32_t received_at_us,
+    bool references_active,
+    v3_uart_sync_request_callback_t queue_sync,
+    void *queue_context)
+{
+    v3_uart_feed_result_t result = {0};
+    gimbal_v3_frame_t frame;
+    size_t index;
+
+    if (parser == NULL || (bytes == NULL && size != 0u))
+    {
+        return result;
+    }
+
+    for (index = 0u; index < size; ++index)
+    {
+        gimbal_v3_sync_request_t request;
+
+        if (!gimbal_v3_parser_feed_byte(parser, bytes[index], &frame))
+        {
+            continue;
+        }
+        result.frames_decoded++;
+
+        if (frame.message_type == GIMBAL_V3_MSG_REFERENCE)
+        {
+            result.reference_frames++;
+            if (references_active && mailbox != NULL &&
+                v3_command_mailbox_publish(mailbox, &frame, received_at_us))
+            {
+                result.references_published++;
+            }
+        }
+        else if (frame.message_type == GIMBAL_V3_MSG_SYNC_REQUEST &&
+                 queue_sync != NULL &&
+                 gimbal_v3_decode_sync_request(
+                     frame.bytes, frame.size, &request))
+        {
+            queue_sync(&request, received_at_us, queue_context);
+            result.sync_requests_queued++;
+        }
+    }
+
+    return result;
+}
+
+v3_uart_tx_kind_t v3_uart_select_tx(
+    uint32_t tick,
+    bool dma_ready,
+    bool sync_pending,
+    uint32_t *telemetry_skipped)
+{
+    const bool state_due = (tick % 2u) == 0u;
+    const bool telemetry_due = (tick % 10u) == 5u;
+
+    if (!dma_ready)
+    {
+        if (telemetry_due && telemetry_skipped != NULL)
+        {
+            (*telemetry_skipped)++;
+        }
+        return V3_UART_TX_NONE;
+    }
+    if (state_due)
+    {
+        return V3_UART_TX_STATE;
+    }
+    if (sync_pending)
+    {
+        if (telemetry_due && telemetry_skipped != NULL)
+        {
+            (*telemetry_skipped)++;
+        }
+        return V3_UART_TX_SYNC_RESPONSE;
+    }
+    if (telemetry_due)
+    {
+        return V3_UART_TX_TELEMETRY;
+    }
+    return V3_UART_TX_NONE;
+}
+
+#ifndef V3_UART_HOST_TEST
+
 #include "chain_debug.h"
+#include "V3McuTime.h"
+
+#define V3_SYNC_QUEUE_CAPACITY 8u
+#define V3_RX_CHUNK_QUEUE_CAPACITY 4u
+
+typedef struct
+{
+    gimbal_v3_sync_request_t request;
+    uint32_t received_at_us;
+} v3_pending_sync_t;
+
+typedef struct
+{
+    uint8_t bytes[UART_RX_BUF_LENGHT];
+    uint16_t size;
+    uint32_t received_at_us;
+} v3_rx_chunk_t;
 
 uint8_t usart1_buf[2][UART_RX_BUF_LENGHT];
 uint8_t usart1_send_buf[2][UART_TX_BUF_LENGHT];
@@ -13,6 +120,22 @@ static uint8_t uart_miniPC_tx_buf[
 #else
 static uint8_t uart_miniPC_tx_buf[sizeof(data_miniPC_aim_send_t) + sizeof(data_miniPC_latency_t)];
 #endif
+static gimbal_v3_parser_t v3_parser;
+static v3_command_mailbox_t v3_mailbox;
+static volatile uint8_t v3_sync_head;
+static volatile uint8_t v3_sync_tail;
+static v3_pending_sync_t v3_sync_queue[V3_SYNC_QUEUE_CAPACITY];
+static volatile uint8_t v3_rx_chunk_head;
+static volatile uint8_t v3_rx_chunk_tail;
+static v3_rx_chunk_t v3_rx_chunks[V3_RX_CHUNK_QUEUE_CAPACITY];
+static volatile uint16_t v3_rx_queue_overflow_count;
+static uint16_t v3_reference_drop_count;
+static uint16_t v3_sync_drop_count;
+static uint32_t v3_telemetry_skip_count;
+static uint16_t v3_state_sequence;
+static uint16_t v3_telemetry_sequence;
+static uint16_t v3_sync_sequence;
+static uint8_t v3_tx_buffer[GIMBAL_V3_STATE_FRAME_SIZE];
 
 /* ========== 卡尔曼滤波实例 ========== */
 KalmanFilter_t kf_yaw;   // yaw轴卡尔曼滤波器
@@ -31,13 +154,226 @@ uint8_t tx[9] = {0};
 //uint8_t nav_mode = 0;
 uint8_t aim_mode = 0;
 
+static uint16_t saturate_u16(uint32_t value)
+{
+    return value > UINT16_MAX ? UINT16_MAX : (uint16_t)value;
+}
+
+uint32_t uart_miniPC_v3_now_us(void)
+{
+    uint32_t tick_before;
+    uint32_t tick_after;
+    uint32_t reload_value;
+    uint32_t current_value;
+    uint32_t time_us;
+    bool pending_before;
+    bool pending_after;
+
+    do
+    {
+        tick_before = HAL_GetTick();
+        reload_value = SysTick->LOAD;
+        pending_before = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
+        current_value = SysTick->VAL;
+        pending_after = (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0u;
+        tick_after = HAL_GetTick();
+    }
+    while (tick_before != tick_after ||
+           v3_mcu_time_sample_needs_retry(
+               pending_before, pending_after));
+
+    if (!v3_mcu_time_from_systick(
+            tick_after,
+            reload_value,
+            current_value,
+            pending_after,
+            &time_us))
+    {
+        return tick_after * 1000u;
+    }
+    return time_us;
+}
+
+static void queue_v3_sync_request(
+    const gimbal_v3_sync_request_t *request,
+    uint32_t received_at_us,
+    void *context)
+{
+    const uint8_t head = v3_sync_head;
+    const uint8_t next =
+        (uint8_t)((head + 1u) % V3_SYNC_QUEUE_CAPACITY);
+    (void)context;
+
+    if (next == v3_sync_tail)
+    {
+        v3_sync_drop_count++;
+        return;
+    }
+    v3_sync_queue[head].request = *request;
+    v3_sync_queue[head].received_at_us = received_at_us;
+    v3_sync_head = next;
+}
+
+bool uart_miniPC_v3_command_snapshot(v3_command_snapshot_t *out)
+{
+    return v3_command_mailbox_snapshot(&v3_mailbox, out);
+}
+
+void uart_miniPC_v3_process_rx(void)
+{
+    while (v3_rx_chunk_tail != v3_rx_chunk_head)
+    {
+        const uint8_t tail = v3_rx_chunk_tail;
+        const v3_uart_feed_result_t result = v3_uart_feed_stream(
+            &v3_parser,
+            &v3_mailbox,
+            v3_rx_chunks[tail].bytes,
+            v3_rx_chunks[tail].size,
+            v3_rx_chunks[tail].received_at_us,
+            AIM_PROTOCOL_V3 != 0,
+            queue_v3_sync_request,
+            NULL);
+        v3_reference_drop_count = (uint16_t)(
+            v3_reference_drop_count +
+            (uint16_t)(result.reference_frames -
+                       result.references_published));
+        v3_rx_chunk_tail =
+            (uint8_t)((tail + 1u) % V3_RX_CHUNK_QUEUE_CAPACITY);
+    }
+}
+
+uint16_t uart_miniPC_v3_crc_error_count(void)
+{
+    return saturate_u16(v3_parser.crc_errors);
+}
+
+uint16_t uart_miniPC_v3_drop_count(void)
+{
+    return (uint16_t)(
+        v3_rx_queue_overflow_count +
+        v3_reference_drop_count +
+        v3_sync_drop_count);
+}
+
+uint32_t uart_miniPC_v3_telemetry_skipped(void)
+{
+    return v3_telemetry_skip_count;
+}
+
+void uart_miniPC_v3_send_scheduled(
+    uint32_t tick,
+    const gimbal_v3_state_t *state,
+    uint32_t state_sample_time_us,
+    const gimbal_v3_telemetry_t *telemetry)
+{
+    const bool dma_ready = huart1.gState == HAL_UART_STATE_READY;
+    const bool sync_pending = v3_sync_tail != v3_sync_head;
+    const v3_uart_tx_kind_t selected = v3_uart_select_tx(
+        tick,
+        dma_ready,
+        sync_pending,
+        &v3_telemetry_skip_count);
+    size_t length = 0u;
+    HAL_StatusTypeDef status;
+
+    if (selected == V3_UART_TX_STATE && state != NULL)
+    {
+        length = gimbal_v3_encode_state(
+            v3_tx_buffer,
+            sizeof(v3_tx_buffer),
+            v3_state_sequence,
+            state_sample_time_us,
+            state);
+        if (length != 0u)
+        {
+            status = HAL_UART_Transmit_DMA(
+                &huart1, v3_tx_buffer, (uint16_t)length);
+            if (status == HAL_OK)
+            {
+                v3_state_sequence++;
+            }
+        }
+    }
+    else if (selected == V3_UART_TX_SYNC_RESPONSE)
+    {
+        const uint8_t tail = v3_sync_tail;
+        gimbal_v3_sync_response_t response;
+        const uint32_t t3_ec_send_us = uart_miniPC_v3_now_us();
+
+        response.sync_id = v3_sync_queue[tail].request.sync_id;
+        response.t1_vision_us =
+            v3_sync_queue[tail].request.t1_vision_us;
+        response.t2_ec_receive_us =
+            v3_sync_queue[tail].received_at_us;
+        response.t3_ec_send_us = t3_ec_send_us;
+        length = gimbal_v3_encode_sync_response(
+            v3_tx_buffer,
+            sizeof(v3_tx_buffer),
+            v3_sync_sequence,
+            t3_ec_send_us,
+            &response);
+        if (length != 0u)
+        {
+            status = HAL_UART_Transmit_DMA(
+                &huart1, v3_tx_buffer, (uint16_t)length);
+            if (status == HAL_OK)
+            {
+                v3_sync_sequence++;
+                v3_sync_tail =
+                    (uint8_t)((tail + 1u) % V3_SYNC_QUEUE_CAPACITY);
+            }
+        }
+    }
+    else if (selected == V3_UART_TX_TELEMETRY &&
+             telemetry != NULL)
+    {
+        const uint32_t sender_time_us = uart_miniPC_v3_now_us();
+        length = gimbal_v3_encode_telemetry(
+            v3_tx_buffer,
+            sizeof(v3_tx_buffer),
+            v3_telemetry_sequence,
+            sender_time_us,
+            telemetry);
+        if (length != 0u)
+        {
+            status = HAL_UART_Transmit_DMA(
+                &huart1, v3_tx_buffer, (uint16_t)length);
+            if (status == HAL_OK)
+            {
+                v3_telemetry_sequence++;
+            }
+            else
+            {
+                v3_telemetry_skip_count++;
+            }
+        }
+    }
+}
+
 void miniPC_aim_Init(void)
 {
+#if AIM_PROTOCOL_V3
+    gimbal_v3_parser_init(&v3_parser);
+    v3_command_mailbox_init(&v3_mailbox, 1u);
+    v3_sync_head = 0u;
+    v3_sync_tail = 0u;
+    v3_rx_chunk_head = 0u;
+    v3_rx_chunk_tail = 0u;
+    v3_rx_queue_overflow_count = 0u;
+    v3_reference_drop_count = 0u;
+    v3_sync_drop_count = 0u;
+    v3_telemetry_skip_count = 0u;
+    v3_state_sequence = 0u;
+    v3_telemetry_sequence = 0u;
+    v3_sync_sequence = 0u;
+#endif
     uart_miniPC_aim_Init(usart1_buf[0], usart1_buf[1], UART_RX_BUF_LENGHT);
 
+#if !AIM_PROTOCOL_V3
     // 防止未初始化直接Update导致 0/0->NaN，进而让aim_yaw/aim_pitch变成0（表现为“检测到目标就停住”）
     Kalman_Init(&kf_yaw, KALMAN_Q_DEFAULT, KALMAN_R_DEFAULT, 0.0f);
     Kalman_Init(&kf_pitch, KALMAN_Q_DEFAULT, KALMAN_R_DEFAULT, 0.0f);
+#endif
     // uart_miniPC_send_Init(usart1_send_buf[0], usart1_send_buf[1], UART_TX_BUF_LENGHT);
     //fifo_s_init(&uart_miniPC_fifo, uart_miniPC_fifo_buf, UART_MINIPC_FIFO_BUF_LENGTH);
 }
@@ -100,8 +436,6 @@ void uart_miniPC_aim_Init(uint8_t *rx1_buf, uint8_t *rx2_buf, uint16_t dma_buf_n
 
 void uart_miniPC_aim_read_data(uint8_t *frame)
 {
-    static uint8_t last_aim_ready = 0;
-
     memcpy(&data_miniPC_aim, frame, sizeof(data_miniPC_aim_t));
 
     while (data_miniPC_aim.aim_yaw > 18000)
@@ -227,35 +561,66 @@ void uart_miniPC_send_frames(void)
 
 void USART1_IRQHandler(void)
 {
-    static volatile uint8_t res;
     HAL_UART_IRQHandler(&huart1);
     if (USART1->SR & UART_FLAG_IDLE)
     {
-        __HAL_UART_CLEAR_PEFLAG(&huart1);
+        uint16_t received_length;
+        uint8_t completed_buffer;
 
-        static uint16_t this_time_rx_len = 0;
+        __HAL_UART_CLEAR_PEFLAG(&huart1);
+        received_length = (uint16_t)(
+            UART_RX_BUF_LENGHT -
+            __HAL_DMA_GET_COUNTER(huart1.hdmarx));
 
         if ((huart1.hdmarx->Instance->CR & DMA_SxCR_CT) == RESET) // 如果是缓冲区0
         {
+            completed_buffer = 0u;
             __HAL_DMA_DISABLE(huart1.hdmarx);                                             // 失能dma
             __HAL_DMA_SET_COUNTER(huart1.hdmarx, UART_RX_BUF_LENGHT);                     // 原本存储空间
             huart1.hdmarx->Instance->CR |= DMA_SxCR_CT;                                   // 将缓冲区变成1
             __HAL_DMA_ENABLE(huart1.hdmarx);                                              // 使能dma
+#if !AIM_PROTOCOL_V3
             uart_miniPC_aim_unpack_data(0);
+#endif
         }
 
         else // 如果是缓冲区1
         {
+            completed_buffer = 1u;
             __HAL_DMA_DISABLE(huart1.hdmarx);                                             // 失能dma
             __HAL_DMA_SET_COUNTER(huart1.hdmarx, UART_RX_BUF_LENGHT);                     // 原本存储空间
             huart1.hdmarx->Instance->CR &= ~(DMA_SxCR_CT);                                // 将缓冲区变成0
             __HAL_DMA_ENABLE(huart1.hdmarx);                                              // 使能dma
+#if !AIM_PROTOCOL_V3
             uart_miniPC_aim_unpack_data(1);      
+#endif
         }
-        if (this_time_rx_len > 0)
+
+#if AIM_PROTOCOL_V3
+        if (received_length > 0u)
         {
-            uart_miniPC_aim_send_data();
+            const uint8_t head = v3_rx_chunk_head;
+            const uint8_t next =
+                (uint8_t)((head + 1u) % V3_RX_CHUNK_QUEUE_CAPACITY);
+            if (next != v3_rx_chunk_tail)
+            {
+                memcpy(
+                    v3_rx_chunks[head].bytes,
+                    usart1_buf[completed_buffer],
+                    received_length);
+                v3_rx_chunks[head].size = received_length;
+                v3_rx_chunks[head].received_at_us =
+                    uart_miniPC_v3_now_us();
+                v3_rx_chunk_head = next;
+            }
+            else
+            {
+                v3_rx_queue_overflow_count++;
+            }
         }
+#else
+        (void)completed_buffer;
+#endif
     }
 }
 
@@ -334,3 +699,5 @@ float Kalman_Update(KalmanFilter_t *kf, float measurement)
 
     return kf->x;
 }
+
+#endif

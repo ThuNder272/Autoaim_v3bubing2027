@@ -65,3 +65,17 @@ target_include_directories(test_v3_aim_control PRIVATE
 target_link_libraries(test_v3_aim_control PRIVATE GTest::gtest_main m)
 target_compile_options(test_v3_aim_control PRIVATE -Wall -Wextra -Werror)
 gtest_discover_tests(test_v3_aim_control TEST_PREFIX "v3_aim_control.")
+
+add_executable(test_v3_scheduler
+  test_v3_scheduler.cpp
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/Library/Src/UART_miniPC.c"
+)
+target_include_directories(test_v3_scheduler PRIVATE
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Inc"
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/Library/Inc"
+  "${REPOSITORY_ROOT}/shared/gimbal_protocol"
+)
+target_compile_definitions(test_v3_scheduler PRIVATE V3_UART_HOST_TEST=1)
+target_link_libraries(test_v3_scheduler PRIVATE v3_protocol_host GTest::gtest_main)
+target_compile_options(test_v3_scheduler PRIVATE -Wall -Wextra -Werror)
+gtest_discover_tests(test_v3_scheduler TEST_PREFIX "v3_scheduler.")

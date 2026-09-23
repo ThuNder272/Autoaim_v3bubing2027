@@ -12,6 +12,8 @@
 #include "stdio.h"
 #include "string.h"
 #include "stdarg.h"
+#include "V3AimControl.h"
+#include "gimbal_v3_wire.h"
 
 #define PITCH_POS_MAX 36
 #define PITCH_POS_MIN 4
@@ -22,6 +24,24 @@
 #define PITCH_POS_SCAN_MIN 9
 #define YAW_POS_SCAN_MAX 7800
 #define YAW_POS_SCAN_MIN 6050
+
+#define V3_GIMBAL_YAW_MOTOR_TO_AXIS_RATIO 1.0f
+#define V3_GIMBAL_PITCH_MOTOR_TO_AXIS_RATIO 1.0f
+#define V3_GIMBAL_YAW_MAX_CURRENT 30000.0f
+#define V3_GIMBAL_PITCH_MAX_TORQUE 10.0f
+
+typedef struct
+{
+   gimbal_v3_state_t state;
+   gimbal_v3_telemetry_t telemetry;
+   uint32_t state_sample_time_us;
+   bool valid;
+} v3_gimbal_status_snapshot_t;
+
+void v3_gimbal_status_store(
+   const v3_gimbal_status_snapshot_t *snapshot);
+bool v3_gimbal_status_snapshot(
+   v3_gimbal_status_snapshot_t *snapshot);
 
 #define Q 0.1f
 #define R 0.5f

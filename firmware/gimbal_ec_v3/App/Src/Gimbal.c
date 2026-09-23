@@ -1,5 +1,7 @@
 #include "Gimbal.h"
 #include "chain_debug.h"
+#include <limits.h>
+#include <math.h>
 
 gimbal_step_e gimbal_step = STEP_GIMBAL_CLOSE;
 
@@ -55,6 +57,229 @@ float yaw_aim_speed;
 
 float P = 1.0;
 float angle_pre = 0.0f;  // 卡尔曼滤波状态记忆
+
+#if AIM_PROTOCOL_V3
+
+#define V3_GIMBAL_RAD_PER_DEG 0.01745329251994329577f
+
+static int16_t v3_q14(float value)
+{
+    const float scaled = value * 16384.0f;
+    if (scaled >= (float)INT16_MAX)
+    {
+        return INT16_MAX;
+    }
+    if (scaled <= (float)INT16_MIN)
+    {
+        return INT16_MIN;
+    }
+    return (int16_t)lroundf(scaled);
+}
+
+static int32_t v3_micro_units(float value)
+{
+    const double scaled = (double)value * 1000000.0;
+    if (scaled >= (double)INT32_MAX)
+    {
+        return INT32_MAX;
+    }
+    if (scaled <= (double)INT32_MIN)
+    {
+        return INT32_MIN;
+    }
+    return (int32_t)lround(scaled);
+}
+
+static uint16_t v3_command_age_ms(
+    uint32_t now_us,
+    const v3_command_snapshot_t *command,
+    bool available)
+{
+    uint32_t age_ms;
+    if (!available)
+    {
+        return UINT16_MAX;
+    }
+    age_ms = (now_us - command->received_at_us) / 1000u;
+    return age_ms > UINT16_MAX ? UINT16_MAX : (uint16_t)age_ms;
+}
+
+static void v3_populate_status(
+    v3_gimbal_status_snapshot_t *published,
+    const v3_aim_world_snapshot_t *attitude,
+    const v3_command_snapshot_t *command,
+    bool command_available,
+    const v3_aim_control_output_t *output,
+    uint32_t now_us)
+{
+    gimbal_v3_state_t *state = &published->state;
+
+    memset(published, 0, sizeof(*published));
+    state->pose_epoch = attitude->pose_epoch;
+    state->control_mode = (uint8_t)output->mode;
+    state->status_flags = output->status_flags;
+    if (uart_miniPC_v3_drop_count() != 0u)
+    {
+        state->status_flags |= V3_STATUS_SEQUENCE_FAULT;
+    }
+    if (command_available)
+    {
+        state->last_command_sequence = command->sequence;
+        state->echo_reference_time_ec_us =
+            command->reference.reference_time_ec_us;
+    }
+    state->command_age_ms =
+        v3_command_age_ms(now_us, command, command_available);
+    state->qw_q14 = v3_q14(attitude->q_aim_world_from_gimbal.w);
+    state->qx_q14 = v3_q14(attitude->q_aim_world_from_gimbal.x);
+    state->qy_q14 = v3_q14(attitude->q_aim_world_from_gimbal.y);
+    state->qz_q14 = v3_q14(attitude->q_aim_world_from_gimbal.z);
+    state->yaw_actual_urad = v3_micro_units(attitude->yaw_rad);
+    state->pitch_actual_urad =
+        v3_micro_units(attitude->pitch_down_rad);
+    state->yaw_rate_actual_urad_s =
+        v3_micro_units(attitude->yaw_rate_rad_s);
+    state->pitch_rate_actual_urad_s =
+        v3_micro_units(attitude->pitch_rate_rad_s);
+    state->bullet_speed_mm_s = 0u;
+    state->bullet_count = 0u;
+    published->telemetry = output->telemetry;
+    published->state_sample_time_us = attitude->sample_time_us;
+    published->valid = true;
+}
+
+void Gimbal_Task()
+{
+    v3_aim_world_t aim_world = {0};
+    v3_aim_control_t controller;
+    const v3_aim_control_config_t config =
+        v3_aim_control_default_config();
+    TickType_t last_wake_time = xTaskGetTickCount();
+    uint32_t previous_control_time_us =
+        uart_miniPC_v3_now_us() - 2000u;
+    uint32_t control_tick = 0u;
+    uint16_t published_dt_max_us = 0u;
+
+    v3_aim_control_init(&controller);
+    DM_motor_enable(&hcan1, CAN_PIT_MOTOR_T_ID + 0x200);
+
+    while (1)
+    {
+        v3_sensor_snapshot_t sensor;
+        v3_aim_world_snapshot_t attitude = {0};
+        v3_command_snapshot_t command = {0};
+        v3_aim_control_limits_t limits = {0};
+        v3_gimbal_status_snapshot_t published;
+        v3_reference_input_t reference;
+        v3_aim_control_output_t output;
+        const uint32_t now_us = uart_miniPC_v3_now_us();
+        const float dt_s =
+            (float)(now_us - previous_control_time_us) * 1.0e-6f;
+        const bool command_available =
+            uart_miniPC_v3_command_snapshot(&command);
+
+        previous_control_time_us = now_us;
+        if (INS_GetV3SensorSnapshot(&sensor))
+        {
+            if (!aim_world.initialized)
+            {
+                if (v3_aim_world_init(
+                        &aim_world,
+                        sensor.q_earth_from_sensor,
+                        v3_aim_world_default_mounting(),
+                        1u))
+                {
+                    (void)v3_aim_world_update(
+                        &aim_world,
+                        sensor.q_earth_from_sensor,
+                        sensor.gyro_sensor_rad_s,
+                        sensor.sample_time_us);
+                }
+            }
+            else
+            {
+                (void)v3_aim_world_update(
+                    &aim_world,
+                    sensor.q_earth_from_sensor,
+                    sensor.gyro_sensor_rad_s,
+                    sensor.sample_time_us);
+            }
+        }
+        attitude = v3_aim_world_snapshot(&aim_world);
+        reference = v3_reference_input_from_mailbox(
+            &command, command_available);
+
+        limits.yaw_limit_active =
+            data_motor.yaw_motor_measure[0].ecd <= YAW_POS_MIN ||
+            data_motor.yaw_motor_measure[0].ecd >= YAW_POS_MAX;
+        limits.pitch_limit_active =
+            data_motor.Pit_motor_measure.pos <= PITCH_POS_MIN ||
+            data_motor.Pit_motor_measure.pos >= PITCH_POS_MAX;
+        limits.safety_fire_permitted = false;
+        limits.pitch_motor_rad =
+            data_motor.Pit_motor_measure.pos * V3_GIMBAL_RAD_PER_DEG;
+        limits.yaw_encoder =
+            data_motor.yaw_motor_measure[0].ecd;
+        limits.rx_crc_error_count =
+            uart_miniPC_v3_crc_error_count();
+        limits.rx_drop_count = uart_miniPC_v3_drop_count();
+
+        output = v3_aim_control_step(
+            &controller,
+            &reference,
+            &attitude,
+            &limits,
+            now_us,
+            dt_s,
+            &config);
+
+        if ((control_tick % 50u) == 49u)
+        {
+            published_dt_max_us =
+                v3_aim_control_take_dt_max_us(&controller);
+        }
+        output.telemetry.control_loop_dt_max_us =
+            published_dt_max_us;
+
+        DJ_124_ctrl(
+            &hcan1,
+            GIMBAL_yaw_ID,
+            (uint16_t)(int16_t)
+                v3_yaw_normalized_to_motor_current(
+                    output.yaw_current_request_normalized,
+                    V3_GIMBAL_YAW_MAX_CURRENT),
+            0u,
+            0u,
+            0u);
+        DM_motor_MIT_ctrl(
+            &hcan1,
+            CAN_PIT_MOTOR_T_ID,
+            0.0f,
+            v3_pitch_axis_rate_to_dm_velocity(
+                output.pitch_velocity_request_rad_s,
+                V3_GIMBAL_PITCH_MOTOR_TO_AXIS_RATIO),
+            0.0f,
+            0.0f,
+            v3_pitch_normalized_to_dm_torque(
+                output.pitch_torque_request_normalized,
+                V3_GIMBAL_PITCH_MAX_TORQUE));
+
+        v3_populate_status(
+            &published,
+            &attitude,
+            &command,
+            command_available,
+            &output,
+            now_us);
+        published.telemetry.control_loop_dt_max_us =
+            published_dt_max_us;
+        v3_gimbal_status_store(&published);
+        control_tick++;
+        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(2u));
+    }
+}
+
+#else
 
 void Gimbal_Task()
 {
@@ -606,6 +831,8 @@ void Gimbal_Task()
         osDelay(4);
     }
 }
+
+#endif
 
 //float P = 1.0;
 

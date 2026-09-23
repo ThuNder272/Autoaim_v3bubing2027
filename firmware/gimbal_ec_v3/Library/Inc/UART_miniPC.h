@@ -1,10 +1,65 @@
-#include "main.h"
-#include "fifo.h"
-#include "referee.h"
-
 #ifndef UART_MINIPC
 #define UART_MINIPC
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "V3CommandMailbox.h"
+#include "gimbal_v3_wire.h"
+
+#ifndef V3_UART_HOST_TEST
+#include "main.h"
+#include "fifo.h"
+#include "referee.h"
+#endif
+
+#ifndef AIM_PROTOCOL_V3
+#define AIM_PROTOCOL_V3 0
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct
+{
+  uint32_t frames_decoded;
+  uint32_t reference_frames;
+  uint32_t references_published;
+  uint32_t sync_requests_queued;
+} v3_uart_feed_result_t;
+
+typedef void (*v3_uart_sync_request_callback_t)(
+  const gimbal_v3_sync_request_t *request,
+  uint32_t received_at_us,
+  void *context);
+
+v3_uart_feed_result_t v3_uart_feed_stream(
+  gimbal_v3_parser_t *parser,
+  v3_command_mailbox_t *mailbox,
+  const uint8_t *bytes,
+  size_t size,
+  uint32_t received_at_us,
+  bool references_active,
+  v3_uart_sync_request_callback_t queue_sync,
+  void *queue_context);
+
+typedef enum
+{
+  V3_UART_TX_NONE = 0,
+  V3_UART_TX_STATE,
+  V3_UART_TX_SYNC_RESPONSE,
+  V3_UART_TX_TELEMETRY
+} v3_uart_tx_kind_t;
+
+v3_uart_tx_kind_t v3_uart_select_tx(
+  uint32_t tick,
+  bool dma_ready,
+  bool sync_pending,
+  uint32_t *telemetry_skipped);
+
+#ifndef V3_UART_HOST_TEST
 
 //#define UART_MINI_PC_INFO_NAV_LEN 8
 #define UART_MINI_PC_INFO_AIM_LEN 16
@@ -13,7 +68,7 @@
 //#define UART_MINI_PC_INFO_NAV_SEND_LEN 11
 
 
-#define UART_RX_BUF_LENGHT     24
+#define UART_RX_BUF_LENGHT     128
 #define UART_MINIPC_FIFO_BUF_LENGTH 512
 #define UART_PROTOCOL_FRAME_MAX_SIZE      128
 
@@ -123,6 +178,17 @@ void uart_miniPC_aim_unpack_data(int n);
 void uart_miniPC_aim_read_data(uint8_t *byte);
 void uart_miniPC_aim_send_data(void);
 void uart_miniPC_send_frames(void);
+uint32_t uart_miniPC_v3_now_us(void);
+bool uart_miniPC_v3_command_snapshot(v3_command_snapshot_t *out);
+void uart_miniPC_v3_process_rx(void);
+uint16_t uart_miniPC_v3_crc_error_count(void);
+uint16_t uart_miniPC_v3_drop_count(void);
+uint32_t uart_miniPC_v3_telemetry_skipped(void);
+void uart_miniPC_v3_send_scheduled(
+  uint32_t tick,
+  const gimbal_v3_state_t *state,
+  uint32_t state_sample_time_us,
+  const gimbal_v3_telemetry_t *telemetry);
 int float_2_uint(float x , float x_min , float x_max , int bits);
 
 typedef struct
@@ -144,5 +210,11 @@ extern KalmanFilter_t kf_pitch;  // pitch轴卡尔曼滤波器
 
 extern void  Kalman_Init(KalmanFilter_t *kf, float Q, float R, float init_val);
 extern float Kalman_Update(KalmanFilter_t *kf, float measurement);
+
+#endif
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

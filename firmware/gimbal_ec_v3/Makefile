@@ -26,6 +26,7 @@ OPT = -Og
 # Opt-in end-to-end telemetry. Production behavior remains unchanged unless
 # explicitly built with: make CHAIN_DEBUG=1
 CHAIN_DEBUG ?= 0
+AIM_PROTOCOL ?= v3
 
 
 #######################################
@@ -159,6 +160,11 @@ C_DEFS =  \
 -DUSE_HAL_DRIVER \
 -DSTM32F407xx
 C_DEFS += -DCHAIN_DEBUG_ENABLED=$(CHAIN_DEBUG)
+ifeq ($(AIM_PROTOCOL),v3)
+C_DEFS += -DAIM_PROTOCOL_V3=1
+else
+C_DEFS += -DAIM_PROTOCOL_V3=0
+endif
 
 
 # AS includes
