@@ -127,4 +127,8 @@
   - Independent review of Task 12 fix round 1 found two Important gaps: yaw/pitch mechanical hold shared one reason bit, and a null required-input FAULT could leave integrator/derivative history for the next TRACK.
   - Task 12 fix round 2 split yaw/pitch limit identities and routed every non-controller null input through a full controller-state reset.
   - Task 12 passed independent re-review and fresh verification: 28/28 focused controller tests, 53/53 firmware host tests, and ARM build exit 0. Task 12 is complete at `dd866f4`.
-  - Task 13 is next: firmware DMA integration and deterministic scheduling.
+  - Completed and reviewed Task 13 after two fix rounds: exact-length DMA stream parsing, explicit v1/v3 ownership, deterministic 500 Hz control, and nonblocking wire-completion-driven 100/20 Hz publication.
+  - Replaced the plan's physically invalid 5 ms send/drop slots with a bounded dispatcher because a 60-byte frame takes 5.208 ms at 115200 8N1. State remains highest priority, sync service is bounded, telemetry cannot starve, and coalescing is counted.
+  - Restored vehicle power/manual/emergency motor ownership, moved sync `t2` capture ahead of generic HAL callbacks, and preserved v1 exact-length parsing.
+  - Task 13 passed independent re-review and fresh verification: 63/63 firmware host tests; clean v3 ARM build 105,476 bytes; clean v1 ARM build 90,272 bytes. Task 13 is complete at `5a4fbf0`.
+  - Task 14 is next: cross-end EC simulator contract testing.
