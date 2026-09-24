@@ -211,6 +211,11 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   const auto state_after = link_.latest_state_sample();
   record.state_sample = state_after;
   record.telemetry = link_.latest_telemetry();
+  record.clock_sync_valid = link_.clock_sync_valid();
+  const auto link_counters = link_.counters();
+  record.link_crc_errors_total = link_counters.parser_crc_errors;
+  record.link_invalid_quaternion_frames_total =
+    link_counters.invalid_quaternion_frames;
   tracking::V3FireInput evidence;
   if (state_after) {
     evidence.state = state_after->state;
@@ -333,6 +338,8 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.v3_send_status = static_cast<int>(record.send_status);
   debug.v3_reference_sent = record.reference_sent;
   if (record.reference_sent && record.sent_reference) {
+    debug.v3_control_enable = record.sent_reference->control_enable;
+    debug.v3_fire_request = record.sent_reference->fire_request;
     debug.v3_pose_epoch = record.sent_reference->pose_epoch;
     debug.v3_reference_time_ec_us = record.sent_reference->reference_time_ec_us;
     debug.v3_command_sequence = record.command_sequence;
@@ -350,7 +357,17 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     }
   }
   if (record.state_sample) {
+    debug.v3_state_sample_valid = true;
+    debug.v3_state_sequence = record.state_sample->sequence;
+    debug.v3_state_time_s = std::chrono::duration<double>(
+      record.state_sample->received_at.time_since_epoch()).count();
     const auto & state = record.state_sample->state;
+    debug.v3_state_pose_epoch = state.pose_epoch;
+    debug.v3_state_qw = state.attitude.w();
+    debug.v3_state_qx = state.attitude.x();
+    debug.v3_state_qy = state.attitude.y();
+    debug.v3_state_qz = state.attitude.z();
+    debug.v3_state_raw_q_norm = state.raw_attitude_norm;
     debug.v3_yaw_actual_rad = state.yaw_rad;
     debug.v3_pitch_actual_rad = state.pitch_down_rad;
     debug.v3_yaw_rate_actual_rad_s = state.yaw_rate_rad_s;
@@ -359,12 +376,19 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     debug.v3_status_flags = state.status_flags;
   }
   if (record.telemetry) {
+    debug.v3_telemetry_valid = true;
+    debug.v3_rx_crc_error_count = record.telemetry->rx_crc_error_count;
+    debug.v3_rx_drop_count = record.telemetry->rx_drop_count;
     debug.v3_yaw_output_permille = record.telemetry->yaw_output_fraction * 1000.0;
     debug.v3_pitch_output_permille =
       record.telemetry->pitch_down_output_fraction * 1000.0;
   }
   debug.v3_clock_offset_us = record.clock_offset_us;
   debug.v3_clock_rtt_us = record.clock_rtt_us;
+  debug.v3_clock_sync_valid = record.clock_sync_valid;
+  debug.v3_link_crc_errors_total = record.link_crc_errors_total;
+  debug.v3_link_invalid_quaternion_frames_total =
+    record.link_invalid_quaternion_frames_total;
   debug.uart_send_ms = record.send_ms;
   debug.fire_state = tracking::FireController::state_name(record.fire_decision.state);
   debug.fire_block_reason = record.fire_decision.block_reason;
@@ -383,6 +407,8 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_dropped_events_total = 0;
   debug.v3_send_status = -1;
   debug.v3_reference_sent = false;
+  debug.v3_control_enable = false;
+  debug.v3_fire_request = false;
   debug.v3_pose_epoch = invalid;
   debug.v3_reference_time_ec_us = invalid;
   debug.v3_command_sequence = invalid;
@@ -392,6 +418,21 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_pitch_rate_ref_rad_s = invalid;
   debug.v3_yaw_error_rad = invalid;
   debug.v3_pitch_error_rad = invalid;
+  debug.v3_state_sample_valid = false;
+  debug.v3_state_sequence = 0;
+  debug.v3_state_time_s = invalid;
+  debug.v3_state_pose_epoch = 0;
+  debug.v3_state_qw = invalid;
+  debug.v3_state_qx = invalid;
+  debug.v3_state_qy = invalid;
+  debug.v3_state_qz = invalid;
+  debug.v3_state_raw_q_norm = invalid;
+  debug.v3_telemetry_valid = false;
+  debug.v3_rx_crc_error_count = 0;
+  debug.v3_rx_drop_count = 0;
+  debug.v3_link_crc_errors_total = 0;
+  debug.v3_link_invalid_quaternion_frames_total = 0;
+  debug.v3_clock_sync_valid = false;
   debug.fire = false;
 }
 

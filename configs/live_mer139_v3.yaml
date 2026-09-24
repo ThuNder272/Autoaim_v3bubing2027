@@ -26,6 +26,7 @@ serial:
   state_timeout_ms: 50
   watchdog_timeout_ms: 150
   require_quaternion: true
+  # Hardware acceptance shadow gate: do not set true before the checklist's physical gate.
   v3_control_enable: false
   fixed_bullet_speed: 23.0
 
@@ -60,6 +61,7 @@ pnp:
   max_pnp_error: 5.0
 
 fire:
+  # Independent software fire gate remains off throughout shadow acceptance.
   enabled: false
   require_fresh_feedback: true
   stable_frames: 3
@@ -70,7 +72,7 @@ fire:
 trace:
   enabled: true
   output_path: ../build/live_mer139_v3_trace.csv
-  flush_interval: 30
+  flush_interval: 10
 
 auto_aim:
   enabled: true

@@ -24,7 +24,9 @@
 #include <poll.h>
 #include <pty.h>
 #include <span>
+#include <sstream>
 #include <string>
+#include <vector>
 #include <unistd.h>
 
 namespace
@@ -1358,6 +1360,53 @@ TEST(V3RuntimePolicy, SendClearsFireWhenSyncWouldExpireDuringBoundedWrite)
   ::close(slave_fd);
 }
 
+TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
+{
+  sf2::app::V3PublishRecord record;
+  record.transaction_sequence = 42;
+  record.reference_sent = true;
+  record.send_status = sf2::io::GimbalV3SendStatus::sent;
+  record.sent_reference = tracking_reference();
+  record.sent_reference->control_enable = false;
+  record.sent_reference->fire_request = false;
+  record.command_sequence = 19;
+  sf2::io::GimbalV3StateSample state_sample;
+  state_sample.state = tracking_state();
+  state_sample.state.attitude = Eigen::Quaterniond(0.5, 0.5, 0.5, 0.5);
+  state_sample.sequence = 88;
+  state_sample.received_at =
+    std::chrono::steady_clock::time_point(std::chrono::seconds(123));
+  record.state_sample = state_sample;
+  sf2::protocol::ControlTelemetry telemetry;
+  telemetry.rx_crc_error_count = 11;
+  telemetry.rx_drop_count = 12;
+  record.telemetry = telemetry;
+  record.link_crc_errors_total = 13;
+  record.link_invalid_quaternion_frames_total = 14;
+  record.clock_sync_valid = true;
+
+  sf2::app::DebugFrameState debug;
+  sf2::app::populate_v3_debug(debug, record);
+
+  EXPECT_FALSE(debug.v3_control_enable);
+  EXPECT_FALSE(debug.v3_fire_request);
+  EXPECT_TRUE(debug.v3_state_sample_valid);
+  EXPECT_EQ(debug.v3_state_sequence, 88u);
+  EXPECT_DOUBLE_EQ(debug.v3_state_time_s, 123.0);
+  EXPECT_EQ(debug.v3_state_pose_epoch, state_sample.state.pose_epoch);
+  EXPECT_DOUBLE_EQ(debug.v3_state_qw, 0.5);
+  EXPECT_DOUBLE_EQ(debug.v3_state_qx, 0.5);
+  EXPECT_DOUBLE_EQ(debug.v3_state_qy, 0.5);
+  EXPECT_DOUBLE_EQ(debug.v3_state_qz, 0.5);
+  EXPECT_DOUBLE_EQ(debug.v3_state_raw_q_norm, 1.0);
+  EXPECT_TRUE(debug.v3_telemetry_valid);
+  EXPECT_EQ(debug.v3_rx_crc_error_count, 11u);
+  EXPECT_EQ(debug.v3_rx_drop_count, 12u);
+  EXPECT_EQ(debug.v3_link_crc_errors_total, 13u);
+  EXPECT_EQ(debug.v3_link_invalid_quaternion_frames_total, 14u);
+  EXPECT_TRUE(debug.v3_clock_sync_valid);
+}
+
 TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
 {
   const auto stamp =
@@ -1380,6 +1429,8 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_dropped_events_total = 2;
     trace.v3_send_status = static_cast<int>(sf2::io::GimbalV3SendStatus::sent);
     trace.v3_reference_sent = true;
+    trace.v3_control_enable = false;
+    trace.v3_fire_request = false;
     trace.v3_pose_epoch = 7;
     trace.v3_reference_time_ec_us = 123456u;
     trace.v3_command_sequence = 19;
@@ -1393,8 +1444,23 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_pitch_output_permille = -75.0;
     trace.v3_command_age_ms = 10;
     trace.v3_status_flags = kImuValid | kTargetActive;
+    trace.v3_state_sample_valid = true;
+    trace.v3_state_sequence = 88;
+    trace.v3_state_time_s = 123.0;
+    trace.v3_state_pose_epoch = 7;
+    trace.v3_state_qw = 0.5;
+    trace.v3_state_qx = 0.5;
+    trace.v3_state_qy = 0.5;
+    trace.v3_state_qz = 0.5;
+    trace.v3_state_raw_q_norm = 1.0;
+    trace.v3_telemetry_valid = true;
+    trace.v3_rx_crc_error_count = 11;
+    trace.v3_rx_drop_count = 12;
+    trace.v3_link_crc_errors_total = 13;
+    trace.v3_link_invalid_quaternion_frames_total = 14;
     trace.v3_clock_offset_us = 1000.0;
     trace.v3_clock_rtt_us = 300.0;
+    trace.v3_clock_sync_valid = true;
     writer.write(trace);
     writer.flush();
   }
@@ -1406,17 +1472,46 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   ASSERT_TRUE(std::getline(stream, row));
   const std::vector<std::string> required{
     "v3_event_new", "v3_transaction_sequence", "v3_dropped_events_total",
-    "v3_send_status", "v3_reference_sent",
+    "v3_send_status", "v3_reference_sent", "v3_control_enable", "v3_fire_request",
     "v3_pose_epoch", "v3_reference_time_ec_us", "v3_command_sequence",
     "v3_yaw_ref_rad", "v3_pitch_ref_rad", "v3_yaw_rate_ref_rad_s",
     "v3_pitch_rate_ref_rad_s", "v3_yaw_actual_rad", "v3_pitch_actual_rad",
     "v3_yaw_rate_actual_rad_s", "v3_pitch_rate_actual_rad_s", "v3_yaw_error_rad",
     "v3_pitch_error_rad", "v3_yaw_output_permille", "v3_pitch_output_permille",
-    "v3_command_age_ms", "v3_status_flags", "v3_clock_offset_us", "v3_clock_rtt_us"};
+    "v3_command_age_ms", "v3_status_flags",
+    "v3_state_sample_valid", "v3_state_sequence", "v3_state_time_s",
+    "v3_state_pose_epoch", "v3_state_qw", "v3_state_qx", "v3_state_qy", "v3_state_qz",
+    "v3_state_raw_q_norm",
+    "v3_telemetry_valid", "v3_rx_crc_error_count", "v3_rx_drop_count",
+    "v3_link_crc_errors_total", "v3_link_invalid_quaternion_frames_total",
+    "v3_clock_offset_us", "v3_clock_rtt_us", "v3_clock_sync_valid"};
   for (const auto & column : required) {
     EXPECT_NE(header.find(column), std::string::npos) << column;
   }
   EXPECT_EQ(std::count(header.begin(), header.end(), ','), std::count(row.begin(), row.end(), ','));
+  std::vector<std::string> columns;
+  std::vector<std::string> values;
+  std::istringstream header_stream(header);
+  std::istringstream row_stream(row);
+  std::string cell;
+  while (std::getline(header_stream, cell, ',')) {
+    columns.push_back(cell);
+  }
+  while (std::getline(row_stream, cell, ',')) {
+    values.push_back(cell);
+  }
+  ASSERT_EQ(columns.size(), values.size());
+  const auto value_for = [&](const std::string & name) {
+    const auto found = std::find(columns.begin(), columns.end(), name);
+    EXPECT_NE(found, columns.end()) << name;
+    return found == columns.end() ? std::string{} : values[std::distance(columns.begin(), found)];
+  };
+  EXPECT_EQ(value_for("v3_transaction_sequence"), "99");
+  EXPECT_EQ(value_for("v3_state_sequence"), "88");
+  EXPECT_EQ(value_for("v3_state_raw_q_norm"), "1.000000");
+  EXPECT_EQ(value_for("v3_link_crc_errors_total"), "13");
+  EXPECT_EQ(value_for("v3_link_invalid_quaternion_frames_total"), "14");
+  EXPECT_EQ(value_for("v3_clock_sync_valid"), "1");
   std::filesystem::remove(config_path);
   std::filesystem::remove(trace_path);
 }

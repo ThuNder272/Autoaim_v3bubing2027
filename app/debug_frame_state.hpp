@@ -117,6 +117,8 @@ struct DebugFrameState
   std::uint64_t v3_dropped_events_total = 0;
   int v3_send_status = -1;
   bool v3_reference_sent = false;
+  bool v3_control_enable = false;
+  bool v3_fire_request = false;
   double v3_pose_epoch = 0.0;
   double v3_reference_time_ec_us = 0.0;
   double v3_command_sequence = 0.0;
@@ -134,8 +136,23 @@ struct DebugFrameState
   double v3_pitch_output_permille = 0.0;
   std::uint16_t v3_command_age_ms = 0;
   std::uint16_t v3_status_flags = 0;
+  bool v3_state_sample_valid = false;
+  std::uint16_t v3_state_sequence = 0;
+  double v3_state_time_s = 0.0;
+  std::uint16_t v3_state_pose_epoch = 0;
+  double v3_state_qw = 0.0;
+  double v3_state_qx = 0.0;
+  double v3_state_qy = 0.0;
+  double v3_state_qz = 0.0;
+  double v3_state_raw_q_norm = 0.0;
+  bool v3_telemetry_valid = false;
+  std::uint16_t v3_rx_crc_error_count = 0;
+  std::uint16_t v3_rx_drop_count = 0;
+  std::uint64_t v3_link_crc_errors_total = 0;
+  std::uint64_t v3_link_invalid_quaternion_frames_total = 0;
   double v3_clock_offset_us = 0.0;
   double v3_clock_rtt_us = 0.0;
+  bool v3_clock_sync_valid = false;
 };
 
 }  // namespace app

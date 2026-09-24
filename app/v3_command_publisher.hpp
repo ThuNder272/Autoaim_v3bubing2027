@@ -42,6 +42,9 @@ struct V3PublishRecord
   std::uint16_t command_sequence = 0;
   double clock_offset_us = 0.0;
   double clock_rtt_us = 0.0;
+  bool clock_sync_valid = false;
+  std::uint64_t link_crc_errors_total = 0;
+  std::uint64_t link_invalid_quaternion_frames_total = 0;
   double send_ms = 0.0;
 };
 

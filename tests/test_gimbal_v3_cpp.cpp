@@ -113,6 +113,7 @@ TEST(GimbalV3Cpp, StateDecoderMapsAllFieldsAndNormalizesQ14WxyzAttitude)
   EXPECT_EQ(decoded->command_age_ms, 77u);
   EXPECT_EQ(decoded->echo_reference_time_ec_us, 0x55667788u);
   EXPECT_NEAR(decoded->attitude.norm(), 1.0, 1e-12);
+  EXPECT_NEAR(decoded->raw_attitude_norm, 15000.0 / 16384.0, 1e-12);
   EXPECT_NEAR(decoded->attitude.w(), 14.0 / 15.0, 1e-12);
   EXPECT_NEAR(decoded->attitude.x(), 2.0 / 15.0, 1e-12);
   EXPECT_NEAR(decoded->attitude.y(), -3.0 / 15.0, 1e-12);

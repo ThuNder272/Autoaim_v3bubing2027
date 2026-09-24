@@ -30,6 +30,7 @@ constexpr auto kSteadySyncInterval = std::chrono::seconds(1);
 constexpr auto kStateFreshness = std::chrono::milliseconds(100);
 constexpr std::size_t kPendingSyncCapacity = 32;
 constexpr std::size_t kStateHistoryCapacity = 256;
+constexpr double kShadowQuaternionNormTolerance = 0.001;
 
 class ScopedFd
 {
@@ -371,9 +372,28 @@ void GimbalV3Link::process_state(
   const auto state = protocol::decode_state(
     std::span<const std::uint8_t>(frame.bytes, frame.size));
   if (!state) {
+    gimbal_v3_state_t wire{};
+    bool invalid_quaternion = false;
+    if (gimbal_v3_decode_state(frame.bytes, frame.size, &wire)) {
+      const double squared_norm =
+        static_cast<double>(wire.qw_q14) * wire.qw_q14 +
+        static_cast<double>(wire.qx_q14) * wire.qx_q14 +
+        static_cast<double>(wire.qy_q14) * wire.qy_q14 +
+        static_cast<double>(wire.qz_q14) * wire.qz_q14;
+      const double norm = std::sqrt(squared_norm) / 16384.0;
+      invalid_quaternion = std::abs(norm - 1.0) > kShadowQuaternionNormTolerance;
+    }
     std::lock_guard<std::mutex> lock(counters_mutex_);
     ++counters_.invalid_state_frames;
+    if (invalid_quaternion) {
+      ++counters_.invalid_quaternion_frames;
+    }
     return;
+  }
+
+  if (std::abs(state->raw_attitude_norm - 1.0) > kShadowQuaternionNormTolerance) {
+    std::lock_guard<std::mutex> lock(counters_mutex_);
+    ++counters_.invalid_quaternion_frames;
   }
 
   std::lock_guard<std::mutex> state_lock(state_mutex_);

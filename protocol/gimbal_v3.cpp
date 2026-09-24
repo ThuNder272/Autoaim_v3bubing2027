@@ -233,9 +233,10 @@ std::optional<GimbalState> decode_state(std::span<const std::uint8_t> bytes)
   state.attitude = Eigen::Quaterniond(
     static_cast<double>(wire.qw_q14) / kQ14Scale, static_cast<double>(wire.qx_q14) / kQ14Scale,
     static_cast<double>(wire.qy_q14) / kQ14Scale, static_cast<double>(wire.qz_q14) / kQ14Scale);
+  state.raw_attitude_norm = state.attitude.norm();
   if (!std::isfinite(state.attitude.w()) || !std::isfinite(state.attitude.x())
       || !std::isfinite(state.attitude.y()) || !std::isfinite(state.attitude.z())
-      || std::abs(state.attitude.norm() - 1.0) > kQuaternionNormTolerance) {
+      || std::abs(state.raw_attitude_norm - 1.0) > kQuaternionNormTolerance) {
     return std::nullopt;
   }
   state.attitude.normalize();

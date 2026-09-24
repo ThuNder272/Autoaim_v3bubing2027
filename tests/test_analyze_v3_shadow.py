@@ -1,0 +1,443 @@
+import csv
+import math
+from pathlib import Path
+
+import pytest
+
+from tools.analyze_v3_shadow import REPORT_KEYS, analyze_trace
+
+
+FIELDNAMES = [
+    "v3_event_new",
+    "v3_transaction_sequence",
+    "v3_dropped_events_total",
+    "v3_reference_sent",
+    "v3_control_enable",
+    "v3_fire_request",
+    "v3_pose_epoch",
+    "v3_state_sample_valid",
+    "v3_state_sequence",
+    "v3_state_time_s",
+    "v3_state_pose_epoch",
+    "v3_state_qw",
+    "v3_state_qx",
+    "v3_state_qy",
+    "v3_state_qz",
+    "v3_state_raw_q_norm",
+    "v3_status_flags",
+    "v3_telemetry_valid",
+    "v3_rx_crc_error_count",
+    "v3_rx_drop_count",
+    "v3_link_crc_errors_total",
+    "v3_link_invalid_quaternion_frames_total",
+    "v3_clock_offset_us",
+    "v3_clock_sync_valid",
+]
+
+
+def write_trace(
+    path: Path,
+    *,
+    sample_count: int = 60_001,
+    duration_s: float = 600.0,
+    mutate=None,
+) -> Path:
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        for index in range(sample_count):
+            timestamp = duration_s * index / (sample_count - 1)
+            row = {
+                "v3_event_new": 1,
+                "v3_transaction_sequence": index + 1,
+                "v3_dropped_events_total": 0,
+                "v3_reference_sent": 1,
+                "v3_control_enable": 0,
+                "v3_fire_request": 0,
+                "v3_pose_epoch": "7.000000",
+                "v3_state_sample_valid": 1,
+                "v3_state_sequence": index % 65_536,
+                "v3_state_time_s": f"{timestamp:.9f}",
+                "v3_state_pose_epoch": 7,
+                "v3_state_qw": 1.0,
+                "v3_state_qx": 0.0,
+                "v3_state_qy": 0.0,
+                "v3_state_qz": 0.0,
+                "v3_state_raw_q_norm": 1.0,
+                "v3_status_flags": 0x0003,
+                "v3_telemetry_valid": 1,
+                "v3_rx_crc_error_count": 100,
+                "v3_rx_drop_count": 200,
+                "v3_link_crc_errors_total": 0,
+                "v3_link_invalid_quaternion_frames_total": 0,
+                "v3_clock_offset_us": 1000.0,
+                "v3_clock_sync_valid": 1,
+            }
+            if mutate is not None:
+                mutate(index, row)
+            writer.writerow(row)
+    return path
+
+
+def assert_stable_schema(report: dict) -> None:
+    assert tuple(report) == REPORT_KEYS
+    assert type(report["duration_s"]) is float
+    assert type(report["state_rate_hz"]) is float
+    assert type(report["max_state_gap_ms"]) is float
+    assert type(report["crc_error_delta"]) is int
+    assert type(report["drop_delta"]) is int
+    assert type(report["epoch_mismatch_count"]) is int
+    assert type(report["quaternion_invalid_count"]) is int
+    assert type(report["clock_offset_jitter_ms"]) is float
+    assert type(report["shadow_fire_output_count"]) is int
+    assert type(report["pass"]) is bool
+
+
+def test_valid_ten_minute_shadow_trace_passes_with_exact_schema(tmp_path: Path) -> None:
+    report = analyze_trace(write_trace(tmp_path / "pass.csv"))
+
+    assert_stable_schema(report)
+    assert report == {
+        "duration_s": 600.0,
+        "state_rate_hz": 100.0,
+        "max_state_gap_ms": pytest.approx(10.0),
+        "crc_error_delta": 0,
+        "drop_delta": 0,
+        "epoch_mismatch_count": 0,
+        "quaternion_invalid_count": 0,
+        "clock_offset_jitter_ms": 0.0,
+        "shadow_fire_output_count": 0,
+        "pass": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("sample_count", "expected_rate", "expected_pass"),
+    [
+        (57_001, 95.0, True),
+        (63_001, 105.0, True),
+        (57_000, 94.99833333333333, False),
+        (63_002, 105.00166666666667, False),
+    ],
+)
+def test_state_rate_boundaries(
+    tmp_path: Path, sample_count: int, expected_rate: float, expected_pass: bool
+) -> None:
+    report = analyze_trace(
+        write_trace(tmp_path / f"rate-{sample_count}.csv", sample_count=sample_count)
+    )
+
+    assert report["state_rate_hz"] == pytest.approx(expected_rate)
+    assert report["pass"] is expected_pass
+
+
+@pytest.mark.parametrize(
+    ("duration_s", "expected_pass"),
+    [(600.0, True), (599.999, False)],
+)
+def test_duration_boundary(
+    tmp_path: Path, duration_s: float, expected_pass: bool
+) -> None:
+    sample_count = int(round(duration_s * 100.0)) + 1
+    report = analyze_trace(
+        write_trace(
+            tmp_path / f"duration-{duration_s}.csv",
+            sample_count=sample_count,
+            duration_s=duration_s,
+        )
+    )
+
+    assert report["duration_s"] == pytest.approx(duration_s)
+    assert report["pass"] is expected_pass
+
+
+@pytest.mark.parametrize(
+    ("gap_s", "expected_pass"),
+    [(0.029999, True), (0.030000, False)],
+)
+def test_max_state_gap_boundary(
+    tmp_path: Path, gap_s: float, expected_pass: bool
+) -> None:
+    pivot = 30_000
+    shift = gap_s - 0.01
+
+    def add_gap(index: int, row: dict) -> None:
+        if index >= pivot:
+            row["v3_state_time_s"] = f"{float(row['v3_state_time_s']) + shift:.9f}"
+
+    report = analyze_trace(write_trace(tmp_path / f"gap-{gap_s}.csv", mutate=add_gap))
+
+    assert report["max_state_gap_ms"] == pytest.approx(gap_s * 1000.0)
+    assert report["pass"] is expected_pass
+
+
+@pytest.mark.parametrize(
+    ("jitter_us", "expected_pass"),
+    [(999.999, True), (1000.0, False)],
+)
+def test_clock_offset_jitter_boundary_after_warmup(
+    tmp_path: Path, jitter_us: float, expected_pass: bool
+) -> None:
+    def add_offset_span(index: int, row: dict) -> None:
+        if index >= 3_000:
+            row["v3_clock_offset_us"] = 1000.0 + (jitter_us if index % 2 else 0.0)
+
+    report = analyze_trace(
+        write_trace(tmp_path / f"jitter-{jitter_us}.csv", mutate=add_offset_span)
+    )
+
+    assert report["clock_offset_jitter_ms"] == pytest.approx(jitter_us / 1000.0)
+    assert report["pass"] is expected_pass
+
+
+@pytest.mark.parametrize(
+    ("name", "mutate", "metric"),
+    [
+        (
+            "crc-growth",
+            lambda index, row: row.update(
+                {"v3_rx_crc_error_count": 101 if index == 60_000 else 100}
+            ),
+            "crc_error_delta",
+        ),
+        (
+            "epoch-mismatch",
+            lambda index, row: row.update(
+                {"v3_pose_epoch": 8 if index == 30_000 else 7}
+            ),
+            "epoch_mismatch_count",
+        ),
+        (
+            "invalid-quaternion",
+            lambda index, row: row.update(
+                {"v3_state_qw": 0.5 if index == 30_000 else 1.0}
+            ),
+            "quaternion_invalid_count",
+        ),
+        (
+            "state-fire-output",
+            lambda index, row: row.update(
+                {"v3_status_flags": 0x0083 if index == 30_000 else 0x0003}
+            ),
+            "shadow_fire_output_count",
+        ),
+        (
+            "reference-fire-request",
+            lambda index, row: row.update(
+                {"v3_fire_request": 1 if index == 30_000 else 0}
+            ),
+            "shadow_fire_output_count",
+        ),
+        (
+            "control-enabled",
+            lambda index, row: row.update(
+                {"v3_control_enable": 1 if index == 30_000 else 0}
+            ),
+            "shadow_fire_output_count",
+        ),
+    ],
+)
+def test_required_failure_modes(
+    tmp_path: Path, name: str, mutate, metric: str
+) -> None:
+    report = analyze_trace(write_trace(tmp_path / f"{name}.csv", mutate=mutate))
+
+    assert report[metric] == 1
+    assert report["pass"] is False
+
+
+def test_drop_growth_is_reported_but_is_not_a_pass_criterion(tmp_path: Path) -> None:
+    def grow_drop_counter(index: int, row: dict) -> None:
+        if index == 60_000:
+            row["v3_rx_drop_count"] = 203
+
+    report = analyze_trace(write_trace(tmp_path / "drop-growth.csv", mutate=grow_drop_counter))
+
+    assert report["drop_delta"] == 3
+    assert report["pass"] is True
+
+
+@pytest.mark.parametrize("field", ["v3_transaction_sequence", "v3_dropped_events_total"])
+def test_lost_publisher_event_rejects_shadow_trace(tmp_path: Path, field: str) -> None:
+    def lose_event(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row[field] = index + 2 if field == "v3_transaction_sequence" else 1
+
+    report = analyze_trace(write_trace(tmp_path / f"lost-{field}.csv", mutate=lose_event))
+
+    assert report["pass"] is False
+
+
+def test_wire_quaternion_norm_is_checked_before_decoder_normalization(tmp_path: Path) -> None:
+    def normalize_bad_wire_quaternion(index: int, row: dict) -> None:
+        if index == 30_000:
+            row["v3_state_raw_q_norm"] = 0.95
+
+    report = analyze_trace(
+        write_trace(tmp_path / "normalized-bad-wire-q.csv", mutate=normalize_bad_wire_quaternion)
+    )
+
+    assert report["quaternion_invalid_count"] == 1
+    assert report["pass"] is False
+
+
+def test_crc_growth_cannot_be_hidden_by_later_counter_reset(tmp_path: Path) -> None:
+    def grow_then_reset(index: int, row: dict) -> None:
+        if 30_000 <= index < 45_000:
+            row["v3_rx_crc_error_count"] = 101
+
+    report = analyze_trace(write_trace(tmp_path / "crc-reset.csv", mutate=grow_then_reset))
+
+    assert report["crc_error_delta"] > 0
+    assert report["pass"] is False
+
+
+def test_vision_parser_crc_growth_rejects_shadow_trace(tmp_path: Path) -> None:
+    def grow_parser_crc(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row["v3_link_crc_errors_total"] = 1
+
+    report = analyze_trace(write_trace(tmp_path / "rx-crc.csv", mutate=grow_parser_crc))
+
+    assert report["crc_error_delta"] == 1
+    assert report["pass"] is False
+
+
+def test_decoder_rejected_wire_quaternion_rejects_shadow_trace(tmp_path: Path) -> None:
+    def reject_wire_quaternion(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row["v3_link_invalid_quaternion_frames_total"] = 1
+
+    report = analyze_trace(write_trace(tmp_path / "rejected-wire-q.csv", mutate=reject_wire_quaternion))
+
+    assert report["quaternion_invalid_count"] == 1
+    assert report["pass"] is False
+
+
+def test_warmup_excludes_first_thirty_seconds_from_offset_jitter(tmp_path: Path) -> None:
+    def warmup_noise(index: int, row: dict) -> None:
+        timestamp = float(row["v3_state_time_s"])
+        if timestamp < 30.0:
+            row["v3_clock_offset_us"] = 10_000.0 if index % 2 else -10_000.0
+
+    report = analyze_trace(write_trace(tmp_path / "warmup.csv", mutate=warmup_noise))
+
+    assert report["clock_offset_jitter_ms"] == 0.0
+    assert report["pass"] is True
+
+
+def test_zero_offset_without_clock_sync_cannot_pass(tmp_path: Path) -> None:
+    def lose_sync_after_warmup(index: int, row: dict) -> None:
+        if index >= 3_000:
+            row["v3_clock_offset_us"] = 0.0
+            row["v3_clock_sync_valid"] = 0
+
+    report = analyze_trace(write_trace(tmp_path / "no-sync.csv", mutate=lose_sync_after_warmup))
+
+    assert report["pass"] is False
+
+
+def test_multiple_unsafe_outputs_in_one_transaction_count_once(tmp_path: Path) -> None:
+    def unsafe_transaction(index: int, row: dict) -> None:
+        if index == 30_000:
+            row["v3_control_enable"] = 1
+            row["v3_fire_request"] = 1
+            row["v3_status_flags"] = 0x0083
+
+    report = analyze_trace(write_trace(tmp_path / "unsafe-transaction.csv", mutate=unsafe_transaction))
+
+    assert report["shadow_fire_output_count"] == 1
+    assert report["pass"] is False
+
+
+@pytest.mark.parametrize(
+    ("name", "mutate"),
+    [
+        (
+            "non-monotonic-time",
+            lambda index, row: row.update(
+                {"v3_state_time_s": "299.98"} if index == 30_000 else {}
+            ),
+        ),
+        (
+            "non-monotonic-sequence",
+            lambda index, row: row.update(
+                {"v3_state_sequence": 123} if index == 30_000 else {}
+            ),
+        ),
+        (
+            "missing-value",
+            lambda index, row: row.update(
+                {"v3_state_qw": ""} if index == 30_000 else {}
+            ),
+        ),
+        (
+            "nan",
+            lambda index, row: row.update(
+                {"v3_clock_offset_us": "nan"} if index == 30_000 else {}
+            ),
+        ),
+        (
+            "inf",
+            lambda index, row: row.update(
+                {"v3_state_time_s": "inf"} if index == 30_000 else {}
+            ),
+        ),
+        (
+            "mixed-epoch",
+            lambda index, row: row.update(
+                {"v3_state_pose_epoch": 8, "v3_pose_epoch": 8}
+                if index >= 30_000
+                else {}
+            ),
+        ),
+    ],
+)
+def test_malformed_or_ambiguous_input_fails_closed(
+    tmp_path: Path, name: str, mutate
+) -> None:
+    report = analyze_trace(write_trace(tmp_path / f"{name}.csv", mutate=mutate))
+
+    assert_stable_schema(report)
+    assert report["pass"] is False
+    assert all(
+        math.isfinite(value)
+        for key, value in report.items()
+        if key != "pass"
+    )
+
+
+def test_empty_csv_fails_closed(tmp_path: Path) -> None:
+    path = tmp_path / "empty.csv"
+    path.write_text(",".join(FIELDNAMES) + "\n", encoding="utf-8")
+
+    report = analyze_trace(path)
+
+    assert_stable_schema(report)
+    assert report["pass"] is False
+
+
+def test_missing_column_fails_closed(tmp_path: Path) -> None:
+    path = write_trace(tmp_path / "missing-column.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    reduced_fields = [field for field in FIELDNAMES if field != "v3_state_qz"]
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=reduced_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+    report = analyze_trace(path)
+
+    assert_stable_schema(report)
+    assert report["pass"] is False
+
+
+def test_no_sent_shadow_reference_fails_closed(tmp_path: Path) -> None:
+    def suppress_references(_index: int, row: dict) -> None:
+        row["v3_reference_sent"] = 0
+
+    report = analyze_trace(
+        write_trace(tmp_path / "no-reference.csv", mutate=suppress_references)
+    )
+
+    assert report["pass"] is False

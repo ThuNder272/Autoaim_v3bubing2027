@@ -41,6 +41,7 @@ struct GimbalState
   std::uint16_t command_age_ms = 0;
   std::uint32_t echo_reference_time_ec_us = 0;
   Eigen::Quaterniond attitude = Eigen::Quaterniond::Identity();
+  double raw_attitude_norm = 1.0;
   double yaw_rad = 0.0;
   double pitch_down_rad = 0.0;
   double yaw_rate_rad_s = 0.0;

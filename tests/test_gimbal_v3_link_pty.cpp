@@ -493,6 +493,39 @@ TEST_F(GimbalV3LinkPtyTest, CrcInvalidStateDoesNotPoisonSequenceHistory)
   EXPECT_EQ(link_->counters().state_frames, 1u);
 }
 
+TEST_F(GimbalV3LinkPtyTest, CountsStateRejectedForInvalidWireQuaternion)
+{
+  const gimbal_v3_state_t wire{
+    1u, 0u, 0x0002u, 0u, 0u, 0u, 8192, 0, 0, 0,
+    0, 0, 0, 0, 0u, 0u};
+  std::array<std::uint8_t, GIMBAL_V3_STATE_FRAME_SIZE> bytes{};
+  ASSERT_EQ(gimbal_v3_encode_state(bytes.data(), bytes.size(), 1u, 2u, &wire), bytes.size());
+  write_all(master_fd_, bytes);
+
+  ASSERT_TRUE(wait_until([&] {
+    return link_->counters().invalid_quaternion_frames == 1;
+  }));
+  EXPECT_EQ(link_->counters().state_frames, 0u);
+}
+
+TEST_F(GimbalV3LinkPtyTest, CountsAcceptedStateWithNormalizedButBadWireQuaternion)
+{
+  ASSERT_TRUE(synchronize_link(master_fd_, *link_));
+  sf2::protocol::GimbalState state;
+  state.attitude_valid = true;
+  state.attitude = Eigen::Quaterniond(0.95, 0.0, 0.0, 0.0);
+  const auto bytes = sf2::protocol::encode_state(state, 1u, vision_now_us() + 1000u);
+  ASSERT_FALSE(bytes.empty());
+  write_all(master_fd_, bytes);
+
+  ASSERT_TRUE(wait_until([&] {
+    return link_->counters().invalid_quaternion_frames == 1;
+  }));
+  ASSERT_TRUE(link_->latest_state().has_value());
+  EXPECT_NEAR(link_->latest_state()->attitude.norm(), 1.0, 1e-12);
+  EXPECT_NEAR(link_->latest_state()->raw_attitude_norm, 15565.0 / 16384.0, 1e-12);
+}
+
 TEST_F(GimbalV3LinkPtyTest, MapsNegativeEcOffsetBackIntoVisionTimeDomain)
 {
   ASSERT_TRUE(synchronize_link(master_fd_, *link_, -15000));

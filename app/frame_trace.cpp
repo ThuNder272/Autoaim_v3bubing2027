@@ -221,6 +221,8 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_dropped_events_total << ','
     << trace.v3_send_status << ','
     << trace.v3_reference_sent << ','
+    << trace.v3_control_enable << ','
+    << trace.v3_fire_request << ','
     << trace.v3_pose_epoch << ','
     << trace.v3_reference_time_ec_us << ','
     << trace.v3_command_sequence << ','
@@ -238,8 +240,23 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_pitch_output_permille << ','
     << trace.v3_command_age_ms << ','
     << trace.v3_status_flags << ','
+    << trace.v3_state_sample_valid << ','
+    << trace.v3_state_sequence << ','
+    << trace.v3_state_time_s << ','
+    << trace.v3_state_pose_epoch << ','
+    << trace.v3_state_qw << ','
+    << trace.v3_state_qx << ','
+    << trace.v3_state_qy << ','
+    << trace.v3_state_qz << ','
+    << trace.v3_state_raw_q_norm << ','
+    << trace.v3_telemetry_valid << ','
+    << trace.v3_rx_crc_error_count << ','
+    << trace.v3_rx_drop_count << ','
+    << trace.v3_link_crc_errors_total << ','
+    << trace.v3_link_invalid_quaternion_frames_total << ','
     << trace.v3_clock_offset_us << ','
-    << trace.v3_clock_rtt_us
+    << trace.v3_clock_rtt_us << ','
+    << trace.v3_clock_sync_valid
     << '\n';
 
   ++pending_writes_;
@@ -291,13 +308,18 @@ void FrameTraceWriter::write_header()
     << "yaw_rate_smooth_dps,yaw_stall_pct,yaw_stop_rate,yaw_cmd_on_pct,yaw_exec_mismatch_pct,"
     << "aim_pitch_drop_rad,"
     << "v3_event_new,v3_transaction_sequence,v3_dropped_events_total,"
-    << "v3_send_status,v3_reference_sent,"
+    << "v3_send_status,v3_reference_sent,v3_control_enable,v3_fire_request,"
     << "v3_pose_epoch,v3_reference_time_ec_us,v3_command_sequence,"
     << "v3_yaw_ref_rad,v3_pitch_ref_rad,v3_yaw_rate_ref_rad_s,v3_pitch_rate_ref_rad_s,"
     << "v3_yaw_actual_rad,v3_pitch_actual_rad,v3_yaw_rate_actual_rad_s,"
     << "v3_pitch_rate_actual_rad_s,v3_yaw_error_rad,v3_pitch_error_rad,"
     << "v3_yaw_output_permille,v3_pitch_output_permille,v3_command_age_ms,"
-    << "v3_status_flags,v3_clock_offset_us,v3_clock_rtt_us\n";
+    << "v3_status_flags,v3_state_sample_valid,v3_state_sequence,v3_state_time_s,"
+    << "v3_state_pose_epoch,v3_state_qw,v3_state_qx,v3_state_qy,v3_state_qz,"
+    << "v3_state_raw_q_norm,"
+    << "v3_telemetry_valid,v3_rx_crc_error_count,v3_rx_drop_count,"
+    << "v3_link_crc_errors_total,v3_link_invalid_quaternion_frames_total,"
+    << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid\n";
 }
 
 FrameTrace FrameTrace::build(
@@ -423,6 +445,8 @@ FrameTrace FrameTrace::build(
   trace.v3_dropped_events_total = debug_state.v3_dropped_events_total;
   trace.v3_send_status = debug_state.v3_send_status;
   trace.v3_reference_sent = debug_state.v3_reference_sent;
+  trace.v3_control_enable = debug_state.v3_control_enable;
+  trace.v3_fire_request = debug_state.v3_fire_request;
   trace.v3_pose_epoch = debug_state.v3_pose_epoch;
   trace.v3_reference_time_ec_us = debug_state.v3_reference_time_ec_us;
   trace.v3_command_sequence = debug_state.v3_command_sequence;
@@ -440,8 +464,24 @@ FrameTrace FrameTrace::build(
   trace.v3_pitch_output_permille = debug_state.v3_pitch_output_permille;
   trace.v3_command_age_ms = debug_state.v3_command_age_ms;
   trace.v3_status_flags = debug_state.v3_status_flags;
+  trace.v3_state_sample_valid = debug_state.v3_state_sample_valid;
+  trace.v3_state_sequence = debug_state.v3_state_sequence;
+  trace.v3_state_time_s = debug_state.v3_state_time_s;
+  trace.v3_state_pose_epoch = debug_state.v3_state_pose_epoch;
+  trace.v3_state_qw = debug_state.v3_state_qw;
+  trace.v3_state_qx = debug_state.v3_state_qx;
+  trace.v3_state_qy = debug_state.v3_state_qy;
+  trace.v3_state_qz = debug_state.v3_state_qz;
+  trace.v3_state_raw_q_norm = debug_state.v3_state_raw_q_norm;
+  trace.v3_telemetry_valid = debug_state.v3_telemetry_valid;
+  trace.v3_rx_crc_error_count = debug_state.v3_rx_crc_error_count;
+  trace.v3_rx_drop_count = debug_state.v3_rx_drop_count;
+  trace.v3_link_crc_errors_total = debug_state.v3_link_crc_errors_total;
+  trace.v3_link_invalid_quaternion_frames_total =
+    debug_state.v3_link_invalid_quaternion_frames_total;
   trace.v3_clock_offset_us = debug_state.v3_clock_offset_us;
   trace.v3_clock_rtt_us = debug_state.v3_clock_rtt_us;
+  trace.v3_clock_sync_valid = debug_state.v3_clock_sync_valid;
 
   if (!detections.empty()) {
     const auto & detection = detections.front();

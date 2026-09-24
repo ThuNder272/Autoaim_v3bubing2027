@@ -262,6 +262,12 @@ TEST(V3MigrationConfig, ProductionProfileIsSafeAngleOnlyV3WithoutLegacyServoCont
   EXPECT_FALSE(config.enable_velocity_feedforward);
   EXPECT_FALSE(config.enable_acceleration_feedforward);
   EXPECT_TRUE(root["serial"]["require_quaternion"].as<bool>());
+  EXPECT_FALSE(root["fire"]["enabled"].as<bool>());
+  EXPECT_TRUE(root["trace"]["enabled"].as<bool>());
+  EXPECT_EQ(
+    root["trace"]["output_path"].as<std::string>(),
+    "../build/live_mer139_v3_trace.csv");
+  EXPECT_LE(root["trace"]["flush_interval"].as<int>(), 10);
 
   EXPECT_FALSE(root["serial"]["tx_invert_yaw"]);
   EXPECT_FALSE(root["serial"]["tx_invert_pitch"]);
