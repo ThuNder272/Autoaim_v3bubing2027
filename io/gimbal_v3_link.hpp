@@ -49,6 +49,8 @@ struct GimbalV3LinkCounters
   std::uint64_t reordered_state_frames = 0;
   std::uint64_t invalid_state_frames = 0;
   std::uint64_t decode_invalid_state_frames = 0;
+  std::uint64_t post_lock_unsynced_state_frames = 0;
+  std::uint64_t unsafe_rejected_state_frames = 0;
   std::uint64_t invalid_quaternion_frames = 0;
   std::uint64_t invalid_telemetry_frames = 0;
   std::uint64_t invalid_sync_responses = 0;

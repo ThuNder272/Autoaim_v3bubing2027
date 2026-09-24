@@ -16,6 +16,12 @@ authorizing motor or fire output. It does **not** authorize Task 16 or setting
   The link also traces cumulative duplicate, reordered, and decoder-invalid
   state counts, including rejected wire frames that never enter pose history.
   Any nonzero count fails the gate, even if accepted sequences are contiguous.
+  Decoded states rejected for lack of clock mapping before the first accepted
+  state are permitted only during initial synchronization; after that first
+  acceptance, any such rejection increments the post-lock unsynced counter
+  and fails the gate. Separately, any rejected state carrying FIRE_OUTPUT or
+  POSE_EPOCH_MISMATCH increments an unsafe-rejected counter and fails even
+  during initial synchronization.
 - Telemetry samples carry their own 16-bit sequence and host receive time.
   Identical repeats are deduplicated; changed repeats, sequence gaps or
   reorders reject the file. Distinct telemetry must average 18–22 Hz over
@@ -71,7 +77,10 @@ outputs, one epoch throughout, and at least one successfully sent reference.
 Missing columns/values, empty input, malformed numbers, NaN/Inf, or ambiguous
 ordering fail closed. Every CSV row must have the full header width, including
 non-event rows; ordinary non-event rows must carry the expected empty v3
-transaction/identity/counter fields. A normal v3 shutdown writes one terminal
+transaction/identity/counter fields and `v3_status_flags=0`. This zero is an
+empty-row sentinel, not a fresh EC status sample; any nonzero value rejects
+the trace, including FIRE_OUTPUT or POSE_EPOCH_MISMATCH. A normal v3 shutdown
+writes one terminal
 `status=SHUTDOWN_COMPLETE, v3_trace_complete=1` CSV row after draining the
 publisher. This must be the last row; a missing, malformed, or followed marker
 fails closed. The marker is a clean-exit assertion, not a cryptographic

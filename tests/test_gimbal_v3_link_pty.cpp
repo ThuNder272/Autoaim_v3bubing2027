@@ -375,6 +375,37 @@ TEST_F(GimbalV3LinkPtyTest, StoppingReaderFreezesAcceptedAndRejectedAuditCounter
   EXPECT_EQ(link_->latest_state_sample()->sequence, 10u);
 }
 
+TEST_F(GimbalV3LinkPtyTest, UnsafePresyncAndPostLockUnsyncedStatesRemainAuditable)
+{
+  sf2::protocol::GimbalState state;
+  state.pose_epoch = 7;
+  state.attitude_valid = true;
+  const auto base_ec = vision_now_us() + 1000u;
+  write_all(master_fd_, sf2::protocol::encode_state(state, 1, base_ec));
+  state.status_flags = 1u << 7;  // FIRE_OUTPUT before the first sync exchange.
+  write_all(master_fd_, sf2::protocol::encode_state(state, 2, base_ec + 10000u));
+  ASSERT_TRUE(wait_until([&] { return link_->counters().invalid_state_frames >= 2; }));
+  EXPECT_EQ(link_->counters().state_frames, 0u);
+  EXPECT_EQ(link_->counters().post_lock_unsynced_state_frames, 0u);
+  EXPECT_EQ(link_->counters().unsafe_rejected_state_frames, 1u);
+
+  ASSERT_TRUE(synchronize_link(master_fd_, *link_));
+  state.status_flags = 0;
+  write_all(master_fd_, sf2::protocol::encode_state(state, 3, base_ec + 20000u));
+  ASSERT_TRUE(wait_until([&] { return link_->counters().state_frames == 1; }));
+  ASSERT_TRUE(wait_until([&] { return !link_->clock_sync_valid(); }, 2300ms));
+
+  state.status_flags = 1u << 8;  // POSE_EPOCH_MISMATCH after sync expiry.
+  write_all(master_fd_, sf2::protocol::encode_state(state, 4, base_ec + 30000u));
+  ASSERT_TRUE(wait_until([&] {
+    return link_->counters().post_lock_unsynced_state_frames == 1;
+  }));
+  EXPECT_EQ(link_->counters().unsafe_rejected_state_frames, 2u);
+  EXPECT_EQ(link_->counters().state_frames, 1u);
+  ASSERT_TRUE(link_->latest_state_sample().has_value());
+  EXPECT_EQ(link_->latest_state_sample()->sequence, 3u);
+}
+
 TEST_F(GimbalV3LinkPtyTest, RejectsPoseLookupAfterStateHistoryExpires)
 {
   // Losing the state stream must invalidate pose lookup even when two old samples

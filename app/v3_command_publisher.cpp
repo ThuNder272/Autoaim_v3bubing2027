@@ -222,6 +222,10 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   record.link_duplicate_state_frames_total = link_counters.duplicate_state_frames;
   record.link_reordered_state_frames_total = link_counters.reordered_state_frames;
   record.link_decode_invalid_state_frames_total = link_counters.decode_invalid_state_frames;
+  record.link_post_lock_unsynced_state_frames_total =
+    link_counters.post_lock_unsynced_state_frames;
+  record.link_unsafe_rejected_state_frames_total =
+    link_counters.unsafe_rejected_state_frames;
   record.link_state_frames_total = link_counters.state_frames;
   record.link_telemetry_frames_total = link_counters.telemetry_frames;
   tracking::V3FireInput evidence;
@@ -339,6 +343,9 @@ void V3CommandPublisher::record_final_snapshot()
   record.link_duplicate_state_frames_total = counters.duplicate_state_frames;
   record.link_reordered_state_frames_total = counters.reordered_state_frames;
   record.link_decode_invalid_state_frames_total = counters.decode_invalid_state_frames;
+  record.link_post_lock_unsynced_state_frames_total =
+    counters.post_lock_unsynced_state_frames;
+  record.link_unsafe_rejected_state_frames_total = counters.unsafe_rejected_state_frames;
   record.link_state_frames_total = counters.state_frames;
   record.link_telemetry_frames_total = counters.telemetry_frames;
   store_record(record);
@@ -435,6 +442,10 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.v3_link_reordered_state_frames_total = record.link_reordered_state_frames_total;
   debug.v3_link_decode_invalid_state_frames_total =
     record.link_decode_invalid_state_frames_total;
+  debug.v3_link_post_lock_unsynced_state_frames_total =
+    record.link_post_lock_unsynced_state_frames_total;
+  debug.v3_link_unsafe_rejected_state_frames_total =
+    record.link_unsafe_rejected_state_frames_total;
   debug.v3_link_state_frames_total = record.link_state_frames_total;
   debug.v3_link_telemetry_frames_total = record.link_telemetry_frames_total;
   debug.uart_send_ms = record.send_ms;
@@ -475,6 +486,7 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_state_qy = invalid;
   debug.v3_state_qz = invalid;
   debug.v3_state_raw_q_norm = invalid;
+  debug.v3_status_flags = 0;
   debug.v3_telemetry_valid = false;
   debug.v3_telemetry_sequence = 0;
   debug.v3_telemetry_time_s = invalid;
@@ -485,6 +497,8 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_link_duplicate_state_frames_total = 0;
   debug.v3_link_reordered_state_frames_total = 0;
   debug.v3_link_decode_invalid_state_frames_total = 0;
+  debug.v3_link_post_lock_unsynced_state_frames_total = 0;
+  debug.v3_link_unsafe_rejected_state_frames_total = 0;
   debug.v3_link_state_frames_total = 0;
   debug.v3_link_telemetry_frames_total = 0;
   debug.v3_clock_sync_valid = false;

@@ -31,6 +31,7 @@ constexpr auto kStateFreshness = std::chrono::milliseconds(100);
 constexpr std::size_t kPendingSyncCapacity = 32;
 constexpr std::size_t kStateHistoryCapacity = 256;
 constexpr double kShadowQuaternionNormTolerance = 0.001;
+constexpr std::uint16_t kUnsafeStateStatusMask = (1u << 7) | (1u << 8);
 
 class ScopedFd
 {
@@ -379,7 +380,9 @@ void GimbalV3Link::process_state(
   if (!state) {
     gimbal_v3_state_t wire{};
     bool invalid_quaternion = false;
+    bool unsafe_status = false;
     if (gimbal_v3_decode_state(frame.bytes, frame.size, &wire)) {
+      unsafe_status = (wire.status_flags & kUnsafeStateStatusMask) != 0;
       const double squared_norm =
         static_cast<double>(wire.qw_q14) * wire.qw_q14 +
         static_cast<double>(wire.qx_q14) * wire.qx_q14 +
@@ -391,6 +394,9 @@ void GimbalV3Link::process_state(
     std::lock_guard<std::mutex> lock(counters_mutex_);
     ++counters_.invalid_state_frames;
     ++counters_.decode_invalid_state_frames;
+    if (unsafe_status) {
+      ++counters_.unsafe_rejected_state_frames;
+    }
     if (invalid_quaternion) {
       ++counters_.invalid_quaternion_frames;
     }
@@ -407,11 +413,17 @@ void GimbalV3Link::process_state(
     if (frame.sequence == *last_state_sequence_) {
       std::lock_guard<std::mutex> lock(counters_mutex_);
       ++counters_.duplicate_state_frames;
+      if ((state->status_flags & kUnsafeStateStatusMask) != 0) {
+        ++counters_.unsafe_rejected_state_frames;
+      }
       return;
     }
     if (!gimbal_v3_sequence_is_newer(frame.sequence, *last_state_sequence_)) {
       std::lock_guard<std::mutex> lock(counters_mutex_);
       ++counters_.reordered_state_frames;
+      if ((state->status_flags & kUnsafeStateStatusMask) != 0) {
+        ++counters_.unsafe_rejected_state_frames;
+      }
       return;
     }
   }
@@ -428,6 +440,12 @@ void GimbalV3Link::process_state(
   if (!mapped) {
     std::lock_guard<std::mutex> lock(counters_mutex_);
     ++counters_.invalid_state_frames;
+    if (last_state_sequence_) {
+      ++counters_.post_lock_unsynced_state_frames;
+    }
+    if ((state->status_flags & kUnsafeStateStatusMask) != 0) {
+      ++counters_.unsafe_rejected_state_frames;
+    }
     return;
   }
 

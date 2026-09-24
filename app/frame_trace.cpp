@@ -260,6 +260,8 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_link_duplicate_state_frames_total << ','
     << trace.v3_link_reordered_state_frames_total << ','
     << trace.v3_link_decode_invalid_state_frames_total << ','
+    << trace.v3_link_post_lock_unsynced_state_frames_total << ','
+    << trace.v3_link_unsafe_rejected_state_frames_total << ','
     << trace.v3_link_state_frames_total << ','
     << trace.v3_link_telemetry_frames_total << ','
     << trace.v3_clock_offset_us << ','
@@ -289,6 +291,10 @@ void FrameTraceWriter::write_completion_marker(
   marker.v3_link_reordered_state_frames_total = final_counters.reordered_state_frames;
   marker.v3_link_decode_invalid_state_frames_total =
     final_counters.decode_invalid_state_frames;
+  marker.v3_link_post_lock_unsynced_state_frames_total =
+    final_counters.post_lock_unsynced_state_frames;
+  marker.v3_link_unsafe_rejected_state_frames_total =
+    final_counters.unsafe_rejected_state_frames;
   marker.v3_link_state_frames_total = final_counters.state_frames;
   marker.v3_link_telemetry_frames_total = final_counters.telemetry_frames;
   write(marker);
@@ -352,6 +358,8 @@ void FrameTraceWriter::write_header()
     << "v3_link_crc_errors_total,v3_link_invalid_quaternion_frames_total,"
     << "v3_link_duplicate_state_frames_total,v3_link_reordered_state_frames_total,"
     << "v3_link_decode_invalid_state_frames_total,"
+    << "v3_link_post_lock_unsynced_state_frames_total,"
+    << "v3_link_unsafe_rejected_state_frames_total,"
     << "v3_link_state_frames_total,v3_link_telemetry_frames_total,"
     << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid,v3_trace_complete\n";
 }
@@ -521,6 +529,10 @@ FrameTrace FrameTrace::build(
     debug_state.v3_link_reordered_state_frames_total;
   trace.v3_link_decode_invalid_state_frames_total =
     debug_state.v3_link_decode_invalid_state_frames_total;
+  trace.v3_link_post_lock_unsynced_state_frames_total =
+    debug_state.v3_link_post_lock_unsynced_state_frames_total;
+  trace.v3_link_unsafe_rejected_state_frames_total =
+    debug_state.v3_link_unsafe_rejected_state_frames_total;
   trace.v3_link_state_frames_total = debug_state.v3_link_state_frames_total;
   trace.v3_link_telemetry_frames_total = debug_state.v3_link_telemetry_frames_total;
   trace.v3_clock_offset_us = debug_state.v3_clock_offset_us;

@@ -198,6 +198,8 @@ struct FrameTrace
   std::uint64_t v3_link_duplicate_state_frames_total = 0;
   std::uint64_t v3_link_reordered_state_frames_total = 0;
   std::uint64_t v3_link_decode_invalid_state_frames_total = 0;
+  std::uint64_t v3_link_post_lock_unsynced_state_frames_total = 0;
+  std::uint64_t v3_link_unsafe_rejected_state_frames_total = 0;
   std::uint64_t v3_link_state_frames_total = 0;
   std::uint64_t v3_link_telemetry_frames_total = 0;
   double v3_clock_offset_us = 0.0;

@@ -49,6 +49,8 @@ struct V3PublishRecord
   std::uint64_t link_duplicate_state_frames_total = 0;
   std::uint64_t link_reordered_state_frames_total = 0;
   std::uint64_t link_decode_invalid_state_frames_total = 0;
+  std::uint64_t link_post_lock_unsynced_state_frames_total = 0;
+  std::uint64_t link_unsafe_rejected_state_frames_total = 0;
   std::uint64_t link_state_frames_total = 0;
   std::uint64_t link_telemetry_frames_total = 0;
   double send_ms = 0.0;

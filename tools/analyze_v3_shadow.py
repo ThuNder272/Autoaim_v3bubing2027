@@ -57,6 +57,8 @@ REQUIRED_COLUMNS = {
     "v3_link_duplicate_state_frames_total",
     "v3_link_reordered_state_frames_total",
     "v3_link_decode_invalid_state_frames_total",
+    "v3_link_post_lock_unsynced_state_frames_total",
+    "v3_link_unsafe_rejected_state_frames_total",
     "v3_link_state_frames_total",
     "v3_link_telemetry_frames_total",
     "v3_clock_offset_us",
@@ -79,6 +81,8 @@ LINK_COUNTER_COLUMNS = (
     "v3_link_duplicate_state_frames_total",
     "v3_link_reordered_state_frames_total",
     "v3_link_decode_invalid_state_frames_total",
+    "v3_link_post_lock_unsynced_state_frames_total",
+    "v3_link_unsafe_rejected_state_frames_total",
     "v3_link_state_frames_total",
     "v3_link_telemetry_frames_total",
 )
@@ -228,6 +232,7 @@ def _analyze_trace(path: Path) -> dict:
                     or _bool(row, "v3_control_enable")
                     or _bool(row, "v3_fire_request")
                     or _bool(row, "v3_state_sample_valid")
+                    or _int(row, "v3_status_flags", maximum=65_535) != 0
                     or _int(row, "v3_state_sequence") != 0
                     or _int(row, "v3_state_pose_epoch") != 0
                     or _bool(row, "v3_telemetry_valid")
@@ -428,6 +433,8 @@ def _analyze_trace(path: Path) -> dict:
         "v3_link_duplicate_state_frames_total",
         "v3_link_reordered_state_frames_total",
         "v3_link_decode_invalid_state_frames_total",
+        "v3_link_post_lock_unsynced_state_frames_total",
+        "v3_link_unsafe_rejected_state_frames_total",
     ))
     rolling_telemetry_live = all(
         bisect.bisect_left(telemetry_times_ns, start + TELEMETRY_WINDOW_NS)
