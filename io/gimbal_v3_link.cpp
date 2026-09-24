@@ -122,12 +122,17 @@ GimbalV3Link::GimbalV3Link(const std::string & device, int baud)
 
 GimbalV3Link::~GimbalV3Link()
 {
+  stop_reader();
+  if (fd_ >= 0) {
+    ::close(fd_);
+  }
+}
+
+void GimbalV3Link::stop_reader()
+{
   stop_.store(true);
   if (reader_.joinable()) {
     reader_.join();
-  }
-  if (fd_ >= 0) {
-    ::close(fd_);
   }
 }
 
@@ -385,6 +390,7 @@ void GimbalV3Link::process_state(
     }
     std::lock_guard<std::mutex> lock(counters_mutex_);
     ++counters_.invalid_state_frames;
+    ++counters_.decode_invalid_state_frames;
     if (invalid_quaternion) {
       ++counters_.invalid_quaternion_frames;
     }

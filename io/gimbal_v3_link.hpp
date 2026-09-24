@@ -48,6 +48,7 @@ struct GimbalV3LinkCounters
   std::uint64_t duplicate_state_frames = 0;
   std::uint64_t reordered_state_frames = 0;
   std::uint64_t invalid_state_frames = 0;
+  std::uint64_t decode_invalid_state_frames = 0;
   std::uint64_t invalid_quaternion_frames = 0;
   std::uint64_t invalid_telemetry_frames = 0;
   std::uint64_t invalid_sync_responses = 0;
@@ -124,6 +125,8 @@ public:
   double clock_offset_us() const;
   double clock_rtt_us() const;
   GimbalV3LinkCounters counters() const;
+  // Join the receive thread before taking a final, immutable shadow audit snapshot.
+  void stop_reader();
 
 private:
   enum class WriteResult

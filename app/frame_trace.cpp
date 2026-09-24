@@ -9,6 +9,7 @@
 #include <sstream>
 
 #include "app/debug_frame_state.hpp"
+#include "io/gimbal_v3_link.hpp"
 #include "protocol/armor_packet.hpp"
 #include "tracking/auto_aim_bridge.hpp"
 #include "tasks/auto_aim/armor.hpp"
@@ -256,6 +257,9 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_rx_drop_count << ','
     << trace.v3_link_crc_errors_total << ','
     << trace.v3_link_invalid_quaternion_frames_total << ','
+    << trace.v3_link_duplicate_state_frames_total << ','
+    << trace.v3_link_reordered_state_frames_total << ','
+    << trace.v3_link_decode_invalid_state_frames_total << ','
     << trace.v3_link_state_frames_total << ','
     << trace.v3_link_telemetry_frames_total << ','
     << trace.v3_clock_offset_us << ','
@@ -271,7 +275,7 @@ void FrameTraceWriter::write(const FrameTrace & trace)
 }
 
 void FrameTraceWriter::write_completion_marker(
-  std::uint64_t final_state_frames, std::uint64_t final_telemetry_frames)
+  const io::GimbalV3LinkCounters & final_counters)
 {
   if (!enabled()) {
     return;
@@ -279,8 +283,14 @@ void FrameTraceWriter::write_completion_marker(
   FrameTrace marker;
   marker.status = "SHUTDOWN_COMPLETE";
   marker.v3_trace_complete = true;
-  marker.v3_link_state_frames_total = final_state_frames;
-  marker.v3_link_telemetry_frames_total = final_telemetry_frames;
+  marker.v3_link_crc_errors_total = final_counters.parser_crc_errors;
+  marker.v3_link_invalid_quaternion_frames_total = final_counters.invalid_quaternion_frames;
+  marker.v3_link_duplicate_state_frames_total = final_counters.duplicate_state_frames;
+  marker.v3_link_reordered_state_frames_total = final_counters.reordered_state_frames;
+  marker.v3_link_decode_invalid_state_frames_total =
+    final_counters.decode_invalid_state_frames;
+  marker.v3_link_state_frames_total = final_counters.state_frames;
+  marker.v3_link_telemetry_frames_total = final_counters.telemetry_frames;
   write(marker);
   flush();
 }
@@ -340,6 +350,8 @@ void FrameTraceWriter::write_header()
     << "v3_telemetry_valid,v3_telemetry_sequence,v3_telemetry_time_s,"
     << "v3_rx_crc_error_count,v3_rx_drop_count,"
     << "v3_link_crc_errors_total,v3_link_invalid_quaternion_frames_total,"
+    << "v3_link_duplicate_state_frames_total,v3_link_reordered_state_frames_total,"
+    << "v3_link_decode_invalid_state_frames_total,"
     << "v3_link_state_frames_total,v3_link_telemetry_frames_total,"
     << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid,v3_trace_complete\n";
 }
@@ -503,6 +515,12 @@ FrameTrace FrameTrace::build(
   trace.v3_link_crc_errors_total = debug_state.v3_link_crc_errors_total;
   trace.v3_link_invalid_quaternion_frames_total =
     debug_state.v3_link_invalid_quaternion_frames_total;
+  trace.v3_link_duplicate_state_frames_total =
+    debug_state.v3_link_duplicate_state_frames_total;
+  trace.v3_link_reordered_state_frames_total =
+    debug_state.v3_link_reordered_state_frames_total;
+  trace.v3_link_decode_invalid_state_frames_total =
+    debug_state.v3_link_decode_invalid_state_frames_total;
   trace.v3_link_state_frames_total = debug_state.v3_link_state_frames_total;
   trace.v3_link_telemetry_frames_total = debug_state.v3_link_telemetry_frames_total;
   trace.v3_clock_offset_us = debug_state.v3_clock_offset_us;

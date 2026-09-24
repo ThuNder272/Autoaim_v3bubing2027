@@ -307,19 +307,27 @@ TEST_F(GimbalV3LinkPtyTest, RejectsDuplicateReorderedAndCrossEpochStateHistoryAc
   next.yaw_rad = 0.2;
   sf2::protocol::GimbalState duplicate = next;
   duplicate.yaw_rad = 1.2;
+  duplicate.status_flags = 1u << 7;  // FIRE_OUTPUT must remain auditable when rejected.
+  sf2::protocol::GimbalState reordered = first;
+  reordered.status_flags = 1u << 8;  // POSE_EPOCH_MISMATCH.
+  sf2::protocol::GimbalState invalid = next;
+  invalid.attitude_valid = false;
   const auto base_ec = vision_now_us() + 1000u;
   const auto first_bytes = sf2::protocol::encode_state(first, 0xFFFFu, base_ec);
   const auto next_bytes = sf2::protocol::encode_state(next, 0u, base_ec + 200u);
   const auto duplicate_bytes = sf2::protocol::encode_state(duplicate, 0u, base_ec + 400u);
-  const auto reordered_bytes = sf2::protocol::encode_state(first, 0xFFFEu, base_ec + 600u);
+  const auto reordered_bytes = sf2::protocol::encode_state(reordered, 0xFFFEu, base_ec + 600u);
+  const auto invalid_bytes = sf2::protocol::encode_state(invalid, 1u, base_ec + 800u);
   ASSERT_FALSE(first_bytes.empty());
   ASSERT_FALSE(next_bytes.empty());
   ASSERT_FALSE(duplicate_bytes.empty());
   ASSERT_FALSE(reordered_bytes.empty());
+  ASSERT_FALSE(invalid_bytes.empty());
   write_all(master_fd_, first_bytes);
   write_all(master_fd_, next_bytes);
   write_all(master_fd_, duplicate_bytes);
   write_all(master_fd_, reordered_bytes);
+  write_all(master_fd_, invalid_bytes);
 
   ASSERT_TRUE(wait_until([&] { return link_->latest_state().has_value(); }));
   EXPECT_TRUE(link_->state_fresh());
@@ -329,10 +337,42 @@ TEST_F(GimbalV3LinkPtyTest, RejectsDuplicateReorderedAndCrossEpochStateHistoryAc
   EXPECT_NEAR(link_->latest_state()->yaw_rad, 0.2, 1e-6);
   ASSERT_TRUE(wait_until([&] {
     const auto counters = link_->counters();
-    return counters.duplicate_state_frames == 1 && counters.reordered_state_frames == 1;
+    return counters.duplicate_state_frames == 1 && counters.reordered_state_frames == 1 &&
+           counters.decode_invalid_state_frames == 1;
   }));
+  EXPECT_EQ(link_->counters().state_frames, 2u);
   std::this_thread::sleep_for(120ms);
   EXPECT_FALSE(link_->state_fresh());
+}
+
+TEST_F(GimbalV3LinkPtyTest, StoppingReaderFreezesAcceptedAndRejectedAuditCounters)
+{
+  const auto request_frame = read_frame(master_fd_);
+  ASSERT_TRUE(request_frame.has_value());
+  const auto request = sf2::protocol::decode_sync_request(
+    std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+  ASSERT_TRUE(request.has_value());
+  const sf2::protocol::SyncResponse response{
+    request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+    vision_now_us() + 1000u};
+  write_all(master_fd_, sf2::protocol::encode_sync_response(response, 1, response.t3_ec_send_us));
+  ASSERT_TRUE(wait_until([&] { return link_->clock_sync_valid(); }));
+
+  sf2::protocol::GimbalState state;
+  state.pose_epoch = 7;
+  state.attitude_valid = true;
+  const auto base_ec = vision_now_us() + 1000u;
+  write_all(master_fd_, sf2::protocol::encode_state(state, 10, base_ec));
+  ASSERT_TRUE(wait_until([&] { return link_->counters().state_frames == 1; }));
+  link_->stop_reader();
+  const auto frozen = link_->counters();
+  state.status_flags = 1u << 7;
+  write_all(master_fd_, sf2::protocol::encode_state(state, 10, base_ec + 1000u));
+  write_all(master_fd_, sf2::protocol::encode_state(state, 11, base_ec + 2000u));
+  EXPECT_EQ(link_->counters().state_frames, frozen.state_frames);
+  EXPECT_EQ(link_->counters().duplicate_state_frames, frozen.duplicate_state_frames);
+  ASSERT_TRUE(link_->latest_state_sample().has_value());
+  EXPECT_EQ(link_->latest_state_sample()->sequence, 10u);
 }
 
 TEST_F(GimbalV3LinkPtyTest, RejectsPoseLookupAfterStateHistoryExpires)

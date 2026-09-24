@@ -1090,6 +1090,84 @@ TEST(V3RuntimePolicy, StopDrainsTailRecordsExactlyOnce)
   std::filesystem::remove(path);
 }
 
+TEST(V3RuntimePolicy, FrozenReaderFinalAuditRecordsLateStateWithoutTransmitting)
+{
+  const auto path = write_fire_config();
+  int master_fd = -1;
+  int slave_fd = -1;
+  char slave_name[128]{};
+  ASSERT_EQ(::openpty(&master_fd, &slave_fd, slave_name, nullptr, nullptr), 0);
+  {
+    sf2::io::GimbalV3Link link(slave_name, 115200);
+    const auto request_frame = read_frame(master_fd);
+    ASSERT_TRUE(request_frame.has_value());
+    const auto request = sf2::protocol::decode_sync_request(
+      std::span<const std::uint8_t>(request_frame->bytes, request_frame->size));
+    ASSERT_TRUE(request.has_value());
+    const sf2::protocol::SyncResponse response{
+      request->sync_id, request->t1_vision_us, request->t1_vision_us + 1000u,
+      vision_now_us() + 1000u};
+    write_all(master_fd, sf2::protocol::encode_sync_response(response, 1, response.t3_ec_send_us));
+    ASSERT_TRUE(link.clock_sync_valid() || [&] {
+      for (int index = 0; index < 100 && !link.clock_sync_valid(); ++index) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      return link.clock_sync_valid();
+    }());
+
+    sf2::tracking::FireController controller(path);
+    sf2::app::V3CommandPublisher publisher(
+      link, controller, false, std::chrono::milliseconds(10), false);
+    auto state = tracking_state();
+    const auto base_ec = vision_now_us() + 1000u;
+    write_all(master_fd, sf2::protocol::encode_state(state, 10, base_ec));
+    for (int index = 0; index < 100 && link.counters().state_frames < 1; ++index) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(link.counters().state_frames, 1u);
+    publisher.publish_once();
+    state.yaw_rad = 1.3;
+    write_all(master_fd, sf2::protocol::encode_state(state, 11, base_ec + 10000u));
+    for (int index = 0; index < 100 && link.counters().state_frames < 2; ++index) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(link.counters().state_frames, 2u);
+    auto rejected = state;
+    rejected.status_flags = 1u << 7;  // rejected duplicate carrying FIRE_OUTPUT
+    write_all(master_fd, sf2::protocol::encode_state(rejected, 11, base_ec + 11000u));
+    rejected.status_flags = 1u << 8;  // rejected reorder carrying epoch mismatch
+    write_all(master_fd, sf2::protocol::encode_state(rejected, 10, base_ec + 12000u));
+    rejected.attitude_valid = false;
+    write_all(master_fd, sf2::protocol::encode_state(rejected, 12, base_ec + 13000u));
+    for (int index = 0; index < 100; ++index) {
+      const auto counters = link.counters();
+      if (counters.duplicate_state_frames == 1 && counters.reordered_state_frames == 1 &&
+          counters.decode_invalid_state_frames == 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(link.counters().duplicate_state_frames, 1u);
+    ASSERT_EQ(link.counters().reordered_state_frames, 1u);
+    ASSERT_EQ(link.counters().decode_invalid_state_frames, 1u);
+    publisher.stop();
+    link.stop_reader();
+    const auto tx_before_final_audit = link.counters().reference_frames;
+    const auto tail = publisher.stop_and_drain_records();
+    ASSERT_EQ(tail.size(), 2u);
+    ASSERT_TRUE(tail.back().state_sample.has_value());
+    EXPECT_EQ(tail.back().state_sample->sequence, 11u);
+    EXPECT_EQ(tail.back().link_state_frames_total, 2u);
+    EXPECT_EQ(tail.back().link_duplicate_state_frames_total, 1u);
+    EXPECT_EQ(tail.back().link_reordered_state_frames_total, 1u);
+    EXPECT_EQ(tail.back().link_decode_invalid_state_frames_total, 1u);
+    EXPECT_FALSE(tail.back().reference_sent);
+    EXPECT_EQ(link.counters().reference_frames, tx_before_final_audit);
+    EXPECT_TRUE(publisher.stop_and_drain_records().empty());
+  }
+  ::close(master_fd);
+  ::close(slave_fd);
+  std::filesystem::remove(path);
+}
+
 TEST(V3RuntimePolicy, PublisherRefreshesHoldFromLatestFreshState)
 {
   const auto path = write_fire_config();
@@ -1472,13 +1550,22 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_telemetry_time_s = 124.0;
     trace.v3_link_crc_errors_total = 13;
     trace.v3_link_invalid_quaternion_frames_total = 14;
+    trace.v3_link_duplicate_state_frames_total = 15;
+    trace.v3_link_reordered_state_frames_total = 16;
+    trace.v3_link_decode_invalid_state_frames_total = 17;
     trace.v3_link_state_frames_total = 1;
     trace.v3_link_telemetry_frames_total = 1;
     trace.v3_clock_offset_us = 1000.0;
     trace.v3_clock_rtt_us = 300.0;
     trace.v3_clock_sync_valid = true;
     writer.write(trace);
-    writer.write_completion_marker(1, 1);
+    sf2::io::GimbalV3LinkCounters final_counters;
+    final_counters.state_frames = 1;
+    final_counters.telemetry_frames = 1;
+    final_counters.duplicate_state_frames = 15;
+    final_counters.reordered_state_frames = 16;
+    final_counters.decode_invalid_state_frames = 17;
+    writer.write_completion_marker(final_counters);
     writer.flush();
   }
 
@@ -1506,6 +1593,8 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     "v3_telemetry_valid", "v3_telemetry_sequence", "v3_telemetry_time_s",
     "v3_rx_crc_error_count", "v3_rx_drop_count",
     "v3_link_crc_errors_total", "v3_link_invalid_quaternion_frames_total",
+    "v3_link_duplicate_state_frames_total", "v3_link_reordered_state_frames_total",
+    "v3_link_decode_invalid_state_frames_total",
     "v3_link_state_frames_total", "v3_link_telemetry_frames_total",
     "v3_clock_offset_us", "v3_clock_rtt_us", "v3_clock_sync_valid",
     "v3_trace_complete"};
@@ -1544,6 +1633,9 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   EXPECT_EQ(value_for("v3_trace_complete"), "0");
   EXPECT_EQ(value_for("v3_link_crc_errors_total"), "13");
   EXPECT_EQ(value_for("v3_link_invalid_quaternion_frames_total"), "14");
+  EXPECT_EQ(value_for("v3_link_duplicate_state_frames_total"), "15");
+  EXPECT_EQ(value_for("v3_link_reordered_state_frames_total"), "16");
+  EXPECT_EQ(value_for("v3_link_decode_invalid_state_frames_total"), "17");
   EXPECT_EQ(value_for("v3_link_state_frames_total"), "1");
   EXPECT_EQ(value_for("v3_link_telemetry_frames_total"), "1");
   EXPECT_EQ(value_for("v3_clock_sync_valid"), "1");
@@ -1558,6 +1650,9 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   EXPECT_EQ(marker_value_for("v3_event_new"), "0");
   EXPECT_EQ(marker_value_for("v3_link_state_frames_total"), "1");
   EXPECT_EQ(marker_value_for("v3_link_telemetry_frames_total"), "1");
+  EXPECT_EQ(marker_value_for("v3_link_duplicate_state_frames_total"), "15");
+  EXPECT_EQ(marker_value_for("v3_link_reordered_state_frames_total"), "16");
+  EXPECT_EQ(marker_value_for("v3_link_decode_invalid_state_frames_total"), "17");
   std::filesystem::remove(config_path);
   std::filesystem::remove(trace_path);
 }

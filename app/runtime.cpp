@@ -598,6 +598,11 @@ int Runtime::run()
   }
 
   if (v3_publisher_) {
+    // Stop TX first, then freeze RX. The no-TX final audit record observes
+    // packets that arrived during publisher shutdown, and the marker reads
+    // the same immutable receive counters.
+    v3_publisher_->stop();
+    gimbal_v3_->stop_reader();
     const auto tail_records = v3_publisher_->stop_and_drain_records();
     if (trace_writer_.enabled()) {
       const cv::Size no_frame;
@@ -618,8 +623,7 @@ int Runtime::run()
   }
   if (v3_publisher_ && trace_writer_.enabled()) {
     const auto final_counters = gimbal_v3_->counters();
-    trace_writer_.write_completion_marker(
-      final_counters.state_frames, final_counters.telemetry_frames);
+    trace_writer_.write_completion_marker(final_counters);
   }
   trace_writer_.flush();
   session_recorder_.flush();

@@ -13,15 +13,26 @@ authorizing motor or fire output. It does **not** authorize Task 16 or setting
   Identical repeats are deduplicated; changed duplicates, any unexplained
   sequence gap or reorder, and non-increasing receive timestamps reject the
   file. A skipped state could have carried FIRE_OUTPUT or epoch mismatch.
+  The link also traces cumulative duplicate, reordered, and decoder-invalid
+  state counts, including rejected wire frames that never enter pose history.
+  Any nonzero count fails the gate, even if accepted sequences are contiguous.
 - Telemetry samples carry their own 16-bit sequence and host receive time.
   Identical repeats are deduplicated; changed repeats, sequence gaps or
   reorders reject the file. Distinct telemetry must average 18–22 Hz over
   the state span, have no gap of 150 ms or more, and reach both ends of the
   state span within 150 ms. Counter deltas use distinct packets only.
+  Every 10-second window advanced at 1-second steps must also contain at least
+  180 distinct telemetry packets; a prolonged low-rate stretch cannot be
+  compensated by a later burst. This is a packet-count window, not a
+  millisecond-exact interpacket scheduling requirement.
 - The clean-shutdown row carries final link receive counts. The analyzer
   requires every accepted state and telemetry packet since link startup to
   appear as a distinct trace sample; a packet hidden before the first visible
   sequence or after the last publisher event fails the count audit.
+  At shutdown the runtime stops publisher TX, joins the receive thread, then
+  writes one no-transmit final audit transaction from the frozen latest state,
+  telemetry, and counters before the terminal marker. The final transaction
+  may report a canceled send; it must not send a new reference.
 - Transaction sequences must start at 1 and remain contiguous, and the
   publisher's dropped-event count must stay zero. An incomplete event stream
   cannot certify a soak even if the visible state samples look continuous.
@@ -59,10 +70,13 @@ quaternions, post-warm-up jitter strictly below 1 ms, zero unsafe shadow
 outputs, one epoch throughout, and at least one successfully sent reference.
 Missing columns/values, empty input, malformed numbers, NaN/Inf, or ambiguous
 ordering fail closed. Every CSV row must have the full header width, including
-non-event rows. A normal v3 shutdown writes one terminal
+non-event rows; ordinary non-event rows must carry the expected empty v3
+transaction/identity/counter fields. A normal v3 shutdown writes one terminal
 `status=SHUTDOWN_COMPLETE, v3_trace_complete=1` CSV row after draining the
 publisher. This must be the last row; a missing, malformed, or followed marker
-fails closed. Do not manually append a marker to an interrupted capture.
+fails closed. The marker is a clean-exit assertion, not a cryptographic
+authenticator: cross-check the CSV against raw UART, hashes, and signed
+operator log. Do not manually append a marker to an interrupted capture.
 
 ## 1. Software preflight
 

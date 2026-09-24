@@ -17,6 +17,7 @@
 
 namespace sf2
 {
+namespace io {struct GimbalV3LinkCounters;}
 namespace app
 {
 
@@ -194,6 +195,9 @@ struct FrameTrace
   std::uint16_t v3_rx_drop_count = 0;
   std::uint64_t v3_link_crc_errors_total = 0;
   std::uint64_t v3_link_invalid_quaternion_frames_total = 0;
+  std::uint64_t v3_link_duplicate_state_frames_total = 0;
+  std::uint64_t v3_link_reordered_state_frames_total = 0;
+  std::uint64_t v3_link_decode_invalid_state_frames_total = 0;
   std::uint64_t v3_link_state_frames_total = 0;
   std::uint64_t v3_link_telemetry_frames_total = 0;
   double v3_clock_offset_us = 0.0;
@@ -222,8 +226,7 @@ public:
   bool enabled() const;
   const std::string & output_path() const;
   void write(const FrameTrace & trace);
-  void write_completion_marker(
-    std::uint64_t final_state_frames, std::uint64_t final_telemetry_frames);
+  void write_completion_marker(const io::GimbalV3LinkCounters & final_counters);
   void flush();
 
 private:

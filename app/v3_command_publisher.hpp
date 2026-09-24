@@ -46,6 +46,9 @@ struct V3PublishRecord
   bool clock_sync_valid = false;
   std::uint64_t link_crc_errors_total = 0;
   std::uint64_t link_invalid_quaternion_frames_total = 0;
+  std::uint64_t link_duplicate_state_frames_total = 0;
+  std::uint64_t link_reordered_state_frames_total = 0;
+  std::uint64_t link_decode_invalid_state_frames_total = 0;
   std::uint64_t link_state_frames_total = 0;
   std::uint64_t link_telemetry_frames_total = 0;
   double send_ms = 0.0;
@@ -113,6 +116,7 @@ private:
   std::uint64_t next_transaction_sequence_ = 1;
   std::uint64_t dropped_record_count_ = 0;
   bool fire_request_next_ = false;
+  bool final_snapshot_recorded_ = false;
 
   static std::uint32_t vision_now_us();
   V3PublishRecord publish_once_impl(bool enforce_rate_limit);
@@ -120,6 +124,7 @@ private:
     const std::optional<io::GimbalV3StateSample> & state) const;
   void invalidate_fire_readiness();
   void store_record(V3PublishRecord & record);
+  void record_final_snapshot();
   void run();
 };
 

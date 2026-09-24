@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import math
@@ -31,6 +32,7 @@ REQUIRED_COLUMNS = {
     "v3_event_new",
     "v3_transaction_sequence",
     "v3_dropped_events_total",
+    "v3_send_status",
     "v3_reference_sent",
     "v3_control_enable",
     "v3_fire_request",
@@ -52,6 +54,9 @@ REQUIRED_COLUMNS = {
     "v3_rx_drop_count",
     "v3_link_crc_errors_total",
     "v3_link_invalid_quaternion_frames_total",
+    "v3_link_duplicate_state_frames_total",
+    "v3_link_reordered_state_frames_total",
+    "v3_link_decode_invalid_state_frames_total",
     "v3_link_state_frames_total",
     "v3_link_telemetry_frames_total",
     "v3_clock_offset_us",
@@ -65,6 +70,18 @@ QUATERNION_NORM_TOLERANCE = 1e-3
 FIRE_OUTPUT_FLAG = 1 << 7
 POSE_EPOCH_MISMATCH_FLAG = 1 << 8
 COUNTER_MODULUS = 1 << 16
+TELEMETRY_WINDOW_NS = 10 * NANOSECONDS_PER_SECOND
+TELEMETRY_WINDOW_STEP_NS = NANOSECONDS_PER_SECOND
+TELEMETRY_MIN_PER_WINDOW = 180
+LINK_COUNTER_COLUMNS = (
+    "v3_link_crc_errors_total",
+    "v3_link_invalid_quaternion_frames_total",
+    "v3_link_duplicate_state_frames_total",
+    "v3_link_reordered_state_frames_total",
+    "v3_link_decode_invalid_state_frames_total",
+    "v3_link_state_frames_total",
+    "v3_link_telemetry_frames_total",
+)
 
 
 class AnalysisError(ValueError):
@@ -192,10 +209,7 @@ def _analyze_trace(path: Path) -> dict:
     last_telemetry_identity: tuple | None = None
     completion_seen = False
     last_transaction_sequence = 0
-    last_link_crc_errors = 0
-    last_link_invalid_quaternions = 0
-    last_link_state_frames = 0
-    last_link_telemetry_frames = 0
+    last_link_counters = {key: 0 for key in LINK_COUNTER_COLUMNS}
     final_state_frames: int | None = None
     final_telemetry_frames: int | None = None
 
@@ -205,60 +219,68 @@ def _analyze_trace(path: Path) -> dict:
         if completion_seen:
             raise AnalysisError("rows follow the clean-shutdown marker")
         event_new = _bool(row, "v3_event_new")
-        if _bool(row, "v3_trace_complete"):
+        complete = _bool(row, "v3_trace_complete")
+        if not event_new:
+            if (_int(row, "v3_transaction_sequence") != 0
+                    or _int(row, "v3_dropped_events_total") != 0
+                    or _int(row, "v3_send_status", minimum=-1) != -1
+                    or _bool(row, "v3_reference_sent")
+                    or _bool(row, "v3_control_enable")
+                    or _bool(row, "v3_fire_request")
+                    or _bool(row, "v3_state_sample_valid")
+                    or _int(row, "v3_state_sequence") != 0
+                    or _int(row, "v3_state_pose_epoch") != 0
+                    or _bool(row, "v3_telemetry_valid")
+                    or _int(row, "v3_telemetry_sequence") != 0
+                    or _int(row, "v3_rx_crc_error_count") != 0
+                    or _int(row, "v3_rx_drop_count") != 0
+                    or _bool(row, "v3_clock_sync_valid")):
+                raise AnalysisError("non-event row contains v3 transaction data")
+            if not complete and any(_int(row, key) != 0 for key in LINK_COUNTER_COLUMNS):
+                raise AnalysisError("ordinary row contains v3 link counters")
+        if complete:
             if event_new:
                 raise AnalysisError("completion marker is a transaction event")
-            if (_text(row, "status") != "SHUTDOWN_COMPLETE"
-                    or _int(row, "v3_transaction_sequence") != 0
-                    or _bool(row, "v3_reference_sent")
-                    or _bool(row, "v3_state_sample_valid")
-                    or _bool(row, "v3_telemetry_valid")):
+            if _text(row, "status") != "SHUTDOWN_COMPLETE":
                 raise AnalysisError("invalid clean-shutdown marker")
-            final_state_frames = _int(row, "v3_link_state_frames_total")
-            final_telemetry_frames = _int(row, "v3_link_telemetry_frames_total")
-            if (final_state_frames < last_link_state_frames
-                    or final_telemetry_frames < last_link_telemetry_frames):
+            marker_counters = {key: _int(row, key) for key in LINK_COUNTER_COLUMNS}
+            if any(marker_counters[key] < last_link_counters[key] for key in LINK_COUNTER_COLUMNS):
                 raise AnalysisError("completion counters moved backwards")
+            last_link_counters = marker_counters
+            final_state_frames = marker_counters["v3_link_state_frames_total"]
+            final_telemetry_frames = marker_counters["v3_link_telemetry_frames_total"]
             completion_seen = True
             continue
         if not event_new:
+            if _text(row, "status") == "SHUTDOWN_COMPLETE":
+                raise AnalysisError("shutdown status without completion marker")
             continue
+        if _text(row, "status") == "SHUTDOWN_COMPLETE":
+            raise AnalysisError("transaction has shutdown completion status")
         transaction_sequence = _int(row, "v3_transaction_sequence", minimum=1)
         if transaction_sequence != last_transaction_sequence + 1:
             raise AnalysisError("missing or reordered v3 transaction event")
         last_transaction_sequence = transaction_sequence
         if _int(row, "v3_dropped_events_total") != 0:
             raise AnalysisError("v3 publisher dropped transaction events")
-        link_crc_errors = _int(row, "v3_link_crc_errors_total")
-        link_invalid_quaternions = _int(
-            row, "v3_link_invalid_quaternion_frames_total"
-        )
-        link_state_frames = _int(row, "v3_link_state_frames_total")
-        link_telemetry_frames = _int(row, "v3_link_telemetry_frames_total")
-        if (link_crc_errors < last_link_crc_errors
-                or link_invalid_quaternions < last_link_invalid_quaternions
-                or link_state_frames < last_link_state_frames
-                or link_telemetry_frames < last_link_telemetry_frames):
+        link_counters = {key: _int(row, key) for key in LINK_COUNTER_COLUMNS}
+        if any(link_counters[key] < last_link_counters[key] for key in LINK_COUNTER_COLUMNS):
             raise AnalysisError("v3 link counter moved backwards")
-        last_link_crc_errors = link_crc_errors
-        last_link_invalid_quaternions = link_invalid_quaternions
-        last_link_state_frames = link_state_frames
-        last_link_telemetry_frames = link_telemetry_frames
+        last_link_counters = link_counters
         event_count += 1
+        send_status = _int(row, "v3_send_status", maximum=3)
         reference_sent = _bool(row, "v3_reference_sent")
+        if reference_sent != (send_status == 0):
+            raise AnalysisError("v3 send status contradicts reference_sent")
         state_valid = _bool(row, "v3_state_sample_valid")
         telemetry_valid = _bool(row, "v3_telemetry_valid")
-        unsafe_output = False
+        unsafe_output = _bool(row, "v3_control_enable") or _bool(row, "v3_fire_request")
 
         reference_epoch: int | None = None
         if reference_sent:
             sent_reference_count += 1
             reference_epoch = _int(row, "v3_pose_epoch", maximum=65_535)
             reference_epochs.add(reference_epoch)
-            control_enable = _bool(row, "v3_control_enable")
-            fire_request = _bool(row, "v3_fire_request")
-            if control_enable or fire_request:
-                unsafe_output = True
 
         state_is_new = False
         if state_valid:
@@ -386,7 +408,7 @@ def _analyze_trace(path: Path) -> dict:
     )
     max_gap_ns = max(gaps_ns)
     max_state_gap_ms = max_gap_ns / 1_000_000.0
-    crc_error_delta = last_link_crc_errors + sum(
+    crc_error_delta = last_link_counters["v3_link_crc_errors_total"] + sum(
         _counter_delta(previous[0], current[0])
         for previous, current in zip(telemetry_samples, telemetry_samples[1:])
     )
@@ -399,13 +421,29 @@ def _analyze_trace(path: Path) -> dict:
     ) / 1000.0
     mixed_epoch = len(state_epochs) != 1 or len(reference_epochs) != 1
     quaternion_invalid_count = max(
-        quaternion_invalid_count, last_link_invalid_quaternions
+        quaternion_invalid_count,
+        last_link_counters["v3_link_invalid_quaternion_frames_total"],
+    )
+    rejected_state_count = sum(last_link_counters[key] for key in (
+        "v3_link_duplicate_state_frames_total",
+        "v3_link_reordered_state_frames_total",
+        "v3_link_decode_invalid_state_frames_total",
+    ))
+    rolling_telemetry_live = all(
+        bisect.bisect_left(telemetry_times_ns, start + TELEMETRY_WINDOW_NS)
+        - bisect.bisect_left(telemetry_times_ns, start) >= TELEMETRY_MIN_PER_WINDOW
+        for start in range(
+            state_times_ns[0], state_times_ns[-1] - TELEMETRY_WINDOW_NS + 1,
+            TELEMETRY_WINDOW_STEP_NS,
+        )
     )
 
     passed = (
         duration_s >= 600.0
         and 95.0 <= state_rate_hz <= 105.0
         and telemetry_live
+        and rolling_telemetry_live
+        and rejected_state_count == 0
         and max_gap_ns < 30_000_000
         and crc_error_delta == 0
         and epoch_mismatch_count == 0

@@ -219,6 +219,9 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   record.link_crc_errors_total = link_counters.parser_crc_errors;
   record.link_invalid_quaternion_frames_total =
     link_counters.invalid_quaternion_frames;
+  record.link_duplicate_state_frames_total = link_counters.duplicate_state_frames;
+  record.link_reordered_state_frames_total = link_counters.reordered_state_frames;
+  record.link_decode_invalid_state_frames_total = link_counters.decode_invalid_state_frames;
   record.link_state_frames_total = link_counters.state_frames;
   record.link_telemetry_frames_total = link_counters.telemetry_frames;
   tracking::V3FireInput evidence;
@@ -309,7 +312,36 @@ std::vector<V3PublishRecord> V3CommandPublisher::drain_records()
 std::vector<V3PublishRecord> V3CommandPublisher::stop_and_drain_records()
 {
   stop();
+  if (!final_snapshot_recorded_) {
+    record_final_snapshot();
+    final_snapshot_recorded_ = true;
+  }
   return drain_records();
+}
+
+void V3CommandPublisher::record_final_snapshot()
+{
+  std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+  V3PublishRecord record;
+  record.transaction_sequence = next_transaction_sequence_++;
+  record.send_status = io::GimbalV3SendStatus::canceled;
+  record.state_sample = link_.latest_state_sample();
+  record.telemetry_sample = link_.latest_telemetry_sample();
+  if (record.telemetry_sample) {
+    record.telemetry = record.telemetry_sample->telemetry;
+  }
+  record.clock_offset_us = link_.clock_offset_us();
+  record.clock_rtt_us = link_.clock_rtt_us();
+  record.clock_sync_valid = link_.clock_sync_valid();
+  const auto counters = link_.counters();
+  record.link_crc_errors_total = counters.parser_crc_errors;
+  record.link_invalid_quaternion_frames_total = counters.invalid_quaternion_frames;
+  record.link_duplicate_state_frames_total = counters.duplicate_state_frames;
+  record.link_reordered_state_frames_total = counters.reordered_state_frames;
+  record.link_decode_invalid_state_frames_total = counters.decode_invalid_state_frames;
+  record.link_state_frames_total = counters.state_frames;
+  record.link_telemetry_frames_total = counters.telemetry_frames;
+  store_record(record);
 }
 
 std::uint64_t V3CommandPublisher::dropped_record_count() const
@@ -399,6 +431,10 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.v3_link_crc_errors_total = record.link_crc_errors_total;
   debug.v3_link_invalid_quaternion_frames_total =
     record.link_invalid_quaternion_frames_total;
+  debug.v3_link_duplicate_state_frames_total = record.link_duplicate_state_frames_total;
+  debug.v3_link_reordered_state_frames_total = record.link_reordered_state_frames_total;
+  debug.v3_link_decode_invalid_state_frames_total =
+    record.link_decode_invalid_state_frames_total;
   debug.v3_link_state_frames_total = record.link_state_frames_total;
   debug.v3_link_telemetry_frames_total = record.link_telemetry_frames_total;
   debug.uart_send_ms = record.send_ms;
@@ -446,6 +482,9 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_rx_drop_count = 0;
   debug.v3_link_crc_errors_total = 0;
   debug.v3_link_invalid_quaternion_frames_total = 0;
+  debug.v3_link_duplicate_state_frames_total = 0;
+  debug.v3_link_reordered_state_frames_total = 0;
+  debug.v3_link_decode_invalid_state_frames_total = 0;
   debug.v3_link_state_frames_total = 0;
   debug.v3_link_telemetry_frames_total = 0;
   debug.v3_clock_sync_valid = false;

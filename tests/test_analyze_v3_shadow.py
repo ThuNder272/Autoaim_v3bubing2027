@@ -15,6 +15,7 @@ FIELDNAMES = [
     "v3_event_new",
     "v3_transaction_sequence",
     "v3_dropped_events_total",
+    "v3_send_status",
     "v3_reference_sent",
     "v3_control_enable",
     "v3_fire_request",
@@ -36,6 +37,9 @@ FIELDNAMES = [
     "v3_rx_drop_count",
     "v3_link_crc_errors_total",
     "v3_link_invalid_quaternion_frames_total",
+    "v3_link_duplicate_state_frames_total",
+    "v3_link_reordered_state_frames_total",
+    "v3_link_decode_invalid_state_frames_total",
     "v3_link_state_frames_total",
     "v3_link_telemetry_frames_total",
     "v3_clock_offset_us",
@@ -63,6 +67,7 @@ def write_trace(
                 "v3_event_new": 1,
                 "v3_transaction_sequence": index + 1,
                 "v3_dropped_events_total": 0,
+                "v3_send_status": 0,
                 "v3_reference_sent": 1,
                 "v3_control_enable": 0,
                 "v3_fire_request": 0,
@@ -84,6 +89,9 @@ def write_trace(
                 "v3_rx_drop_count": 200,
                 "v3_link_crc_errors_total": 0,
                 "v3_link_invalid_quaternion_frames_total": 0,
+                "v3_link_duplicate_state_frames_total": 0,
+                "v3_link_reordered_state_frames_total": 0,
+                "v3_link_decode_invalid_state_frames_total": 0,
                 "v3_link_state_frames_total": index + 1,
                 "v3_link_telemetry_frames_total": index // 5 + 1,
                 "v3_clock_offset_us": 1000.0,
@@ -100,8 +108,18 @@ def write_trace(
             marker["status"] = "SHUTDOWN_COMPLETE"
             marker["v3_transaction_sequence"] = 0
             marker["v3_reference_sent"] = 0
+            marker["v3_control_enable"] = 0
+            marker["v3_fire_request"] = 0
+            marker["v3_dropped_events_total"] = 0
+            marker["v3_send_status"] = -1
+            marker["v3_clock_sync_valid"] = 0
             marker["v3_state_sample_valid"] = 0
+            marker["v3_state_sequence"] = 0
+            marker["v3_state_pose_epoch"] = 0
             marker["v3_telemetry_valid"] = 0
+            marker["v3_telemetry_sequence"] = 0
+            marker["v3_rx_crc_error_count"] = 0
+            marker["v3_rx_drop_count"] = 0
             writer.writerow(marker)
     return path
 
@@ -180,6 +198,145 @@ def test_packet_after_last_event_before_shutdown_fails_count_audit(tmp_path: Pat
         writer.writerows(rows)
 
     assert analyze_trace(path)["pass"] is False
+
+
+@pytest.mark.parametrize("counter", [
+    "v3_link_duplicate_state_frames_total",
+    "v3_link_reordered_state_frames_total",
+    "v3_link_decode_invalid_state_frames_total",
+])
+def test_rejected_state_is_not_hidden_by_accepted_sequence(tmp_path: Path, counter: str) -> None:
+    def reject_state(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row[counter] = 1
+
+    assert analyze_trace(write_trace(tmp_path / "rejected-state.csv", mutate=reject_state))["pass"] is False
+
+
+def test_rejected_state_after_last_event_is_audited_at_shutdown(tmp_path: Path) -> None:
+    path = write_trace(tmp_path / "late-rejected.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    rows[-1]["v3_link_duplicate_state_frames_total"] = "1"
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+    assert analyze_trace(path)["pass"] is False
+
+
+def test_minutes_of_slow_telemetry_cannot_be_offset_by_burst(tmp_path: Path) -> None:
+    packet_count = 0
+    last_packet_index = 0
+
+    def uneven_telemetry(index: int, row: dict) -> None:
+        nonlocal packet_count, last_packet_index
+        cadence = 14 if 20_000 <= index < 32_000 else 3 if 32_000 <= index < 44_000 else 5
+        if index == 0 or index - last_packet_index >= cadence:
+            packet_count += 1
+            last_packet_index = index
+        row["v3_telemetry_sequence"] = (packet_count - 1) % 65_536
+        row["v3_telemetry_time_s"] = f"{last_packet_index / 100:.9f}"
+        row["v3_link_telemetry_frames_total"] = packet_count
+
+    assert analyze_trace(write_trace(tmp_path / "slow-stretch.csv", mutate=uneven_telemetry))["pass"] is False
+
+
+def test_jittered_twenty_hertz_telemetry_passes(tmp_path: Path) -> None:
+    packet_count = 0
+    last_packet_index = 0
+
+    def jittered_telemetry(index: int, row: dict) -> None:
+        nonlocal packet_count, last_packet_index
+        cadence = 4 if packet_count % 2 == 0 else 6
+        if index == 0 or index - last_packet_index >= cadence:
+            packet_count += 1
+            last_packet_index = index
+        row["v3_telemetry_sequence"] = (65_530 + packet_count - 1) % 65_536
+        row["v3_telemetry_time_s"] = f"{last_packet_index / 100:.9f}"
+        row["v3_link_telemetry_frames_total"] = packet_count
+
+    assert analyze_trace(write_trace(tmp_path / "jitter-wrap.csv", mutate=jittered_telemetry))["pass"] is True
+
+
+@pytest.mark.parametrize("field,value", [
+    ("v3_transaction_sequence", "1"),
+    ("v3_dropped_events_total", "1"),
+    ("v3_reference_sent", "1"),
+    ("v3_control_enable", "1"),
+    ("v3_fire_request", "1"),
+    ("v3_state_sample_valid", "1"),
+    ("v3_telemetry_valid", "1"),
+    ("v3_link_state_frames_total", "1"),
+    ("v3_state_sequence", "1"),
+    ("v3_telemetry_sequence", "1"),
+    ("status", "SHUTDOWN_COMPLETE"),
+])
+def test_non_event_row_rejects_v3_transaction_values(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    path = write_trace(tmp_path / "non-event.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    extra = dict(rows[2])
+    extra.update({
+        "status": "TRACKING", "v3_event_new": "0", "v3_trace_complete": "0",
+        "v3_transaction_sequence": "0", "v3_dropped_events_total": "0",
+        "v3_send_status": "-1", "v3_clock_sync_valid": "0",
+        "v3_reference_sent": "0", "v3_control_enable": "0", "v3_fire_request": "0",
+        "v3_state_sample_valid": "0", "v3_telemetry_valid": "0",
+        "v3_state_sequence": "0", "v3_state_pose_epoch": "0",
+        "v3_telemetry_sequence": "0", "v3_rx_crc_error_count": "0",
+        "v3_rx_drop_count": "0",
+        "v3_link_state_frames_total": "0", "v3_link_telemetry_frames_total": "0",
+        "v3_link_crc_errors_total": "0",
+        "v3_link_invalid_quaternion_frames_total": "0",
+        "v3_link_duplicate_state_frames_total": "0",
+        "v3_link_reordered_state_frames_total": "0",
+        "v3_link_decode_invalid_state_frames_total": "0",
+    })
+    extra[field] = value
+    rows.insert(2, extra)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+    assert analyze_trace(path)["pass"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("v3_dropped_events_total", "1"),
+    ("v3_control_enable", "1"),
+    ("v3_fire_request", "1"),
+])
+def test_completion_marker_rejects_contradictory_fields(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    path = write_trace(tmp_path / "marker-invariant.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    rows[-1][field] = value
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+    assert analyze_trace(path)["pass"] is False
+
+
+def test_event_rejects_invalid_send_status(tmp_path: Path) -> None:
+    def invalid_send(index: int, row: dict) -> None:
+        if index == 30_000:
+            row["v3_send_status"] = 999
+
+    assert analyze_trace(write_trace(tmp_path / "invalid-send.csv", mutate=invalid_send))["pass"] is False
+
+
+def test_unsent_event_cannot_carry_control_or_fire_flag(tmp_path: Path) -> None:
+    def unsafe_unsent(index: int, row: dict) -> None:
+        if index == 30_000:
+            row["v3_send_status"] = 2
+            row["v3_reference_sent"] = 0
+            row["v3_control_enable"] = 1
+            row["v3_fire_request"] = 1
+
+    assert analyze_trace(write_trace(tmp_path / "unsafe-unsent.csv", mutate=unsafe_unsent))["pass"] is False
 
 
 @pytest.mark.parametrize("stop_index", [1_000, 30_000])
