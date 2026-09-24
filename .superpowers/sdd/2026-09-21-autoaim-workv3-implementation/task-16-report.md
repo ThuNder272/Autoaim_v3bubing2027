@@ -2,8 +2,10 @@
 
 ## Status and commit
 
-Software gate implemented on `feature/absolute-inertial-v3` (base
-`8d1b3e638d7fdd60b6fdeb4dc0d37ed0564c96b6`). Physical hardware gate is
+Software gate committed as
+`9e4f53e3286ac431b6ffa9922d79885de38c713f`
+(`calibration: verify v3 gun-frame attitude`) on `feature/absolute-inertial-v3`
+(base `8d1b3e638d7fdd60b6fdeb4dc0d37ed0564c96b6`). Physical hardware gate is
 **HARDWARE_GATE_PENDING**. No measured mounting quaternion, vehicle, date, or
 pass report was invented. Firmware mounting constant
 `V3_AIM_WORLD_Q_SENSOR_FROM_GIMBAL` was left at identity.
