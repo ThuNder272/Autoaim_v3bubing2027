@@ -360,7 +360,7 @@ void GimbalV3Link::process_frame(const gimbal_v3_frame_t & frame)
   if (frame.message_type == GIMBAL_V3_MSG_STATE) {
     process_state(frame, received_at);
   } else if (frame.message_type == GIMBAL_V3_MSG_TELEMETRY) {
-    process_telemetry(frame);
+    process_telemetry(frame, received_at);
   } else if (frame.message_type == GIMBAL_V3_MSG_SYNC_RESPONSE) {
     process_sync_response(frame);
   }
@@ -437,7 +437,8 @@ void GimbalV3Link::process_state(
   ++counters_.state_frames;
 }
 
-void GimbalV3Link::process_telemetry(const gimbal_v3_frame_t & frame)
+void GimbalV3Link::process_telemetry(
+  const gimbal_v3_frame_t & frame, std::chrono::steady_clock::time_point received_at)
 {
   const auto value = protocol::decode_control_telemetry(
     std::span<const std::uint8_t>(frame.bytes, frame.size));
@@ -449,6 +450,7 @@ void GimbalV3Link::process_telemetry(const gimbal_v3_frame_t & frame)
   {
     std::lock_guard<std::mutex> lock(telemetry_mutex_);
     latest_telemetry_ = *value;
+    latest_telemetry_sample_ = GimbalV3TelemetrySample{*value, frame.sequence, received_at};
   }
   std::lock_guard<std::mutex> lock(counters_mutex_);
   ++counters_.telemetry_frames;
@@ -539,6 +541,12 @@ std::optional<protocol::ControlTelemetry> GimbalV3Link::latest_telemetry() const
 {
   std::lock_guard<std::mutex> lock(telemetry_mutex_);
   return latest_telemetry_;
+}
+
+std::optional<GimbalV3TelemetrySample> GimbalV3Link::latest_telemetry_sample() const
+{
+  std::lock_guard<std::mutex> lock(telemetry_mutex_);
+  return latest_telemetry_sample_;
 }
 
 bool GimbalV3Link::state_fresh() const

@@ -27,6 +27,7 @@ REPORT_KEYS = (
 )
 
 REQUIRED_COLUMNS = {
+    "status",
     "v3_event_new",
     "v3_transaction_sequence",
     "v3_dropped_events_total",
@@ -45,12 +46,17 @@ REQUIRED_COLUMNS = {
     "v3_state_raw_q_norm",
     "v3_status_flags",
     "v3_telemetry_valid",
+    "v3_telemetry_sequence",
+    "v3_telemetry_time_s",
     "v3_rx_crc_error_count",
     "v3_rx_drop_count",
     "v3_link_crc_errors_total",
     "v3_link_invalid_quaternion_frames_total",
+    "v3_link_state_frames_total",
+    "v3_link_telemetry_frames_total",
     "v3_clock_offset_us",
     "v3_clock_sync_valid",
+    "v3_trace_complete",
 }
 
 WARMUP_S = 30.0
@@ -143,7 +149,7 @@ def _read_rows(path: Path) -> tuple[list[str], Iterable[dict]]:
         stream = path.open("r", newline="", encoding="utf-8")
     except OSError as error:
         raise AnalysisError(f"cannot open trace: {error}") from error
-    reader = csv.DictReader(stream)
+    reader = csv.DictReader(stream, strict=True)
     if reader.fieldnames is None:
         stream.close()
         raise AnalysisError("trace has no CSV header")
@@ -178,16 +184,44 @@ def _analyze_trace(path: Path) -> dict:
     offset_samples: list[tuple[int, float]] = []
     clock_sync_lost_after_warmup = False
     telemetry_samples: list[tuple[int, int]] = []
+    telemetry_times_ns: list[int] = []
     epoch_mismatch_count = 0
     quaternion_invalid_count = 0
     shadow_fire_output_count = 0
     last_state_identity: tuple | None = None
+    last_telemetry_identity: tuple | None = None
+    completion_seen = False
     last_transaction_sequence = 0
     last_link_crc_errors = 0
     last_link_invalid_quaternions = 0
+    last_link_state_frames = 0
+    last_link_telemetry_frames = 0
+    final_state_frames: int | None = None
+    final_telemetry_frames: int | None = None
 
     for row in rows:
-        if not _bool(row, "v3_event_new"):
+        if any(value is None for value in row.values()):
+            raise AnalysisError("row has fewer values than the header")
+        if completion_seen:
+            raise AnalysisError("rows follow the clean-shutdown marker")
+        event_new = _bool(row, "v3_event_new")
+        if _bool(row, "v3_trace_complete"):
+            if event_new:
+                raise AnalysisError("completion marker is a transaction event")
+            if (_text(row, "status") != "SHUTDOWN_COMPLETE"
+                    or _int(row, "v3_transaction_sequence") != 0
+                    or _bool(row, "v3_reference_sent")
+                    or _bool(row, "v3_state_sample_valid")
+                    or _bool(row, "v3_telemetry_valid")):
+                raise AnalysisError("invalid clean-shutdown marker")
+            final_state_frames = _int(row, "v3_link_state_frames_total")
+            final_telemetry_frames = _int(row, "v3_link_telemetry_frames_total")
+            if (final_state_frames < last_link_state_frames
+                    or final_telemetry_frames < last_link_telemetry_frames):
+                raise AnalysisError("completion counters moved backwards")
+            completion_seen = True
+            continue
+        if not event_new:
             continue
         transaction_sequence = _int(row, "v3_transaction_sequence", minimum=1)
         if transaction_sequence != last_transaction_sequence + 1:
@@ -199,11 +233,17 @@ def _analyze_trace(path: Path) -> dict:
         link_invalid_quaternions = _int(
             row, "v3_link_invalid_quaternion_frames_total"
         )
+        link_state_frames = _int(row, "v3_link_state_frames_total")
+        link_telemetry_frames = _int(row, "v3_link_telemetry_frames_total")
         if (link_crc_errors < last_link_crc_errors
-                or link_invalid_quaternions < last_link_invalid_quaternions):
+                or link_invalid_quaternions < last_link_invalid_quaternions
+                or link_state_frames < last_link_state_frames
+                or link_telemetry_frames < last_link_telemetry_frames):
             raise AnalysisError("v3 link counter moved backwards")
         last_link_crc_errors = link_crc_errors
         last_link_invalid_quaternions = link_invalid_quaternions
+        last_link_state_frames = link_state_frames
+        last_link_telemetry_frames = link_telemetry_frames
         event_count += 1
         reference_sent = _bool(row, "v3_reference_sent")
         state_valid = _bool(row, "v3_state_sample_valid")
@@ -243,8 +283,8 @@ def _analyze_trace(path: Path) -> dict:
                     raise AnalysisError("duplicate state sequence changed payload")
             else:
                 sequence_delta = (sequence - last_state_identity[0]) % COUNTER_MODULUS
-                if sequence_delta == 0 or sequence_delta >= COUNTER_MODULUS // 2:
-                    raise AnalysisError("non-monotonic state sequence")
+                if sequence_delta != 1:
+                    raise AnalysisError("missing or reordered state sequence")
                 if state_time_ns <= last_state_identity[1]:
                     raise AnalysisError("non-monotonic state timestamp")
                 state_is_new = True
@@ -272,23 +312,45 @@ def _analyze_trace(path: Path) -> dict:
                 clock_sync_lost_after_warmup = True
 
         if telemetry_valid:
-            telemetry_samples.append(
-                (
-                    _int(row, "v3_rx_crc_error_count", maximum=65_535),
-                    _int(row, "v3_rx_drop_count", maximum=65_535),
-                )
+            telemetry_sequence = _int(row, "v3_telemetry_sequence", maximum=65_535)
+            telemetry_time_ns = _timestamp_ns(row, "v3_telemetry_time_s")
+            telemetry_counters = (
+                _int(row, "v3_rx_crc_error_count", maximum=65_535),
+                _int(row, "v3_rx_drop_count", maximum=65_535),
             )
+            telemetry_identity = (telemetry_sequence, telemetry_time_ns, telemetry_counters)
+            if last_telemetry_identity is None:
+                telemetry_is_new = True
+            elif telemetry_sequence == last_telemetry_identity[0]:
+                if telemetry_identity != last_telemetry_identity:
+                    raise AnalysisError("duplicate telemetry sequence changed payload")
+                telemetry_is_new = False
+            else:
+                if (telemetry_sequence - last_telemetry_identity[0]) % COUNTER_MODULUS != 1:
+                    raise AnalysisError("missing or reordered telemetry sequence")
+                if telemetry_time_ns <= last_telemetry_identity[1]:
+                    raise AnalysisError("non-monotonic telemetry timestamp")
+                telemetry_is_new = True
+            if telemetry_is_new:
+                last_telemetry_identity = telemetry_identity
+                telemetry_times_ns.append(telemetry_time_ns)
+                telemetry_samples.append(telemetry_counters)
         if unsafe_output:
             shadow_fire_output_count += 1
 
     if event_count == 0:
         raise AnalysisError("trace has no v3 transaction events")
+    if not completion_seen:
+        raise AnalysisError("trace has no clean-shutdown marker")
     if sent_reference_count == 0:
         raise AnalysisError("trace has no successfully sent shadow references")
     if len(state_times_ns) < 2:
         raise AnalysisError("trace has fewer than two distinct state samples")
     if len(telemetry_samples) < 2:
-        raise AnalysisError("trace has fewer than two telemetry samples")
+        raise AnalysisError("trace has fewer than two distinct telemetry samples")
+    if (final_state_frames != len(state_times_ns)
+            or final_telemetry_frames != len(telemetry_times_ns)):
+        raise AnalysisError("received state or telemetry frames are missing from trace")
 
     duration_ns = state_times_ns[-1] - state_times_ns[0]
     if duration_ns <= 0:
@@ -311,6 +373,17 @@ def _analyze_trace(path: Path) -> dict:
 
     duration_s = duration_ns / NANOSECONDS_PER_SECOND
     state_rate_hz = (len(state_times_ns) - 1) / duration_s
+    telemetry_rate_hz = (len(telemetry_times_ns) - 1) / duration_s
+    telemetry_gaps_ns = [
+        current - previous
+        for previous, current in zip(telemetry_times_ns, telemetry_times_ns[1:])
+    ]
+    telemetry_live = (
+        18.0 <= telemetry_rate_hz <= 22.0
+        and max(telemetry_gaps_ns) < 150_000_000
+        and abs(telemetry_times_ns[0] - state_times_ns[0]) < 150_000_000
+        and abs(state_times_ns[-1] - telemetry_times_ns[-1]) < 150_000_000
+    )
     max_gap_ns = max(gaps_ns)
     max_state_gap_ms = max_gap_ns / 1_000_000.0
     crc_error_delta = last_link_crc_errors + sum(
@@ -332,6 +405,7 @@ def _analyze_trace(path: Path) -> dict:
     passed = (
         duration_s >= 600.0
         and 95.0 <= state_rate_hz <= 105.0
+        and telemetry_live
         and max_gap_ns < 30_000_000
         and crc_error_delta == 0
         and epoch_mismatch_count == 0

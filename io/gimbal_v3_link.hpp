@@ -72,6 +72,14 @@ struct GimbalV3StateSample
     std::chrono::steady_clock::time_point::min();
 };
 
+struct GimbalV3TelemetrySample
+{
+  protocol::ControlTelemetry telemetry;
+  std::uint16_t sequence = 0;
+  std::chrono::steady_clock::time_point received_at =
+    std::chrono::steady_clock::time_point::min();
+};
+
 enum class GimbalV3SendStatus
 {
   sent,
@@ -108,6 +116,7 @@ public:
   std::optional<protocol::GimbalState> latest_state() const;
   std::optional<GimbalV3StateSample> latest_state_sample() const;
   std::optional<protocol::ControlTelemetry> latest_telemetry() const;
+  std::optional<GimbalV3TelemetrySample> latest_telemetry_sample() const;
   bool state_fresh() const;
   bool clock_sync_valid() const;
   std::int64_t clock_sync_remaining_us() const;
@@ -138,6 +147,7 @@ private:
   std::optional<protocol::GimbalState> latest_state_;
   std::optional<GimbalV3StateSample> latest_state_sample_;
   std::optional<protocol::ControlTelemetry> latest_telemetry_;
+  std::optional<GimbalV3TelemetrySample> latest_telemetry_sample_;
   std::chrono::steady_clock::time_point latest_state_received_ =
     std::chrono::steady_clock::time_point::min();
   std::chrono::steady_clock::time_point last_reference_tx_ =
@@ -160,7 +170,8 @@ private:
   void process_frame(const gimbal_v3_frame_t & frame);
   void process_state(
     const gimbal_v3_frame_t & frame, std::chrono::steady_clock::time_point received_at);
-  void process_telemetry(const gimbal_v3_frame_t & frame);
+  void process_telemetry(
+    const gimbal_v3_frame_t & frame, std::chrono::steady_clock::time_point received_at);
   void process_sync_response(const gimbal_v3_frame_t & frame);
   WriteResult write_full_locked(
     const std::vector<std::uint8_t> & bytes, const char * purpose,

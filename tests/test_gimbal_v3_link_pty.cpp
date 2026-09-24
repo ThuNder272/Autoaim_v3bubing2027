@@ -564,6 +564,26 @@ TEST_F(GimbalV3LinkPtyTest, ReassemblesFragmentedTelemetryIntoLatestSample)
   EXPECT_NEAR(latest->pitch_down_output_fraction, -0.25, 1e-6);
   EXPECT_EQ(latest->control_loop_dt_us, 2000u);
   EXPECT_EQ(link_->counters().telemetry_frames, 1u);
+  const auto sample = link_->latest_telemetry_sample();
+  ASSERT_TRUE(sample.has_value());
+  EXPECT_EQ(sample->sequence, 9u);
+  EXPECT_EQ(sample->telemetry.control_loop_dt_us, 2000u);
+  EXPECT_GT(sample->received_at, std::chrono::steady_clock::time_point::min());
+
+  telemetry.rx_drop_count = 1;
+  const auto next_bytes = sf2::protocol::encode_control_telemetry(
+    telemetry, 10, vision_now_us());
+  ASSERT_FALSE(next_bytes.empty());
+  write_all(master_fd_, next_bytes);
+  ASSERT_TRUE(wait_until([&] {
+    const auto next = link_->latest_telemetry_sample();
+    return next && next->sequence == 10;
+  }));
+  const auto next = link_->latest_telemetry_sample();
+  ASSERT_TRUE(next.has_value());
+  EXPECT_GT(next->received_at, sample->received_at);
+  EXPECT_EQ(next->telemetry.rx_drop_count, 1u);
+  EXPECT_EQ(link_->counters().telemetry_frames, 2u);
 }
 
 TEST_F(GimbalV3LinkPtyTest, FailedWriteDoesNotAdvanceReferenceLogOrSequence)

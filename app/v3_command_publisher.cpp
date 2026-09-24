@@ -210,12 +210,17 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   const auto completed_at = std::chrono::steady_clock::now();
   const auto state_after = link_.latest_state_sample();
   record.state_sample = state_after;
-  record.telemetry = link_.latest_telemetry();
+  record.telemetry_sample = link_.latest_telemetry_sample();
+  if (record.telemetry_sample) {
+    record.telemetry = record.telemetry_sample->telemetry;
+  }
   record.clock_sync_valid = link_.clock_sync_valid();
   const auto link_counters = link_.counters();
   record.link_crc_errors_total = link_counters.parser_crc_errors;
   record.link_invalid_quaternion_frames_total =
     link_counters.invalid_quaternion_frames;
+  record.link_state_frames_total = link_counters.state_frames;
+  record.link_telemetry_frames_total = link_counters.telemetry_frames;
   tracking::V3FireInput evidence;
   if (state_after) {
     evidence.state = state_after->state;
@@ -376,7 +381,12 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     debug.v3_status_flags = state.status_flags;
   }
   if (record.telemetry) {
-    debug.v3_telemetry_valid = true;
+    debug.v3_telemetry_valid = record.telemetry_sample.has_value();
+    if (record.telemetry_sample) {
+      debug.v3_telemetry_sequence = record.telemetry_sample->sequence;
+      debug.v3_telemetry_time_s = std::chrono::duration<double>(
+        record.telemetry_sample->received_at.time_since_epoch()).count();
+    }
     debug.v3_rx_crc_error_count = record.telemetry->rx_crc_error_count;
     debug.v3_rx_drop_count = record.telemetry->rx_drop_count;
     debug.v3_yaw_output_permille = record.telemetry->yaw_output_fraction * 1000.0;
@@ -389,6 +399,8 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.v3_link_crc_errors_total = record.link_crc_errors_total;
   debug.v3_link_invalid_quaternion_frames_total =
     record.link_invalid_quaternion_frames_total;
+  debug.v3_link_state_frames_total = record.link_state_frames_total;
+  debug.v3_link_telemetry_frames_total = record.link_telemetry_frames_total;
   debug.uart_send_ms = record.send_ms;
   debug.fire_state = tracking::FireController::state_name(record.fire_decision.state);
   debug.fire_block_reason = record.fire_decision.block_reason;
@@ -428,10 +440,14 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_state_qz = invalid;
   debug.v3_state_raw_q_norm = invalid;
   debug.v3_telemetry_valid = false;
+  debug.v3_telemetry_sequence = 0;
+  debug.v3_telemetry_time_s = invalid;
   debug.v3_rx_crc_error_count = 0;
   debug.v3_rx_drop_count = 0;
   debug.v3_link_crc_errors_total = 0;
   debug.v3_link_invalid_quaternion_frames_total = 0;
+  debug.v3_link_state_frames_total = 0;
+  debug.v3_link_telemetry_frames_total = 0;
   debug.v3_clock_sync_valid = false;
   debug.fire = false;
 }

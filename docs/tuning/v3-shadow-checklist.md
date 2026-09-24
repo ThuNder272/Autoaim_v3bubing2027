@@ -10,8 +10,18 @@ authorizing motor or fire output. It does **not** authorize Task 16 or setting
 (`v3_event_new=1`):
 
 - Distinct state samples are identified by their 16-bit state sequence.
-  Identical repeats are deduplicated; changed duplicates, backward sequence
-  movement, and non-increasing receive timestamps reject the file.
+  Identical repeats are deduplicated; changed duplicates, any unexplained
+  sequence gap or reorder, and non-increasing receive timestamps reject the
+  file. A skipped state could have carried FIRE_OUTPUT or epoch mismatch.
+- Telemetry samples carry their own 16-bit sequence and host receive time.
+  Identical repeats are deduplicated; changed repeats, sequence gaps or
+  reorders reject the file. Distinct telemetry must average 18–22 Hz over
+  the state span, have no gap of 150 ms or more, and reach both ends of the
+  state span within 150 ms. Counter deltas use distinct packets only.
+- The clean-shutdown row carries final link receive counts. The analyzer
+  requires every accepted state and telemetry packet since link startup to
+  appear as a distinct trace sample; a packet hidden before the first visible
+  sequence or after the last publisher event fails the count audit.
 - Transaction sequences must start at 1 and remain contiguous, and the
   publisher's dropped-event count must stay zero. An incomplete event stream
   cannot certify a soak even if the visible state samples look continuous.
@@ -48,7 +58,11 @@ strictly below 30 ms, zero CRC growth, zero epoch mismatch, zero invalid
 quaternions, post-warm-up jitter strictly below 1 ms, zero unsafe shadow
 outputs, one epoch throughout, and at least one successfully sent reference.
 Missing columns/values, empty input, malformed numbers, NaN/Inf, or ambiguous
-ordering fail closed.
+ordering fail closed. Every CSV row must have the full header width, including
+non-event rows. A normal v3 shutdown writes one terminal
+`status=SHUTDOWN_COMPLETE, v3_trace_complete=1` CSV row after draining the
+publisher. This must be the last row; a missing, malformed, or followed marker
+fails closed. Do not manually append a marker to an interrupted capture.
 
 ## 1. Software preflight
 

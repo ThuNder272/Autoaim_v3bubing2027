@@ -38,6 +38,7 @@ struct V3PublishRecord
   std::optional<protocol::GimbalReference> sent_reference;
   std::optional<io::GimbalV3StateSample> state_sample;
   std::optional<protocol::ControlTelemetry> telemetry;
+  std::optional<io::GimbalV3TelemetrySample> telemetry_sample;
   tracking::FireDecision fire_decision;
   std::uint16_t command_sequence = 0;
   double clock_offset_us = 0.0;
@@ -45,6 +46,8 @@ struct V3PublishRecord
   bool clock_sync_valid = false;
   std::uint64_t link_crc_errors_total = 0;
   std::uint64_t link_invalid_quaternion_frames_total = 0;
+  std::uint64_t link_state_frames_total = 0;
+  std::uint64_t link_telemetry_frames_total = 0;
   double send_ms = 0.0;
 };
 

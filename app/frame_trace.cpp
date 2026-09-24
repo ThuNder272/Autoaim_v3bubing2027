@@ -250,19 +250,39 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_state_qz << ','
     << trace.v3_state_raw_q_norm << ','
     << trace.v3_telemetry_valid << ','
+    << trace.v3_telemetry_sequence << ','
+    << trace.v3_telemetry_time_s << ','
     << trace.v3_rx_crc_error_count << ','
     << trace.v3_rx_drop_count << ','
     << trace.v3_link_crc_errors_total << ','
     << trace.v3_link_invalid_quaternion_frames_total << ','
+    << trace.v3_link_state_frames_total << ','
+    << trace.v3_link_telemetry_frames_total << ','
     << trace.v3_clock_offset_us << ','
     << trace.v3_clock_rtt_us << ','
-    << trace.v3_clock_sync_valid
+    << trace.v3_clock_sync_valid << ','
+    << trace.v3_trace_complete
     << '\n';
 
   ++pending_writes_;
   if (pending_writes_ >= std::max(1, flush_interval_)) {
     flush();
   }
+}
+
+void FrameTraceWriter::write_completion_marker(
+  std::uint64_t final_state_frames, std::uint64_t final_telemetry_frames)
+{
+  if (!enabled()) {
+    return;
+  }
+  FrameTrace marker;
+  marker.status = "SHUTDOWN_COMPLETE";
+  marker.v3_trace_complete = true;
+  marker.v3_link_state_frames_total = final_state_frames;
+  marker.v3_link_telemetry_frames_total = final_telemetry_frames;
+  write(marker);
+  flush();
 }
 
 void FrameTraceWriter::flush()
@@ -317,9 +337,11 @@ void FrameTraceWriter::write_header()
     << "v3_status_flags,v3_state_sample_valid,v3_state_sequence,v3_state_time_s,"
     << "v3_state_pose_epoch,v3_state_qw,v3_state_qx,v3_state_qy,v3_state_qz,"
     << "v3_state_raw_q_norm,"
-    << "v3_telemetry_valid,v3_rx_crc_error_count,v3_rx_drop_count,"
+    << "v3_telemetry_valid,v3_telemetry_sequence,v3_telemetry_time_s,"
+    << "v3_rx_crc_error_count,v3_rx_drop_count,"
     << "v3_link_crc_errors_total,v3_link_invalid_quaternion_frames_total,"
-    << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid\n";
+    << "v3_link_state_frames_total,v3_link_telemetry_frames_total,"
+    << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid,v3_trace_complete\n";
 }
 
 FrameTrace FrameTrace::build(
@@ -474,11 +496,15 @@ FrameTrace FrameTrace::build(
   trace.v3_state_qz = debug_state.v3_state_qz;
   trace.v3_state_raw_q_norm = debug_state.v3_state_raw_q_norm;
   trace.v3_telemetry_valid = debug_state.v3_telemetry_valid;
+  trace.v3_telemetry_sequence = debug_state.v3_telemetry_sequence;
+  trace.v3_telemetry_time_s = debug_state.v3_telemetry_time_s;
   trace.v3_rx_crc_error_count = debug_state.v3_rx_crc_error_count;
   trace.v3_rx_drop_count = debug_state.v3_rx_drop_count;
   trace.v3_link_crc_errors_total = debug_state.v3_link_crc_errors_total;
   trace.v3_link_invalid_quaternion_frames_total =
     debug_state.v3_link_invalid_quaternion_frames_total;
+  trace.v3_link_state_frames_total = debug_state.v3_link_state_frames_total;
+  trace.v3_link_telemetry_frames_total = debug_state.v3_link_telemetry_frames_total;
   trace.v3_clock_offset_us = debug_state.v3_clock_offset_us;
   trace.v3_clock_rtt_us = debug_state.v3_clock_rtt_us;
   trace.v3_clock_sync_valid = debug_state.v3_clock_sync_valid;

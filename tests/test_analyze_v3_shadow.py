@@ -1,5 +1,8 @@
 import csv
+import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +11,7 @@ from tools.analyze_v3_shadow import REPORT_KEYS, analyze_trace
 
 
 FIELDNAMES = [
+    "status",
     "v3_event_new",
     "v3_transaction_sequence",
     "v3_dropped_events_total",
@@ -26,12 +30,17 @@ FIELDNAMES = [
     "v3_state_raw_q_norm",
     "v3_status_flags",
     "v3_telemetry_valid",
+    "v3_telemetry_sequence",
+    "v3_telemetry_time_s",
     "v3_rx_crc_error_count",
     "v3_rx_drop_count",
     "v3_link_crc_errors_total",
     "v3_link_invalid_quaternion_frames_total",
+    "v3_link_state_frames_total",
+    "v3_link_telemetry_frames_total",
     "v3_clock_offset_us",
     "v3_clock_sync_valid",
+    "v3_trace_complete",
 ]
 
 
@@ -41,6 +50,8 @@ def write_trace(
     sample_count: int = 60_001,
     duration_s: float = 600.0,
     mutate=None,
+    complete: bool = True,
+    telemetry_start_sequence: int = 0,
 ) -> Path:
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
@@ -48,6 +59,7 @@ def write_trace(
         for index in range(sample_count):
             timestamp = duration_s * index / (sample_count - 1)
             row = {
+                "status": "TRACKING",
                 "v3_event_new": 1,
                 "v3_transaction_sequence": index + 1,
                 "v3_dropped_events_total": 0,
@@ -66,16 +78,31 @@ def write_trace(
                 "v3_state_raw_q_norm": 1.0,
                 "v3_status_flags": 0x0003,
                 "v3_telemetry_valid": 1,
+                "v3_telemetry_sequence": (telemetry_start_sequence + index // 5) % 65_536,
+                "v3_telemetry_time_s": f"{duration_s * (index // 5) * 5 / (sample_count - 1):.9f}",
                 "v3_rx_crc_error_count": 100,
                 "v3_rx_drop_count": 200,
                 "v3_link_crc_errors_total": 0,
                 "v3_link_invalid_quaternion_frames_total": 0,
+                "v3_link_state_frames_total": index + 1,
+                "v3_link_telemetry_frames_total": index // 5 + 1,
                 "v3_clock_offset_us": 1000.0,
                 "v3_clock_sync_valid": 1,
+                "v3_trace_complete": 0,
             }
             if mutate is not None:
                 mutate(index, row)
             writer.writerow(row)
+        if complete:
+            marker = dict(row)
+            marker["v3_event_new"] = 0
+            marker["v3_trace_complete"] = 1
+            marker["status"] = "SHUTDOWN_COMPLETE"
+            marker["v3_transaction_sequence"] = 0
+            marker["v3_reference_sent"] = 0
+            marker["v3_state_sample_valid"] = 0
+            marker["v3_telemetry_valid"] = 0
+            writer.writerow(marker)
     return path
 
 
@@ -109,6 +136,137 @@ def test_valid_ten_minute_shadow_trace_passes_with_exact_schema(tmp_path: Path) 
         "shadow_fire_output_count": 0,
         "pass": True,
     }
+
+
+def test_hidden_unsafe_state_sequence_gap_fails_closed(tmp_path: Path) -> None:
+    def hide_state(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row["v3_state_sequence"] = (index + 1) % 65_536
+
+    report = analyze_trace(write_trace(tmp_path / "hidden-fire-state.csv", mutate=hide_state))
+
+    assert report["pass"] is False
+
+
+def test_state_hidden_before_first_sample_fails_count_audit(tmp_path: Path) -> None:
+    def hide_first_state(index: int, row: dict) -> None:
+        row["v3_state_sequence"] = (index + 2) % 65_536
+        row["v3_link_state_frames_total"] = index + 2
+
+    report = analyze_trace(write_trace(tmp_path / "hidden-first-state.csv", mutate=hide_first_state))
+
+    assert report["pass"] is False
+
+
+def test_telemetry_hidden_before_first_sample_fails_count_audit(tmp_path: Path) -> None:
+    def hide_first_telemetry(index: int, row: dict) -> None:
+        row["v3_telemetry_sequence"] = (index // 5 + 1) % 65_536
+        row["v3_link_telemetry_frames_total"] = index // 5 + 2
+
+    report = analyze_trace(
+        write_trace(tmp_path / "hidden-first-telemetry.csv", mutate=hide_first_telemetry)
+    )
+
+    assert report["pass"] is False
+
+
+def test_packet_after_last_event_before_shutdown_fails_count_audit(tmp_path: Path) -> None:
+    path = write_trace(tmp_path / "late-state.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    rows[-1]["v3_link_state_frames_total"] = 60_002
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    assert analyze_trace(path)["pass"] is False
+
+
+@pytest.mark.parametrize("stop_index", [1_000, 30_000])
+def test_stale_telemetry_fails_closed(tmp_path: Path, stop_index: int) -> None:
+    last_sequence = (stop_index // 5) % 65_536
+    last_time = stop_index / 100.0
+
+    def stop_telemetry(index: int, row: dict) -> None:
+        if index >= stop_index:
+            row["v3_telemetry_sequence"] = last_sequence
+            row["v3_telemetry_time_s"] = f"{last_time:.9f}"
+
+    report = analyze_trace(write_trace(tmp_path / "stale-telemetry.csv", mutate=stop_telemetry))
+
+    assert report["pass"] is False
+
+
+def test_telemetry_sequence_wrap_at_twenty_hertz_passes(tmp_path: Path) -> None:
+    report = analyze_trace(
+        write_trace(tmp_path / "telemetry-wrap.csv", telemetry_start_sequence=65_530)
+    )
+
+    assert report["pass"] is True
+
+
+def test_hidden_telemetry_packet_sequence_gap_fails_closed(tmp_path: Path) -> None:
+    def hide_packet(index: int, row: dict) -> None:
+        if index >= 30_000:
+            row["v3_telemetry_sequence"] = (index // 5 + 1) % 65_536
+
+    assert analyze_trace(write_trace(tmp_path / "telemetry-gap.csv", mutate=hide_packet))["pass"] is False
+
+
+def test_distinct_telemetry_counter_wrap_is_counted_once(tmp_path: Path) -> None:
+    def wrap_counters(index: int, row: dict) -> None:
+        row["v3_rx_crc_error_count"] = 65_535 if index < 30_000 else 0
+        row["v3_rx_drop_count"] = 65_535 if index < 30_000 else 0
+
+    report = analyze_trace(write_trace(tmp_path / "counter-wrap.csv", mutate=wrap_counters))
+
+    assert report["crc_error_delta"] == 1
+    assert report["drop_delta"] == 1
+    assert report["pass"] is False
+
+
+def test_missing_clean_shutdown_marker_fails_closed(tmp_path: Path) -> None:
+    report = analyze_trace(write_trace(tmp_path / "no-completion.csv", complete=False))
+
+    assert report["pass"] is False
+
+
+def test_spoofed_completion_flag_without_shutdown_record_fails(tmp_path: Path) -> None:
+    path = write_trace(tmp_path / "bad-completion.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    rows[-1]["status"] = "TRACKING"
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    assert analyze_trace(path)["pass"] is False
+
+
+def test_truncated_non_event_tail_row_fails_closed(tmp_path: Path) -> None:
+    path = write_trace(tmp_path / "truncated-tail.csv")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("0\n")
+
+    assert analyze_trace(path)["pass"] is False
+
+
+@pytest.mark.parametrize("complete,exit_code", [(True, 0), (False, 2)])
+def test_cli_reports_clean_completion_decision(
+    tmp_path: Path, complete: bool, exit_code: int
+) -> None:
+    trace = write_trace(tmp_path / "cli.csv", complete=complete)
+    output = tmp_path / "report.json"
+    result = subprocess.run(
+        [sys.executable, "tools/analyze_v3_shadow.py", "--trace", str(trace),
+         "--output", str(output)],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == exit_code
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert_stable_schema(report)
+    assert report["pass"] is complete
 
 
 @pytest.mark.parametrize(

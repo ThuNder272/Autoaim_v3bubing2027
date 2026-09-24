@@ -616,6 +616,11 @@ int Runtime::run()
       }
     }
   }
+  if (v3_publisher_ && trace_writer_.enabled()) {
+    const auto final_counters = gimbal_v3_->counters();
+    trace_writer_.write_completion_marker(
+      final_counters.state_frames, final_counters.telemetry_frames);
+  }
   trace_writer_.flush();
   session_recorder_.flush();
   return 0;

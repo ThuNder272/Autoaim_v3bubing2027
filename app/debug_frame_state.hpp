@@ -146,10 +146,14 @@ struct DebugFrameState
   double v3_state_qz = 0.0;
   double v3_state_raw_q_norm = 0.0;
   bool v3_telemetry_valid = false;
+  std::uint16_t v3_telemetry_sequence = 0;
+  double v3_telemetry_time_s = 0.0;
   std::uint16_t v3_rx_crc_error_count = 0;
   std::uint16_t v3_rx_drop_count = 0;
   std::uint64_t v3_link_crc_errors_total = 0;
   std::uint64_t v3_link_invalid_quaternion_frames_total = 0;
+  std::uint64_t v3_link_state_frames_total = 0;
+  std::uint64_t v3_link_telemetry_frames_total = 0;
   double v3_clock_offset_us = 0.0;
   double v3_clock_rtt_us = 0.0;
   bool v3_clock_sync_valid = false;
