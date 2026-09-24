@@ -6,7 +6,7 @@ Produce a complete, test-first implementation plan for a new `/home/ubuntu22/Ast
 
 ## Current Phase
 
-Phase 5 in progress — Tasks 1–14 complete; Task 15 is current
+Phase 5 in progress — Tasks 1–15 software complete; Task 16 software is current; IMU hardware gates remain pending
 
 ## Phases
 

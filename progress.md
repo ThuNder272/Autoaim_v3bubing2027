@@ -134,4 +134,5 @@
   - Completed and reviewed Task 14 after two fix rounds: deterministic Linux PTY EC simulator using the shared codec and firmware mailbox/aim-world/controller sources directly.
   - Hardened wrong-epoch watchdog semantics, synchronized fire-loss proof, bounded PTY process lifecycle and backpressure handling, wrap-safe sync timestamps, and drift-free 20 Hz telemetry across accepted control rates.
   - Task 14 passed fresh verification: 20/20 focused PTY tests, 29/29 visual tests, and 63/63 firmware host tests. Task 14 is complete at `f289b2a`.
-  - Task 15 is next: shadow-mode software and hardware acceptance entry.
+  - Completed Task 15 software at `8d1b3e6`: shadow analyzer, trace fields, safe `v3_control_enable: false` profile, and operator checklist. Independent review approved the software gate. Ten-minute IMU/UART soak remains pending.
+  - Task 16 software is next: gun-frame IMU axis checker. Physical IMU motions remain a later session.
