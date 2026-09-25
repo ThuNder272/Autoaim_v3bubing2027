@@ -431,6 +431,14 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     debug.v3_yaw_output_permille = record.telemetry->yaw_output_fraction * 1000.0;
     debug.v3_pitch_output_permille =
       record.telemetry->pitch_down_output_fraction * 1000.0;
+    debug.v3_control_loop_dt_us = record.telemetry->control_loop_dt_us;
+    debug.v3_control_loop_dt_max_us = record.telemetry->control_loop_dt_max_us;
+    debug.v3_yaw_saturation_count = record.telemetry->yaw_saturation_count;
+    debug.v3_pitch_saturation_count = record.telemetry->pitch_saturation_count;
+    debug.v3_yaw_position_error_rad = record.telemetry->yaw_position_error_rad;
+    debug.v3_pitch_position_error_rad = record.telemetry->pitch_down_position_error_rad;
+    debug.v3_yaw_rate_error_rad_s = record.telemetry->yaw_rate_error_rad_s;
+    debug.v3_pitch_rate_error_rad_s = record.telemetry->pitch_down_rate_error_rad_s;
   }
   debug.v3_clock_offset_us = record.clock_offset_us;
   debug.v3_clock_rtt_us = record.clock_rtt_us;

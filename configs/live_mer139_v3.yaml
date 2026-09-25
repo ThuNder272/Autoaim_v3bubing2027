@@ -26,7 +26,8 @@ serial:
   state_timeout_ms: 50
   watchdog_timeout_ms: 150
   require_quaternion: true
-  # Hardware acceptance shadow gate: do not set true before the checklist's physical gate.
+  # Task 17 hardware gate pending: retain CONTROL_ENABLE=0 until Task 15 UART
+  # soak, Task 16 attitude calibration, and unloaded angle-loop evidence pass.
   v3_control_enable: false
   fixed_bullet_speed: 23.0
 

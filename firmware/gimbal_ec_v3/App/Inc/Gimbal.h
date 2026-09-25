@@ -58,6 +58,9 @@ typedef enum
    STEP_GIMBAL_CLOSE = 101,
 }gimbal_step_e;
 
+/* The PID_* macros below serve the legacy gimbal path. V3 inertial-angle
+ * gains are in v3_aim_control_default_config() (V3AimControl.c); its current
+ * values are software defaults, not measured Task 17 hardware tuning. */
 #define PID_yaw_pos_vel_Kp     75//125//120
 #define PID_yaw_pos_vel_Ki     2//3.4//2.5
 #define PID_yaw_pos_vel_Kd     10//0  

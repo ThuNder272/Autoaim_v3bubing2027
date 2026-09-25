@@ -191,6 +191,14 @@ struct FrameTrace
   bool v3_telemetry_valid = false;
   std::uint16_t v3_telemetry_sequence = 0;
   double v3_telemetry_time_s = 0.0;
+  std::uint16_t v3_control_loop_dt_us = 0;
+  std::uint16_t v3_control_loop_dt_max_us = 0;
+  std::uint16_t v3_yaw_saturation_count = 0;
+  std::uint16_t v3_pitch_saturation_count = 0;
+  double v3_yaw_position_error_rad = 0.0;
+  double v3_pitch_position_error_rad = 0.0;
+  double v3_yaw_rate_error_rad_s = 0.0;
+  double v3_pitch_rate_error_rad_s = 0.0;
   std::uint16_t v3_rx_crc_error_count = 0;
   std::uint16_t v3_rx_drop_count = 0;
   std::uint64_t v3_link_crc_errors_total = 0;

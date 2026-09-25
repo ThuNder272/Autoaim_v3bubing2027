@@ -253,6 +253,14 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_telemetry_valid << ','
     << trace.v3_telemetry_sequence << ','
     << trace.v3_telemetry_time_s << ','
+    << trace.v3_control_loop_dt_us << ','
+    << trace.v3_control_loop_dt_max_us << ','
+    << trace.v3_yaw_saturation_count << ','
+    << trace.v3_pitch_saturation_count << ','
+    << trace.v3_yaw_position_error_rad << ','
+    << trace.v3_pitch_position_error_rad << ','
+    << trace.v3_yaw_rate_error_rad_s << ','
+    << trace.v3_pitch_rate_error_rad_s << ','
     << trace.v3_rx_crc_error_count << ','
     << trace.v3_rx_drop_count << ','
     << trace.v3_link_crc_errors_total << ','
@@ -354,6 +362,10 @@ void FrameTraceWriter::write_header()
     << "v3_state_pose_epoch,v3_state_qw,v3_state_qx,v3_state_qy,v3_state_qz,"
     << "v3_state_raw_q_norm,"
     << "v3_telemetry_valid,v3_telemetry_sequence,v3_telemetry_time_s,"
+    << "v3_control_loop_dt_us,v3_control_loop_dt_max_us,"
+    << "v3_yaw_saturation_count,v3_pitch_saturation_count,"
+    << "v3_yaw_position_error_rad,v3_pitch_position_error_rad,"
+    << "v3_yaw_rate_error_rad_s,v3_pitch_rate_error_rad_s,"
     << "v3_rx_crc_error_count,v3_rx_drop_count,"
     << "v3_link_crc_errors_total,v3_link_invalid_quaternion_frames_total,"
     << "v3_link_duplicate_state_frames_total,v3_link_reordered_state_frames_total,"
@@ -518,6 +530,14 @@ FrameTrace FrameTrace::build(
   trace.v3_telemetry_valid = debug_state.v3_telemetry_valid;
   trace.v3_telemetry_sequence = debug_state.v3_telemetry_sequence;
   trace.v3_telemetry_time_s = debug_state.v3_telemetry_time_s;
+  trace.v3_control_loop_dt_us = debug_state.v3_control_loop_dt_us;
+  trace.v3_control_loop_dt_max_us = debug_state.v3_control_loop_dt_max_us;
+  trace.v3_yaw_saturation_count = debug_state.v3_yaw_saturation_count;
+  trace.v3_pitch_saturation_count = debug_state.v3_pitch_saturation_count;
+  trace.v3_yaw_position_error_rad = debug_state.v3_yaw_position_error_rad;
+  trace.v3_pitch_position_error_rad = debug_state.v3_pitch_position_error_rad;
+  trace.v3_yaw_rate_error_rad_s = debug_state.v3_yaw_rate_error_rad_s;
+  trace.v3_pitch_rate_error_rad_s = debug_state.v3_pitch_rate_error_rad_s;
   trace.v3_rx_crc_error_count = debug_state.v3_rx_crc_error_count;
   trace.v3_rx_drop_count = debug_state.v3_rx_drop_count;
   trace.v3_link_crc_errors_total = debug_state.v3_link_crc_errors_total;

@@ -1475,6 +1475,14 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
   sf2::protocol::ControlTelemetry telemetry;
   telemetry.rx_crc_error_count = 11;
   telemetry.rx_drop_count = 12;
+  telemetry.control_loop_dt_us = 1010;
+  telemetry.control_loop_dt_max_us = 2240;
+  telemetry.yaw_saturation_count = 3;
+  telemetry.pitch_saturation_count = 4;
+  telemetry.yaw_position_error_rad = 0.12;
+  telemetry.pitch_down_position_error_rad = -0.03;
+  telemetry.yaw_rate_error_rad_s = 0.04;
+  telemetry.pitch_down_rate_error_rad_s = -0.02;
   record.telemetry = telemetry;
   sf2::io::GimbalV3TelemetrySample telemetry_sample;
   telemetry_sample.telemetry = telemetry;
@@ -1505,6 +1513,14 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
   EXPECT_TRUE(debug.v3_telemetry_valid);
   EXPECT_EQ(debug.v3_rx_crc_error_count, 11u);
   EXPECT_EQ(debug.v3_rx_drop_count, 12u);
+  EXPECT_EQ(debug.v3_control_loop_dt_us, 1010u);
+  EXPECT_EQ(debug.v3_control_loop_dt_max_us, 2240u);
+  EXPECT_EQ(debug.v3_yaw_saturation_count, 3u);
+  EXPECT_EQ(debug.v3_pitch_saturation_count, 4u);
+  EXPECT_DOUBLE_EQ(debug.v3_yaw_position_error_rad, 0.12);
+  EXPECT_DOUBLE_EQ(debug.v3_pitch_position_error_rad, -0.03);
+  EXPECT_DOUBLE_EQ(debug.v3_yaw_rate_error_rad_s, 0.04);
+  EXPECT_DOUBLE_EQ(debug.v3_pitch_rate_error_rad_s, -0.02);
   EXPECT_EQ(debug.v3_telemetry_sequence, 91u);
   EXPECT_DOUBLE_EQ(debug.v3_telemetry_time_s, 124.0);
   EXPECT_EQ(debug.v3_link_crc_errors_total, 13u);
@@ -1568,6 +1584,14 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_rx_drop_count = 12;
     trace.v3_telemetry_sequence = 91;
     trace.v3_telemetry_time_s = 124.0;
+    trace.v3_control_loop_dt_us = 1010;
+    trace.v3_control_loop_dt_max_us = 2240;
+    trace.v3_yaw_saturation_count = 3;
+    trace.v3_pitch_saturation_count = 4;
+    trace.v3_yaw_position_error_rad = 0.12;
+    trace.v3_pitch_position_error_rad = -0.03;
+    trace.v3_yaw_rate_error_rad_s = 0.04;
+    trace.v3_pitch_rate_error_rad_s = -0.02;
     trace.v3_link_crc_errors_total = 13;
     trace.v3_link_invalid_quaternion_frames_total = 14;
     trace.v3_link_duplicate_state_frames_total = 15;
@@ -1624,6 +1648,10 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     "v3_state_pose_epoch", "v3_state_qw", "v3_state_qx", "v3_state_qy", "v3_state_qz",
     "v3_state_raw_q_norm",
     "v3_telemetry_valid", "v3_telemetry_sequence", "v3_telemetry_time_s",
+    "v3_control_loop_dt_us", "v3_control_loop_dt_max_us",
+    "v3_yaw_saturation_count", "v3_pitch_saturation_count",
+    "v3_yaw_position_error_rad", "v3_pitch_position_error_rad",
+    "v3_yaw_rate_error_rad_s", "v3_pitch_rate_error_rad_s",
     "v3_rx_crc_error_count", "v3_rx_drop_count",
     "v3_link_crc_errors_total", "v3_link_invalid_quaternion_frames_total",
     "v3_link_duplicate_state_frames_total", "v3_link_reordered_state_frames_total",
@@ -1671,6 +1699,14 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   EXPECT_EQ(value_for("v3_state_raw_q_norm"), "1.000000");
   EXPECT_EQ(value_for("v3_telemetry_sequence"), "91");
   EXPECT_EQ(value_for("v3_telemetry_time_s"), "124.000000");
+  EXPECT_EQ(value_for("v3_control_loop_dt_us"), "1010");
+  EXPECT_EQ(value_for("v3_control_loop_dt_max_us"), "2240");
+  EXPECT_EQ(value_for("v3_yaw_saturation_count"), "3");
+  EXPECT_EQ(value_for("v3_pitch_saturation_count"), "4");
+  EXPECT_EQ(value_for("v3_yaw_position_error_rad"), "0.120000");
+  EXPECT_EQ(value_for("v3_pitch_position_error_rad"), "-0.030000");
+  EXPECT_EQ(value_for("v3_yaw_rate_error_rad_s"), "0.040000");
+  EXPECT_EQ(value_for("v3_pitch_rate_error_rad_s"), "-0.020000");
   EXPECT_EQ(value_for("v3_trace_complete"), "0");
   EXPECT_EQ(value_for("v3_link_crc_errors_total"), "13");
   EXPECT_EQ(value_for("v3_link_invalid_quaternion_frames_total"), "14");
