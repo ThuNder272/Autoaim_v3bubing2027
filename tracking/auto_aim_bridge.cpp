@@ -35,7 +35,18 @@ AutoAimBridge::AutoAimBridge(
     const auto migration_config = config::load_migration_config(root);
     protocol_ = migration_config.serial_protocol;
     tracking_frame = migration_config.tracking_frame;
+    enable_velocity_feedforward_ = migration_config.enable_velocity_feedforward;
+    enable_acceleration_feedforward_ = migration_config.enable_acceleration_feedforward;
   }
+  const auto derivative_config = root["auto_aim"];
+  const auto read_derivative = [&derivative_config](const char * key) {
+    return derivative_config && derivative_config[key] ?
+      derivative_config[key].as<double>() : 0.0;
+  };
+  derivative_filter_ = AngularDerivativeFilter({
+    read_derivative("derivative_max_rate_rad_s"),
+    read_derivative("derivative_max_acceleration_rad_s2"),
+    read_derivative("derivative_filter_cutoff_hz")});
   use_detector_corners_ =
     root["pnp"] && root["pnp"]["use_detector_corners"]
       ? root["pnp"]["use_detector_corners"].as<bool>()
@@ -187,11 +198,16 @@ void AutoAimBridge::set_command_euler_deg(double yaw_deg, double pitch_deg)
 }
 
 void AutoAimBridge::set_absolute_reference_context(
-  std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request)
+  std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request,
+  bool time_sync_valid)
 {
   pose_epoch_ = pose_epoch;
   reference_time_ec_us_ = reference_time_ec_us;
   fire_request_ = fire_request;
+  time_sync_valid_ = time_sync_valid;
+  if (!time_sync_valid_) {
+    derivative_filter_.reset();
+  }
 }
 
 TrackResult AutoAimBridge::process_frame(
@@ -619,8 +635,23 @@ TrackResult AutoAimBridge::process_frame(
         result.aim_source = "current";
         result.aim_block_reason = "ready";
         if (protocol_ == config::SerialProtocol::absolute_inertial_v3) {
-          result.absolute_reference = make_angle_only_reference(
-            *selected->aim_point, pose_epoch_, reference_time_ec_us_, fire_request_);
+          const auto * trajectory = aimer_->trajectory_for_armor(selected->aim_point->armor_id);
+          if (trajectory != nullptr) {
+            TrajectoryReferenceContext context;
+            context.pose_epoch = pose_epoch_;
+            context.reference_time_ec_us = reference_time_ec_us_;
+            context.frame_time = timestamp;
+            context.target_id = static_cast<int>(target.name) * 16 + selected->aim_point->armor_id;
+            context.time_sync_valid = time_sync_valid_;
+            context.enable_velocity = enable_velocity_feedforward_;
+            context.enable_acceleration = enable_acceleration_feedforward_;
+            context.fire_request = fire_request_;
+            result.absolute_reference = derivative_filter_.make_reference(*trajectory, context);
+          } else {
+            derivative_filter_.reset();
+            result.absolute_reference = make_angle_only_reference(
+              *selected->aim_point, pose_epoch_, reference_time_ec_us_, false);
+          }
         } else {
           result.legacy_command = build_legacy_relative_command_for_selected(
             *selected, result.armors, target, timestamp);
@@ -687,6 +718,7 @@ TrackResult AutoAimBridge::process_frame(
 
   if (!result.aim_valid) {
     pitch_delta_ema_ = 0.0;
+    derivative_filter_.reset();
   }
 
   has_prev_frame_timestamp_ = true;

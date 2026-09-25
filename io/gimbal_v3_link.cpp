@@ -251,6 +251,12 @@ GimbalV3SendResult GimbalV3Link::send_checked(
     }
     if (!reference.time_sync_valid) {
       reference.fire_request = false;
+      reference.velocity_valid = false;
+      reference.acceleration_valid = false;
+      reference.yaw_rate_rad_s = 0.0;
+      reference.pitch_down_rate_rad_s = 0.0;
+      reference.yaw_acceleration_rad_s2 = 0.0;
+      reference.pitch_down_acceleration_rad_s2 = 0.0;
     }
   }
   const auto bytes = protocol::encode_reference(reference, reference_sequence_, vision_now_us());

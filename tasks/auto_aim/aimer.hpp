@@ -2,6 +2,7 @@
 #define AUTO_AIM__AIMER_HPP
 
 #include <Eigen/Dense>
+#include <array>
 #include <chrono>
 #include <list>
 #include <optional>
@@ -29,6 +30,14 @@ struct AimPoint
   double pitch_drop_rad = 0.0;
 };
 
+// Three independent ballistic solves from one target-state estimate, spaced
+// by the 100 Hz reference period. Samples retain the selected armor identity.
+struct AimTrajectory
+{
+  static constexpr double kStepS = 0.010;
+  std::array<AimPoint, 3> samples {};
+};
+
 std::pair<double, double> assemble_absolute_aim_deg(
   double look_yaw_rad, double look_pitch_rad, double gimbal_yaw_deg, double gimbal_pitch_deg);
 
@@ -49,6 +58,7 @@ public:
   AimPoint debug_aim_point;
   AimPoint debug_preview_point;
   std::vector<AimPoint> debug_candidate_points;
+  std::vector<AimTrajectory> debug_candidate_trajectories;
   bool debug_spin_mode = false;
   explicit Aimer(const std::string & config_path);
   static double catch_up_horizon_s(
@@ -61,6 +71,8 @@ public:
   io::Command aim(
     std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
     io::ShootMode shoot_mode, bool to_now = true);
+
+  const AimTrajectory * trajectory_for_armor(int armor_id) const;
 
 private:
   double yaw_offset_;

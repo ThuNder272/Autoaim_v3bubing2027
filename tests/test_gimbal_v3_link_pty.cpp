@@ -543,6 +543,40 @@ TEST_F(GimbalV3LinkPtyTest, AppliesFreshClockMappingWithoutInventingDerivativeVa
   EXPECT_LT(modular_delta(decoded->reference_time_ec_us, image_time), 16000);
 }
 
+TEST_F(GimbalV3LinkPtyTest, UnsyncedTransmissionClearsDerivativeFeedforwardAndFire)
+{
+  sf2::protocol::GimbalReference reference;
+  reference.pose_epoch = 6;
+  reference.control_enable = true;
+  reference.target_valid = true;
+  reference.fire_request = true;
+  reference.velocity_valid = true;
+  reference.acceleration_valid = true;
+  reference.yaw_rad = 0.4;
+  reference.pitch_down_rad = -0.2;
+  reference.yaw_rate_rad_s = 1.0;
+  reference.pitch_down_rate_rad_s = 0.5;
+  reference.yaw_acceleration_rad_s2 = 2.0;
+  reference.pitch_down_acceleration_rad_s2 = 1.0;
+
+  ASSERT_TRUE(link_->send(reference, vision_now_us()));
+  const auto frame = read_frame(master_fd_);
+  ASSERT_TRUE(frame.has_value());
+  const auto decoded = sf2::protocol::decode_reference(
+    std::span<const std::uint8_t>(frame->bytes, frame->size));
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_FALSE(decoded->time_sync_valid);
+  EXPECT_FALSE(decoded->fire_request);
+  EXPECT_FALSE(decoded->velocity_valid);
+  EXPECT_FALSE(decoded->acceleration_valid);
+  EXPECT_DOUBLE_EQ(decoded->yaw_rate_rad_s, 0.0);
+  EXPECT_DOUBLE_EQ(decoded->pitch_down_rate_rad_s, 0.0);
+  EXPECT_DOUBLE_EQ(decoded->yaw_acceleration_rad_s2, 0.0);
+  EXPECT_DOUBLE_EQ(decoded->pitch_down_acceleration_rad_s2, 0.0);
+  EXPECT_NEAR(decoded->yaw_rad, 0.4, 1e-6);
+  EXPECT_NEAR(decoded->pitch_down_rad, -0.2, 1e-6);
+}
+
 TEST_F(GimbalV3LinkPtyTest, CrcInvalidStateDoesNotPoisonSequenceHistory)
 {
   ASSERT_TRUE(synchronize_link(master_fd_, *link_));

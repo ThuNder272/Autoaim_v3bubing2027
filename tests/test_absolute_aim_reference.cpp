@@ -291,3 +291,68 @@ TEST(AbsoluteAimReference, NormalizesYawIntoProtocolDomain)
 
   EXPECT_NEAR(ref.yaw_rad, std::acos(-1.0), 1e-12);
 }
+
+TEST(AbsoluteAimReference, BridgePublishesSelectedTrajectoryAndClearsItOnSyncOrTargetLoss)
+{
+  auto yaml = bridge_yaml("absolute_inertial_v3");
+  const auto velocity_key = yaml.find("enable_velocity_feedforward: false");
+  ASSERT_NE(velocity_key, std::string::npos);
+  yaml.replace(velocity_key, std::string("enable_velocity_feedforward: false").size(),
+               "enable_velocity_feedforward: true");
+  yaml += "  derivative_max_rate_rad_s: 100\n"
+          "  derivative_max_acceleration_rad_s2: 10000\n"
+          "  derivative_filter_cutoff_hz: 10\n";
+  const auto yaml_path = write_temp_yaml(yaml);
+  struct TempYaml
+  {
+    std::string path;
+    ~TempYaml() { remove_if_exists(path); }
+  } guard{yaml_path};
+
+  const auto flat_path = sf2::tracking::config::create_flattened_config(yaml_path, "");
+  struct TempFlat
+  {
+    std::string path;
+    ~TempFlat() { remove_if_exists(path); }
+  } flat_guard{flat_path};
+  auto_aim::Solver probe_solver(flat_path);
+  probe_solver.set_R_gimbal2world(Eigen::Matrix3d::Identity());
+  const std::vector detections{detection_with_bbox_center(probe_solver, {320, 320})};
+
+  sf2::tracking::AutoAimBridge bridge(yaml_path);
+  const cv::Mat frame(640, 640, CV_8UC3);
+  const auto t0 = std::chrono::steady_clock::now();
+  sf2::tracking::TrackResult locked;
+  for (int i = 0; i < 8 && !locked.aim_valid; ++i) {
+    bridge.set_absolute_reference_context(9, 123000, true, true);
+    bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    locked = bridge.process_frame(
+      frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0, false);
+  }
+  ASSERT_TRUE(locked.aim_valid);
+  ASSERT_TRUE(locked.absolute_reference.has_value());
+  EXPECT_TRUE(locked.absolute_reference->velocity_valid);
+  EXPECT_FALSE(locked.absolute_reference->acceleration_valid);
+
+  bridge.set_absolute_reference_context(9, 123010, true, false);
+  bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+  const auto no_sync = bridge.process_frame(
+    frame, detections, t0 + std::chrono::milliseconds(40), 23.0, false);
+  ASSERT_TRUE(no_sync.absolute_reference.has_value());
+  EXPECT_FALSE(no_sync.absolute_reference->velocity_valid);
+  EXPECT_FALSE(no_sync.absolute_reference->fire_request);
+
+  bridge.set_absolute_reference_context(10, 123020, false, true);
+  bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+  const auto new_epoch = bridge.process_frame(
+    frame, detections, t0 + std::chrono::milliseconds(45), 23.0, false);
+  ASSERT_TRUE(new_epoch.absolute_reference.has_value());
+  EXPECT_EQ(new_epoch.absolute_reference->pose_epoch, 10u);
+  EXPECT_TRUE(new_epoch.absolute_reference->velocity_valid);
+
+  bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+  const auto lost = bridge.process_frame(
+    frame, {}, t0 + std::chrono::milliseconds(200), 23.0, false);
+  EXPECT_FALSE(lost.absolute_reference.has_value());
+  EXPECT_FALSE(lost.aim_valid);
+}

@@ -281,7 +281,8 @@ int Runtime::run()
       }
       const auto reference_time = gimbal_v3_->ec_time_for(frame_vision_time_us);
       bridge_.set_absolute_reference_context(
-        v3_pose_usable ? v3_pose->pose_epoch : 0u, reference_time.value_or(0u), false);
+        v3_pose_usable ? v3_pose->pose_epoch : 0u, reference_time.value_or(0u), false,
+        v3_clock_sync_valid && reference_time.has_value());
     }
 
     const auto detections = detector_.detect(frame);

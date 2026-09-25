@@ -17,6 +17,7 @@
 #include "tasks/auto_aim/armor.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
+#include "tracking/absolute_aim_reference.hpp"
 #include "tracking/bridge_config.hpp"
 #include "vision/detection_types.hpp"
 
@@ -91,7 +92,8 @@ public:
   void set_gimbal_euler_deg(double yaw_deg, double pitch_deg);
   void set_command_euler_deg(double yaw_deg, double pitch_deg);
   void set_absolute_reference_context(
-    std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request);
+    std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request,
+    bool time_sync_valid = true);
 
   TrackResult process_frame(
     const cv::Mat & frame, const std::vector<vision::Detection2D> & detections,
@@ -125,6 +127,10 @@ private:
   std::uint16_t pose_epoch_ = 0;
   std::uint32_t reference_time_ec_us_ = 0;
   bool fire_request_ = false;
+  bool time_sync_valid_ = false;
+  bool enable_velocity_feedforward_ = false;
+  bool enable_acceleration_feedforward_ = false;
+  AngularDerivativeFilter derivative_filter_{{}};
   bool use_detector_corners_ = true;
   double bbox_shrink_ = 1.0;
   double aim_detection_delta_base_px_ = 140.0;

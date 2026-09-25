@@ -169,6 +169,7 @@ io::Command Aimer::aim(
   debug_aim_point = {};
   debug_preview_point = {};
   debug_candidate_points.clear();
+  debug_candidate_trajectories.clear();
   if (targets.empty()) {
     spin_mode_ = false;
     debug_spin_mode = false;
@@ -194,9 +195,20 @@ io::Command Aimer::aim(
   debug_preview_point = build_preview_point(target, ranked_ids);
   debug_aim_point = debug_preview_point;
   for (const auto armor_id : ranked_ids) {
-    auto candidate = solve_aim_point(target, future, bullet_speed, armor_id);
-    if (candidate.valid) {
-      debug_candidate_points.push_back(candidate);
+    AimTrajectory trajectory;
+    for (std::size_t i = 0; i < trajectory.samples.size(); ++i) {
+      auto sample_target = target;
+      const auto sample_time = future + std::chrono::microseconds(
+        static_cast<int>(i * AimTrajectory::kStepS * 1e6));
+      if (i != 0) {
+        sample_target.predict(sample_time);
+      }
+      trajectory.samples[i] = solve_aim_point(
+        sample_target, sample_time, bullet_speed, armor_id);
+    }
+    if (trajectory.samples[0].valid) {
+      debug_candidate_points.push_back(trajectory.samples[0]);
+      debug_candidate_trajectories.push_back(trajectory);
     }
   }
 
@@ -206,6 +218,16 @@ io::Command Aimer::aim(
 
   debug_aim_point = debug_candidate_points.front();
   return {true, false, debug_aim_point.yaw, debug_aim_point.pitch};
+}
+
+const AimTrajectory * Aimer::trajectory_for_armor(int armor_id) const
+{
+  for (const auto & trajectory : debug_candidate_trajectories) {
+    if (trajectory.samples[0].armor_id == armor_id) {
+      return &trajectory;
+    }
+  }
+  return nullptr;
 }
 
 io::Command Aimer::aim(
