@@ -37,6 +37,13 @@ bool V3RuntimePolicy::control_enable(const bool requested) const
   return v3_control_enable_ && requested;
 }
 
+std::uint32_t V3RuntimePolicy::reference_vision_time_us(
+  const tracking::TrackResult & result, std::uint32_t frame_vision_time_us)
+{
+  return result.absolute_reference && result.absolute_reference_vision_time_us ?
+    *result.absolute_reference_vision_time_us : frame_vision_time_us;
+}
+
 bool V3RuntimePolicy::fire_allowed(
   const protocol::GimbalState & state, const protocol::GimbalReference & reference,
   const bool state_fresh, const bool clock_sync_valid) const
@@ -473,7 +480,9 @@ int Runtime::run()
         desired_reference->control_enable = true;
         desired_reference->fire_request = true;
         v3_publisher_->update(
-          {*desired_reference, frame_vision_time_us, track_result.aim_command_armor_id});
+          {*desired_reference,
+            V3RuntimePolicy::reference_vision_time_us(track_result, frame_vision_time_us),
+            track_result.aim_command_armor_id});
         debug_state.has_target = desired_reference->target_valid;
         debug_state.yaw_deg = desired_reference->yaw_rad * 180.0 / std::numbers::pi;
         debug_state.pitch_deg =

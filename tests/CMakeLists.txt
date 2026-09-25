@@ -45,6 +45,13 @@ add_sf2_test(test_bridge_pose_lifecycle sf2_tracking)
 add_sf2_test(test_aim_pixel_center sf2_tracking)
 add_sf2_test(test_absolute_aim_reference sf2_tracking)
 add_sf2_test(test_absolute_aim_trajectory sf2_tracking)
+target_sources(test_absolute_aim_trajectory PRIVATE
+  ${CMAKE_SOURCE_DIR}/firmware/gimbal_ec_v3/App/Src/V3AimControl.c
+)
+target_include_directories(test_absolute_aim_trajectory PRIVATE
+  ${CMAKE_SOURCE_DIR}/firmware/gimbal_ec_v3/App/Inc
+  ${CMAKE_SOURCE_DIR}/shared/gimbal_protocol
+)
 add_sf2_test(test_fire_controller sf2_tracking)
 add_sf2_test(test_v3_config sf2_tracking)
 add_sf2_test(test_v3_runtime_policy sf2_app util)

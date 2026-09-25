@@ -41,6 +41,7 @@ AngularDerivativeFilter::AngularDerivativeFilter(AngularDerivativeConfig config)
 void AngularDerivativeFilter::reset()
 {
   initialized_ = false;
+  acceleration_initialized_ = false;
   yaw_rate_ = pitch_rate_ = yaw_acceleration_ = pitch_acceleration_ = 0.0;
 }
 
@@ -113,19 +114,16 @@ protocol::GimbalReference AngularDerivativeFilter::make_reference(
   const bool acceleration_clamped = max_acceleration <= 0.0 ||
     std::abs(yaw_acceleration) > max_acceleration ||
     std::abs(pitch_acceleration) > max_acceleration;
-  if (rate_clamped || acceleration_clamped) {
+  if (rate_clamped) {
     reset();
-    velocity_reason_ = rate_clamped ? DerivativeReason::rate_limit :
-      (context.enable_velocity ? DerivativeReason::none : DerivativeReason::disabled);
-    acceleration_reason_ = rate_clamped ? DerivativeReason::rate_limit :
-      DerivativeReason::acceleration_limit;
+    velocity_reason_ = acceleration_reason_ = DerivativeReason::rate_limit;
     reference.yaw_rate_rad_s = std::clamp(yaw_rate, -max_rate, max_rate);
     reference.pitch_down_rate_rad_s = std::clamp(pitch_rate, -max_rate, max_rate);
     reference.yaw_acceleration_rad_s2 = std::clamp(
       yaw_acceleration, -max_acceleration, max_acceleration);
     reference.pitch_down_acceleration_rad_s2 = std::clamp(
       pitch_acceleration, -max_acceleration, max_acceleration);
-    reference.velocity_valid = context.enable_velocity && !rate_clamped;
+    reference.velocity_valid = false;
     if (!context.enable_velocity) {
       reference.yaw_rate_rad_s = 0.0;
       reference.pitch_down_rate_rad_s = 0.0;
@@ -143,12 +141,38 @@ protocol::GimbalReference AngularDerivativeFilter::make_reference(
     : 1.0;
   yaw_rate_ += alpha * (yaw_rate - yaw_rate_);
   pitch_rate_ += alpha * (pitch_rate - pitch_rate_);
-  yaw_acceleration_ += alpha * (yaw_acceleration - yaw_acceleration_);
-  pitch_acceleration_ += alpha * (pitch_acceleration - pitch_acceleration_);
   initialized_ = true;
   previous_time_ = context.frame_time;
   previous_target_id_ = context.target_id;
   previous_epoch_ = context.pose_epoch;
+
+  if (acceleration_clamped) {
+    acceleration_initialized_ = false;
+    yaw_acceleration_ = pitch_acceleration_ = 0.0;
+    reference.yaw_rate_rad_s = std::clamp(yaw_rate_, -max_rate, max_rate);
+    reference.pitch_down_rate_rad_s = std::clamp(pitch_rate_, -max_rate, max_rate);
+    reference.yaw_acceleration_rad_s2 = std::clamp(
+      yaw_acceleration, -max_acceleration, max_acceleration);
+    reference.pitch_down_acceleration_rad_s2 = std::clamp(
+      pitch_acceleration, -max_acceleration, max_acceleration);
+    reference.velocity_valid = context.enable_velocity;
+    velocity_reason_ = context.enable_velocity ? DerivativeReason::none : DerivativeReason::disabled;
+    acceleration_reason_ = DerivativeReason::acceleration_limit;
+    if (!context.enable_velocity) {
+      reference.yaw_rate_rad_s = reference.pitch_down_rate_rad_s = 0.0;
+    }
+    if (!context.enable_acceleration || !reference.velocity_valid) {
+      reference.yaw_acceleration_rad_s2 =
+        reference.pitch_down_acceleration_rad_s2 = 0.0;
+    }
+    reference.fire_request = false;
+    return reference;
+  }
+
+  const double acceleration_alpha = acceleration_initialized_ ? alpha : 1.0;
+  yaw_acceleration_ += acceleration_alpha * (yaw_acceleration - yaw_acceleration_);
+  pitch_acceleration_ += acceleration_alpha * (pitch_acceleration - pitch_acceleration_);
+  acceleration_initialized_ = true;
 
   reference.yaw_rate_rad_s = std::clamp(yaw_rate_, -max_rate, max_rate);
   reference.pitch_down_rate_rad_s = std::clamp(pitch_rate_, -max_rate, max_rate);

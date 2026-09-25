@@ -323,14 +323,22 @@ TEST(AbsoluteAimReference, BridgePublishesSelectedTrajectoryAndClearsItOnSyncOrT
   const cv::Mat frame(640, 640, CV_8UC3);
   const auto t0 = std::chrono::steady_clock::now();
   sf2::tracking::TrackResult locked;
+  auto locked_frame_time = t0;
   for (int i = 0; i < 8 && !locked.aim_valid; ++i) {
     bridge.set_absolute_reference_context(9, 123000, true, true);
     bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    locked_frame_time = t0 + std::chrono::milliseconds(i * 5);
     locked = bridge.process_frame(
-      frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0, false);
+      frame, detections, locked_frame_time, 23.0, false);
   }
   ASSERT_TRUE(locked.aim_valid);
   ASSERT_TRUE(locked.absolute_reference.has_value());
+  ASSERT_TRUE(locked.absolute_reference_vision_time_us.has_value());
+  const auto expected_vision_time = static_cast<std::uint32_t>(
+    std::chrono::duration_cast<std::chrono::microseconds>(
+      (locked_frame_time + std::chrono::milliseconds(5)).time_since_epoch()).count());
+  EXPECT_EQ(*locked.absolute_reference_vision_time_us, expected_vision_time);
+  EXPECT_EQ(locked.absolute_reference->reference_time_ec_us, 128000u);
   EXPECT_TRUE(locked.absolute_reference->velocity_valid);
   EXPECT_FALSE(locked.absolute_reference->acceleration_valid);
 

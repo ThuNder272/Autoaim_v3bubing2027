@@ -59,6 +59,7 @@ public:
 private:
   AngularDerivativeConfig config_;
   bool initialized_ = false;
+  bool acceleration_initialized_ = false;
   std::chrono::steady_clock::time_point previous_time_ {};
   int previous_target_id_ = -1;
   std::uint16_t previous_epoch_ = 0;

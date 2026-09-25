@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -185,10 +186,12 @@ io::Command Aimer::aim(
   if (bullet_speed < 14) bullet_speed = 23;
 
   // Catch-up is pipeline latency on the frame clock, not wall minus media PTS.
-  auto future = timestamp;
-  const double dt = catch_up_horizon_s(
-    timestamp, std::chrono::steady_clock::now(), to_now, delay_time);
-  future += std::chrono::microseconds(static_cast<int>(dt * 1e6));
+  const double catch_up_s = catch_up_horizon_s(
+    timestamp, std::chrono::steady_clock::now(), to_now, 0.0);
+  const auto reference_epoch = timestamp + std::chrono::microseconds(
+    static_cast<std::int64_t>(std::llround(catch_up_s * 1e6)));
+  const auto future = timestamp + std::chrono::microseconds(
+    static_cast<std::int64_t>(std::llround((catch_up_s + delay_time) * 1e6)));
   target.predict(future);
 
   const auto ranked_ids = rank_armor_ids(target);
@@ -196,6 +199,8 @@ io::Command Aimer::aim(
   debug_aim_point = debug_preview_point;
   for (const auto armor_id : ranked_ids) {
     AimTrajectory trajectory;
+    trajectory.reference_epoch = reference_epoch;
+    trajectory.sample_time = future;
     for (std::size_t i = 0; i < trajectory.samples.size(); ++i) {
       auto sample_target = target;
       const auto sample_time = future + std::chrono::microseconds(

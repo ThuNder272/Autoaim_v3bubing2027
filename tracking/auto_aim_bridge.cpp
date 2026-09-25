@@ -647,6 +647,13 @@ TrackResult AutoAimBridge::process_frame(
             context.enable_acceleration = enable_acceleration_feedforward_;
             context.fire_request = fire_request_;
             result.absolute_reference = derivative_filter_.make_reference(*trajectory, context);
+            const auto epoch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+              trajectory->reference_epoch.time_since_epoch()).count();
+            const auto offset_us = std::chrono::duration_cast<std::chrono::microseconds>(
+              trajectory->reference_epoch - timestamp).count();
+            result.absolute_reference_vision_time_us = static_cast<std::uint32_t>(epoch_us);
+            result.absolute_reference->reference_time_ec_us +=
+              static_cast<std::uint32_t>(offset_us);
           } else {
             derivative_filter_.reset();
             result.absolute_reference = make_angle_only_reference(
@@ -719,6 +726,7 @@ TrackResult AutoAimBridge::process_frame(
   if (!result.aim_valid) {
     pitch_delta_ema_ = 0.0;
     derivative_filter_.reset();
+    result.absolute_reference_vision_time_us.reset();
   }
 
   has_prev_frame_timestamp_ = true;

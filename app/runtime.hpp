@@ -69,6 +69,8 @@ public:
   V3RuntimePolicy(bool v3_control_enable, std::uint16_t state_timeout_ms);
 
   bool control_enable(bool requested) const;
+  static std::uint32_t reference_vision_time_us(
+    const tracking::TrackResult & result, std::uint32_t frame_vision_time_us);
   bool fire_allowed(
     const protocol::GimbalState & state, const protocol::GimbalReference & reference,
     bool state_fresh, bool clock_sync_valid) const;

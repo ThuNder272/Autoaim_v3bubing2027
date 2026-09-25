@@ -205,6 +205,19 @@ TEST(V3RuntimePolicy, ShadowClearsOnlyControlAndFire)
   EXPECT_DOUBLE_EQ(output.pitch_down_rad, input.pitch_down_rad);
 }
 
+TEST(V3RuntimePolicy, PublishesSelectedTrajectoryEpochButUsesFrameTimeForHold)
+{
+  sf2::tracking::TrackResult result;
+  result.absolute_reference = tracking_reference();
+  result.absolute_reference_vision_time_us = 205000u;
+  EXPECT_EQ(V3RuntimePolicy::reference_vision_time_us(result, 200000u), 205000u);
+  result.absolute_reference.reset();
+  EXPECT_EQ(V3RuntimePolicy::reference_vision_time_us(result, 200000u), 200000u);
+  result.absolute_reference = tracking_reference();
+  result.absolute_reference_vision_time_us = 0u;
+  EXPECT_EQ(V3RuntimePolicy::reference_vision_time_us(result, 200000u), 0u);
+}
+
 TEST(V3RuntimePolicy, FireSafetyRejectsEpochAgeSyncModeAndFaultFlags)
 {
   V3RuntimePolicy policy(true, 50);

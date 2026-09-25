@@ -35,6 +35,10 @@ struct AimPoint
 struct AimTrajectory
 {
   static constexpr double kStepS = 0.010;
+  // Sample[0] includes intentional prediction lead. The EC extrapolates from
+  // reference_epoch, after capture-to-processing catch-up but before that lead.
+  std::chrono::steady_clock::time_point reference_epoch {};
+  std::chrono::steady_clock::time_point sample_time {};
   std::array<AimPoint, 3> samples {};
 };
 
