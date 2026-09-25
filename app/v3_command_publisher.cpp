@@ -196,6 +196,9 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   record.send_status = send_result.status;
   if (send_result.sent()) {
     record.sent_reference = send_result.reference;
+    if (snapshot_current && send_result.reference.target_valid) {
+      record.sent_aim_point = snapshot->value.aim_point;
+    }
     record.command_sequence = send_result.sequence;
     record.clock_offset_us = send_result.clock_offset_us;
     record.clock_rtt_us = send_result.clock_rtt_us;
@@ -383,6 +386,17 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
   debug.v3_reference_sent = record.reference_sent;
   if (record.reference_sent && record.sent_reference) {
     debug.v3_control_enable = record.sent_reference->control_enable;
+    debug.v3_target_valid = record.sent_reference->target_valid;
+    if (debug.v3_target_valid && record.sent_aim_point && record.sent_aim_point->valid) {
+      const auto & point = *record.sent_aim_point;
+      const auto planar = std::hypot(point.xyza.x(), point.xyza.y());
+      if (point.xyza.allFinite() && std::isfinite(point.pitch_drop_rad) && planar > 1e-6) {
+        debug.v3_pitch_evidence_valid = true;
+        debug.v3_aim_planar_range_m = planar;
+        debug.v3_aim_world_z_m = point.xyza.z();
+        debug.v3_aim_ballistic_pitch_down_rad = -point.pitch_drop_rad;
+      }
+    }
     debug.v3_fire_request = record.sent_reference->fire_request;
     debug.v3_pose_epoch = record.sent_reference->pose_epoch;
     debug.v3_reference_time_ec_us = record.sent_reference->reference_time_ec_us;
@@ -480,6 +494,11 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_reference_sent = false;
   debug.v3_control_enable = false;
   debug.v3_fire_request = false;
+  debug.v3_target_valid = false;
+  debug.v3_pitch_evidence_valid = false;
+  debug.v3_aim_planar_range_m = invalid;
+  debug.v3_aim_world_z_m = invalid;
+  debug.v3_aim_ballistic_pitch_down_rad = invalid;
   debug.v3_pose_epoch = invalid;
   debug.v3_reference_time_ec_us = invalid;
   debug.v3_command_sequence = invalid;

@@ -33,6 +33,8 @@ struct TrackResult
   protocol::AimPacketCommand legacy_command;
   std::optional<protocol::GimbalReference> absolute_reference;
   std::optional<std::uint32_t> absolute_reference_vision_time_us;
+  // Independent ballistic/geometry evidence for the selected reference sample.
+  std::optional<auto_aim::AimPoint> absolute_aim_point;
   std::list<auto_aim::Armor> armors;
   std::list<auto_aim::Target> targets;
   std::vector<std::vector<cv::Point2f>> tracked_polygons;

@@ -279,6 +279,11 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_clock_offset_us << ','
     << trace.v3_clock_rtt_us << ','
     << trace.v3_clock_sync_valid << ','
+    << trace.v3_target_valid << ','
+    << trace.v3_pitch_evidence_valid << ','
+    << trace.v3_aim_planar_range_m << ','
+    << trace.v3_aim_world_z_m << ','
+    << trace.v3_aim_ballistic_pitch_down_rad << ','
     << trace.v3_trace_complete
     << '\n';
 
@@ -379,7 +384,9 @@ void FrameTraceWriter::write_header()
     << "v3_link_post_lock_unsynced_state_frames_total,"
     << "v3_link_unsafe_rejected_state_frames_total,"
     << "v3_link_state_frames_total,v3_link_telemetry_frames_total,"
-    << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid,v3_trace_complete\n";
+    << "v3_clock_offset_us,v3_clock_rtt_us,v3_clock_sync_valid,"
+    << "v3_target_valid,v3_pitch_evidence_valid,v3_aim_planar_range_m,"
+    << "v3_aim_world_z_m,v3_aim_ballistic_pitch_down_rad,v3_trace_complete\n";
 }
 
 FrameTrace FrameTrace::build(
@@ -507,6 +514,11 @@ FrameTrace FrameTrace::build(
   trace.v3_reference_sent = debug_state.v3_reference_sent;
   trace.v3_control_enable = debug_state.v3_control_enable;
   trace.v3_fire_request = debug_state.v3_fire_request;
+  trace.v3_target_valid = debug_state.v3_target_valid;
+  trace.v3_pitch_evidence_valid = debug_state.v3_pitch_evidence_valid;
+  trace.v3_aim_planar_range_m = debug_state.v3_aim_planar_range_m;
+  trace.v3_aim_world_z_m = debug_state.v3_aim_world_z_m;
+  trace.v3_aim_ballistic_pitch_down_rad = debug_state.v3_aim_ballistic_pitch_down_rad;
   trace.v3_pose_epoch = debug_state.v3_pose_epoch;
   trace.v3_reference_time_ec_us = debug_state.v3_reference_time_ec_us;
   trace.v3_command_sequence = debug_state.v3_command_sequence;

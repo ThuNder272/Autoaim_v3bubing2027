@@ -53,6 +53,7 @@ configs/.probe_*.yaml
 
 /build*/
 /firmware/gimbal_ec_v3/build/
+/firmware/gimbal_ec_v3/tests/host/build-final/
 /sessions/
 *.csv
 *.bin

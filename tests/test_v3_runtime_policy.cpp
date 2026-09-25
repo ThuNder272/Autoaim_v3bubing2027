@@ -1031,15 +1031,33 @@ TEST(V3RuntimePolicy, TransactionRecordsAreConsumedExactlyOnce)
     sf2::tracking::FireController controller(path);
     sf2::app::V3CommandPublisher publisher(
       link, controller, false, std::chrono::milliseconds(10), false);
-    publisher.update({tracking_reference(), vision_now_us(), 3});
+    auto_aim::AimPoint point;
+    point.valid = true;
+    point.xyza = Eigen::Vector4d(3, 4, .25, 0);
+    point.pitch_drop_rad = .04;
+    publisher.update({tracking_reference(), vision_now_us(), 3, point});
     publisher.publish_once();
+    point.xyza.z() = 2.0;
+    publisher.update({tracking_reference(), vision_now_us(), 3, point});
     publisher.publish_once();
 
     const auto records = publisher.drain_records();
     ASSERT_EQ(records.size(), 2u);
     EXPECT_LT(records[0].transaction_sequence, records[1].transaction_sequence);
     EXPECT_TRUE(records[0].reference_sent);
+    ASSERT_TRUE(records[0].sent_aim_point.has_value());
+    EXPECT_DOUBLE_EQ(records[0].sent_aim_point->xyza.z(), .25);
+    sf2::app::DebugFrameState debug;
+    sf2::app::populate_v3_debug(debug, records[0]);
+    sf2::tracking::TrackResult newer_frame;
+    newer_frame.aim_pitch_drop_rad = 2.0;
+    const auto trace = sf2::app::FrameTrace::build(
+      cv::Size{}, std::chrono::steady_clock::now(), {}, {}, newer_frame, debug);
+    EXPECT_TRUE(trace.v3_pitch_evidence_valid);
+    EXPECT_DOUBLE_EQ(trace.v3_aim_world_z_m, .25);
+    EXPECT_DOUBLE_EQ(trace.v3_aim_ballistic_pitch_down_rad, -.04);
     EXPECT_FALSE(records[1].reference_sent);
+    EXPECT_FALSE(records[1].sent_aim_point.has_value());
     EXPECT_EQ(records[1].send_status, sf2::io::GimbalV3SendStatus::rate_limited);
     EXPECT_TRUE(publisher.drain_records().empty());
   }
@@ -1477,6 +1495,11 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
   record.sent_reference = tracking_reference();
   record.sent_reference->control_enable = false;
   record.sent_reference->fire_request = false;
+  auto_aim::AimPoint evidence;
+  evidence.valid = true;
+  evidence.xyza = Eigen::Vector4d(3, 4, .25, 0);
+  evidence.pitch_drop_rad = .04;
+  record.sent_aim_point = evidence;
   record.sent_reference->velocity_valid = true;
   record.sent_reference->acceleration_valid = true;
   record.sent_reference->yaw_acceleration_rad_s2 = 0.08;
@@ -1518,6 +1541,11 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
 
   EXPECT_FALSE(debug.v3_control_enable);
   EXPECT_FALSE(debug.v3_fire_request);
+  EXPECT_TRUE(debug.v3_target_valid);
+  EXPECT_TRUE(debug.v3_pitch_evidence_valid);
+  EXPECT_DOUBLE_EQ(debug.v3_aim_planar_range_m, 5);
+  EXPECT_DOUBLE_EQ(debug.v3_aim_world_z_m, .25);
+  EXPECT_DOUBLE_EQ(debug.v3_aim_ballistic_pitch_down_rad, -.04);
   EXPECT_TRUE(debug.v3_velocity_valid);
   EXPECT_TRUE(debug.v3_acceleration_valid);
   EXPECT_DOUBLE_EQ(debug.v3_yaw_acc_ref_rad_s2, 0.08);
@@ -1552,6 +1580,8 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
   debug.v3_status_flags = 1u << 7;
   sf2::app::clear_v3_transaction_debug(debug);
   EXPECT_EQ(debug.v3_status_flags, 0u);
+  EXPECT_FALSE(debug.v3_pitch_evidence_valid);
+  EXPECT_TRUE(std::isnan(debug.v3_aim_world_z_m));
 }
 
 TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
@@ -1583,6 +1613,11 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_command_sequence = 19;
     trace.v3_yaw_ref_rad = 1.25;
     trace.v3_pitch_ref_rad = -0.2;
+    trace.v3_target_valid = true;
+    trace.v3_pitch_evidence_valid = true;
+    trace.v3_aim_planar_range_m = 5;
+    trace.v3_aim_world_z_m = .25;
+    trace.v3_aim_ballistic_pitch_down_rad = -.04;
     trace.v3_velocity_valid = true;
     trace.v3_acceleration_valid = true;
     trace.v3_yaw_acc_ref_rad_s2 = 0.08;
@@ -1739,6 +1774,11 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   EXPECT_EQ(value_for("v3_yaw_rate_error_rad_s"), "0.040000");
   EXPECT_EQ(value_for("v3_pitch_rate_error_rad_s"), "-0.020000");
   EXPECT_EQ(value_for("v3_trace_complete"), "0");
+  EXPECT_EQ(value_for("v3_target_valid"), "1");
+  EXPECT_EQ(value_for("v3_pitch_evidence_valid"), "1");
+  EXPECT_EQ(value_for("v3_aim_planar_range_m"), "5.000000");
+  EXPECT_EQ(value_for("v3_aim_world_z_m"), "0.250000");
+  EXPECT_EQ(value_for("v3_aim_ballistic_pitch_down_rad"), "-0.040000");
   EXPECT_EQ(value_for("v3_link_crc_errors_total"), "13");
   EXPECT_EQ(value_for("v3_link_invalid_quaternion_frames_total"), "14");
   EXPECT_EQ(value_for("v3_link_duplicate_state_frames_total"), "15");

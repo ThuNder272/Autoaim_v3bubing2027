@@ -334,6 +334,10 @@ TEST(AbsoluteAimReference, BridgePublishesSelectedTrajectoryAndClearsItOnSyncOrT
   ASSERT_TRUE(locked.aim_valid);
   ASSERT_TRUE(locked.absolute_reference.has_value());
   ASSERT_TRUE(locked.absolute_reference_vision_time_us.has_value());
+  ASSERT_TRUE(locked.absolute_aim_point.has_value());
+  EXPECT_EQ(locked.absolute_aim_point->armor_id, locked.aim_command_armor_id);
+  EXPECT_NEAR(-locked.absolute_aim_point->pitch,
+              locked.absolute_reference->pitch_down_rad, 1e-9);
   const auto expected_vision_time = static_cast<std::uint32_t>(
     std::chrono::duration_cast<std::chrono::microseconds>(
       (locked_frame_time + std::chrono::milliseconds(5)).time_since_epoch()).count());
@@ -362,5 +366,6 @@ TEST(AbsoluteAimReference, BridgePublishesSelectedTrajectoryAndClearsItOnSyncOrT
   const auto lost = bridge.process_frame(
     frame, {}, t0 + std::chrono::milliseconds(200), 23.0, false);
   EXPECT_FALSE(lost.absolute_reference.has_value());
+  EXPECT_FALSE(lost.absolute_aim_point.has_value());
   EXPECT_FALSE(lost.aim_valid);
 }

@@ -482,7 +482,7 @@ int Runtime::run()
         v3_publisher_->update(
           {*desired_reference,
             V3RuntimePolicy::reference_vision_time_us(track_result, frame_vision_time_us),
-            track_result.aim_command_armor_id});
+            track_result.aim_command_armor_id, track_result.absolute_aim_point});
         debug_state.has_target = desired_reference->target_valid;
         debug_state.yaw_deg = desired_reference->yaw_rad * 180.0 / std::numbers::pi;
         debug_state.pitch_deg =

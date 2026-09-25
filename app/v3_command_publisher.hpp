@@ -16,6 +16,7 @@
 #include "io/gimbal_v3_link.hpp"
 #include "protocol/gimbal_v3.hpp"
 #include "tracking/fire_controller.hpp"
+#include "tasks/auto_aim/aimer.hpp"
 
 namespace sf2
 {
@@ -27,6 +28,7 @@ struct V3CommandSnapshot
   protocol::GimbalReference reference;
   std::uint32_t vision_time_us = 0;
   int target_id = -1;
+  std::optional<auto_aim::AimPoint> aim_point;
 };
 
 struct V3PublishRecord
@@ -36,6 +38,8 @@ struct V3PublishRecord
   bool reference_sent = false;
   io::GimbalV3SendStatus send_status = io::GimbalV3SendStatus::failed;
   std::optional<protocol::GimbalReference> sent_reference;
+  // Copied from the same snapshot as sent_reference, never from the drawing frame.
+  std::optional<auto_aim::AimPoint> sent_aim_point;
   std::optional<io::GimbalV3StateSample> state_sample;
   std::optional<protocol::ControlTelemetry> telemetry;
   std::optional<io::GimbalV3TelemetrySample> telemetry_sample;

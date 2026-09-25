@@ -162,6 +162,11 @@ struct FrameTrace
   bool v3_reference_sent = false;
   bool v3_control_enable = false;
   bool v3_fire_request = false;
+  bool v3_target_valid = false;
+  bool v3_pitch_evidence_valid = false;
+  double v3_aim_planar_range_m = 0.0;
+  double v3_aim_world_z_m = 0.0;
+  double v3_aim_ballistic_pitch_down_rad = 0.0;
   double v3_pose_epoch = 0.0;
   double v3_reference_time_ec_us = 0.0;
   double v3_command_sequence = 0.0;
