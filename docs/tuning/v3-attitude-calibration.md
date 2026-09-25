@@ -63,11 +63,16 @@ up:    min(delta_pitch) < -5 deg, max|delta_yaw| < 1 deg
 
 - Stillness: window duration ≥ 60 s, yaw and pitch peak-to-peak ≤ 0.5 deg,
   and quaternion agreement holds.
-- Epoch reset (when `--epoch-reset` is supplied): `pose_epoch` increments by
-  exactly one, post-reset yaw/pitch are near zero, and any stale reference
-  epoch after the change shows `POSE_EPOCH_MISMATCH` with `fire_request=0`.
-- Missing columns, empty traces, NaN/Inf, or non-increasing timestamps fail
-  closed (CLI exit 2).
+- Epoch reset: `pose_epoch` makes exactly one ordered uint16 increment
+  (including `65535 → 0`), the first post-reset yaw/pitch are near zero, and
+  the trace shows a reference from the old epoch actually sent after the
+  reset (`v3_event_new=1`, `v3_reference_sent=1`, `v3_send_status=0`). A later,
+  distinct EC state must set `POSE_EPOCH_MISMATCH` (status bit 8); every
+  post-reset EC state must have `FIRE_OUTPUT` (status bit 7) clear. The host
+  `v3_fire_request` field does not prove whether the EC fired.
+- Missing columns, empty traces, NaN/Inf, non-increasing distinct-state
+  timestamps, or changed duplicates fail closed (CLI exit 2). Identical
+  cached state samples on consecutive publisher rows are allowed.
 
 Synthetic unit tests cover the four motions, wrong-sign and cross-axis
 failures, quaternion agreement, stillness, chassis-fixed-gun non-motion, epoch
@@ -104,8 +109,17 @@ python3 tools/check_v3_attitude.py \
   --right START:END \
   --down START:END \
   --up START:END \
+  --epoch-reset START:END \
   --output build/v3_attitude_report.json
 ```
+
+This is the full-gate command. Its stillness window must contain at least
+60 seconds of distinct EC states, even if a shorter
+`--stillness-min-duration-s` is supplied. Mark `--epoch-reset` from before
+the single re-zero through a deliberately sent old-epoch reference and a
+later EC state reporting its rejection. If collecting motion windows before
+the re-zero experiment, run a partial check with `--partial` first; its
+result is not a full-gate pass.
 
 **Status: `HARDWARE_GATE_PENDING`** — no physical motion capture has been
 performed in this software session.

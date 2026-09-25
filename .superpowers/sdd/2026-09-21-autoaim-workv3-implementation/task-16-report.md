@@ -116,3 +116,56 @@ No physical re-zero was performed or claimed.
 ## Report path
 
 `/home/ubuntu22/Astra/Autoaim_workv3/.superpowers/sdd/2026-09-21-autoaim-workv3-implementation/task-16-report.md`
+
+## Independent review fix round 1 (2026-09-25)
+
+Reviewed findings addressed in the software checker:
+
+- The epoch gate now requires a transaction row with a reference actually sent
+  from the prior epoch, followed by a distinct later EC state setting
+  `POSE_EPOCH_MISMATCH`. It rejects missing stale-command or response evidence.
+  It checks EC `FIRE_OUTPUT` bit 7 on every post-reset state, not host
+  `v3_fire_request`. Identical cached state samples on consecutive publisher
+  rows are accepted; changed duplicates remain malformed.
+- Epoch validation requires exactly one ordered uint16 increment, including
+  `65535 → 0`; oscillation between two values fails.
+- Stillness duration input must be finite and positive. Full-gate mode enforces
+  at least 60 s even when a smaller CLI/API value is supplied; partial mode
+  retains a configurable shorter diagnostic window.
+- The calibration command now supplies `--epoch-reset` and explains the sent
+  stale reference and later EC response needed in that window.
+
+RED evidence, before the corresponding fixes:
+
+```text
+PATH=/usr/bin:$PATH python3 -m pytest tests/test_check_v3_attitude.py -q -k 'requires_a_sent_old_epoch_reference or rejects_unsent_stale_reference or requires_fresh_mismatch_state_after_stale_send or rejects_ec_fire_output_even_without_host_fire_request'
+4 failed, 25 deselected (exit 1): old checker returned epoch_reset_ok=True.
+
+PATH=/usr/bin:$PATH python3 -m pytest tests/test_check_v3_attitude.py -q -k 'invalid_stillness_duration or full_gate_cannot_lower'
+5 failed, 33 deselected (exit 1): invalid values were accepted and a one-second full-gate window passed.
+
+PATH=/usr/bin:$PATH python3 -m pytest tests/test_check_v3_attitude.py -q -k 'repeated_transitions or single_uint16_wrap'
+3 failed, 35 deselected (exit 1) with the old min/max transition check temporarily restored: oscillation passed and wrap failed. The ordered check was then restored.
+```
+
+GREEN / final focused verification:
+
+```text
+PATH=/usr/bin:$PATH python3 -m pytest tests/test_check_v3_attitude.py -q
+40 passed in 0.57s (exit 0)
+
+git diff --check
+exit 0
+```
+
+Changed files: `tools/check_v3_attitude.py`,
+`tests/test_check_v3_attitude.py`, and
+`docs/tuning/v3-attitude-calibration.md`. This report records the fix.
+
+Self-review: the sent-reference fields are populated by
+`populate_v3_debug` only when `V3CommandPublisher` reports a successful send;
+EC status bits come from its latest state sample, which can be cached across
+publisher events. The checker therefore demands a later distinct state for
+rejection evidence. A complete physical trace and the measured mounting
+quaternion are still **HARDWARE_GATE_PENDING**. The mounting constant remains
+identity and live control remains disabled.

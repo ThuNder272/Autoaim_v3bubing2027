@@ -53,6 +53,9 @@ OPTIONAL_COLUMNS = {
     "v3_yaw_rate_actual_rad_s",
     "v3_pitch_rate_actual_rad_s",
     "v3_status_flags",
+    "v3_event_new",
+    "v3_reference_sent",
+    "v3_send_status",
     "v3_pose_epoch",
     "v3_fire_request",
 }
@@ -64,6 +67,7 @@ CROSS_AXIS_MAX_DEG = 1.0
 STILLNESS_MAX_PEAK_TO_PEAK_DEG = 0.5
 DEFAULT_STILLNESS_MIN_DURATION_S = 60.0
 EPOCH_ZERO_ANGLE_LIMIT_DEG = 0.5
+FIRE_OUTPUT_FLAG = 1 << 7
 POSE_EPOCH_MISMATCH_FLAG = 1 << 8
 NANOSECONDS_PER_SECOND = 1_000_000_000
 DEG = 180.0 / math.pi
@@ -182,13 +186,21 @@ def _load_rows(path: Path) -> list[dict]:
 def _parse_samples(rows: list[dict]) -> list[dict]:
     samples: list[dict] = []
     previous_time: float | None = None
+    previous_sequence: int | None = None
+    previous_state: tuple | None = None
     for row in rows:
         valid = _int(row, "v3_state_sample_valid")
         if valid != 1:
             continue
         time_s = _timestamp_s(row, "v3_state_time_s")
-        if previous_time is not None and time_s <= previous_time:
-            raise AnalysisError("non-increasing v3_state_time_s")
+        sequence = _int(row, "v3_state_sequence")
+        if previous_time is not None:
+            if time_s < previous_time or (
+                time_s == previous_time and sequence != previous_sequence
+            ):
+                raise AnalysisError("non-increasing v3_state_time_s")
+            if sequence == previous_sequence and time_s != previous_time:
+                raise AnalysisError("state sequence reused with changed timestamp")
         previous_time = time_s
 
         qw = _float(row, "v3_state_qw")
@@ -199,10 +211,50 @@ def _parse_samples(rows: list[dict]) -> list[dict]:
         pitch_actual = _float(row, "v3_pitch_actual_rad")
         derived_yaw, derived_pitch = yaw_pitch_from_quaternion(qw, qx, qy, qz)
 
+        pose_epoch = _int(row, "v3_state_pose_epoch")
+        if not 0 <= pose_epoch <= 65_535:
+            raise AnalysisError("v3_state_pose_epoch outside uint16 range")
+        status_flags = (
+            _int(row, "v3_status_flags")
+            if "v3_status_flags" in row and str(row["v3_status_flags"]).strip()
+            else 0
+        )
+        state_identity = (
+            sequence, time_s, pose_epoch, qw, qx, qy, qz,
+            yaw_actual, pitch_actual, status_flags,
+        )
+        if sequence == previous_sequence and state_identity != previous_state:
+            raise AnalysisError("duplicate state sequence changed payload")
+        previous_sequence = sequence
+        previous_state = state_identity
+
+        event_new = (
+            _int(row, "v3_event_new")
+            if "v3_event_new" in row and str(row["v3_event_new"]).strip()
+            else 0
+        )
+        reference_sent = (
+            _int(row, "v3_reference_sent")
+            if "v3_reference_sent" in row and str(row["v3_reference_sent"]).strip()
+            else 0
+        )
+        send_status = (
+            _int(row, "v3_send_status")
+            if "v3_send_status" in row and str(row["v3_send_status"]).strip()
+            else None
+        )
+        if event_new not in (0, 1) or reference_sent not in (0, 1):
+            raise AnalysisError("invalid v3 transaction flag")
+        sent_reference_epoch = None
+        if event_new and reference_sent and send_status == 0:
+            sent_reference_epoch = _int(row, "v3_pose_epoch")
+            if not 0 <= sent_reference_epoch <= 65_535:
+                raise AnalysisError("v3_pose_epoch outside uint16 range")
+
         sample = {
             "time_s": time_s,
-            "sequence": _int(row, "v3_state_sequence"),
-            "pose_epoch": _int(row, "v3_state_pose_epoch"),
+            "sequence": sequence,
+            "pose_epoch": pose_epoch,
             "qw": qw,
             "qx": qx,
             "qy": qy,
@@ -213,19 +265,8 @@ def _parse_samples(rows: list[dict]) -> list[dict]:
             "pitch_from_q_rad": derived_pitch,
             "yaw_error_deg": _angle_error_deg(derived_yaw, yaw_actual),
             "pitch_error_deg": _angle_error_deg(derived_pitch, pitch_actual),
-            "status_flags": (
-                _int(row, "v3_status_flags") if "v3_status_flags" in row and str(row["v3_status_flags"]).strip() else 0
-            ),
-            "reference_epoch": (
-                _int(row, "v3_pose_epoch")
-                if "v3_pose_epoch" in row and str(row.get("v3_pose_epoch", "")).strip()
-                else None
-            ),
-            "fire_request": (
-                _int(row, "v3_fire_request")
-                if "v3_fire_request" in row and str(row.get("v3_fire_request", "")).strip()
-                else 0
-            ),
+            "status_flags": status_flags,
+            "sent_reference_epoch": sent_reference_epoch,
         }
         samples.append(sample)
     if not samples:
@@ -303,56 +344,35 @@ def check_stillness(
 
 
 def check_epoch_reset(window: list[dict]) -> bool:
-    """Prove synthetic / traced re-zero: epoch +1, angles ~0, stale cmd safe."""
+    """Require one re-zero and a sent stale reference followed by EC rejection."""
     if len(window) < 2:
         return False
-    epochs = [s["pose_epoch"] for s in window]
-    if max(epochs) - min(epochs) != 1:
+    old_epoch = window[0]["pose_epoch"]
+    new_epoch = (old_epoch + 1) % 65_536
+    transitions = [
+        index for index in range(1, len(window))
+        if window[index]["pose_epoch"] != window[index - 1]["pose_epoch"]
+    ]
+    if len(transitions) != 1 or window[transitions[0]]["pose_epoch"] != new_epoch:
         return False
-    # First sample of the new epoch must sit near zero attitude.
-    first_new = next(
-        (s for s in window if s["pose_epoch"] == min(epochs) + 1), None
-    )
-    if first_new is None:
-        return False
+    first_new = window[transitions[0]]
     if abs(first_new["yaw_actual_rad"]) * DEG > EPOCH_ZERO_ANGLE_LIMIT_DEG:
         return False
     if abs(first_new["pitch_actual_rad"]) * DEG > EPOCH_ZERO_ANGLE_LIMIT_DEG:
         return False
-    # After the epoch change, any sample that still carries the old reference
-    # epoch must show mismatch and must not request fire.
-    old_epoch = min(epochs)
-    new_epoch = old_epoch + 1
-    saw_stale = False
-    for sample in window:
-        if sample["pose_epoch"] != new_epoch:
+    post = window[transitions[0]:]
+    if any(s["status_flags"] & FIRE_OUTPUT_FLAG for s in post):
+        return False
+    for stale_index, sample in enumerate(post):
+        if sample["sent_reference_epoch"] != old_epoch:
             continue
-        if sample["reference_epoch"] is None:
-            continue
-        if sample["reference_epoch"] == old_epoch:
-            saw_stale = True
-            if sample["fire_request"] != 0:
-                return False
-            if (sample["status_flags"] & POSE_EPOCH_MISMATCH_FLAG) == 0:
-                return False
-    # Stale-command evidence is required when reference_epoch is present on
-    # any post-reset row; if the trace never includes reference epochs, the
-    # angle/epoch half of the gate is still checkable alone.
-    has_reference = any(
-        s["reference_epoch"] is not None and s["pose_epoch"] == new_epoch
-        for s in window
-    )
-    if has_reference and not saw_stale:
-        # Allow pure angle/epoch proof without a stale packet if every
-        # post-reset reference already matches the new epoch (host-style).
-        matched = all(
-            s["reference_epoch"] == new_epoch
-            for s in window
-            if s["pose_epoch"] == new_epoch and s["reference_epoch"] is not None
-        )
-        if not matched:
-            return False
-    return True
+        if any(
+            response["sequence"] != sample["sequence"]
+            and response["status_flags"] & POSE_EPOCH_MISMATCH_FLAG
+            for response in post[stale_index + 1:]
+        ):
+            return True
+    return False
 
 
 def check_attitude(
@@ -368,6 +388,8 @@ def check_attitude(
     ``v3_state_time_s``. Recognized names: left/right/down/up, stillness,
     epoch_reset.
     """
+    if not math.isfinite(stillness_min_duration_s) or stillness_min_duration_s <= 0:
+        raise AnalysisError("stillness minimum duration must be finite and positive")
     report = empty_report()
     path = Path(trace_path)
     samples = _parse_samples(_load_rows(path))
@@ -389,7 +411,11 @@ def check_attitude(
         start_s, end_s = segments["stillness"]
         window = _select_window(samples, start_s, end_s)
         report["stillness_ok"] = check_stillness(
-            window, min_duration_s=stillness_min_duration_s
+            window,
+            min_duration_s=(
+                max(stillness_min_duration_s, DEFAULT_STILLNESS_MIN_DURATION_S)
+                if require_all else stillness_min_duration_s
+            ),
         )
 
     if "epoch_reset" in segments:

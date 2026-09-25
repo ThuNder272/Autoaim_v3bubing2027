@@ -12,6 +12,7 @@ from tools.check_v3_attitude import (
     AnalysisError,
     REPORT_KEYS,
     check_attitude,
+    main,
     yaw_pitch_from_quaternion,
 )
 
@@ -31,6 +32,9 @@ FIELDNAMES = [
     "v3_yaw_rate_actual_rad_s",
     "v3_pitch_rate_actual_rad_s",
     "v3_status_flags",
+    "v3_event_new",
+    "v3_reference_sent",
+    "v3_send_status",
     "v3_pose_epoch",
     "v3_fire_request",
 ]
@@ -90,6 +94,7 @@ def make_sample(
     pose_epoch: int = 7,
     status_flags: int = 0,
     fire_request: int = 0,
+    reference_sent: bool = True,
     reference_epoch: int | None = None,
     quat_override: tuple[float, float, float, float] | None = None,
     yaw_override: float | None = None,
@@ -114,6 +119,9 @@ def make_sample(
         "v3_yaw_rate_actual_rad_s": 0.0,
         "v3_pitch_rate_actual_rad_s": 0.0,
         "v3_status_flags": status_flags,
+        "v3_event_new": 1,
+        "v3_reference_sent": int(reference_sent),
+        "v3_send_status": 0 if reference_sent else 3,
         "v3_pose_epoch": pose_epoch if reference_epoch is None else reference_epoch,
         "v3_fire_request": fire_request,
     }
@@ -500,7 +508,7 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
             pose_epoch=11,
             reference_epoch=10,
             status_flags=1 << 8,
-            fire_request=0,
+            fire_request=1,  # EC must keep FIRE_OUTPUT clear despite this request.
         )
         for i in range(20)
     ]
@@ -529,6 +537,233 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
     )
     assert report_bad["epoch_reset_ok"] is False
     assert report_bad["pass"] is False
+
+
+def test_epoch_reset_requires_a_sent_old_epoch_reference(tmp_path: Path) -> None:
+    pre = sample_hold(
+        start_index=0, t0=0.0, duration_s=0.1,
+        yaw_rad=0.4, pitch_down_rad=0.0, pose_epoch=10,
+    )
+    post = sample_hold(
+        start_index=0, t0=0.1, duration_s=0.1,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+    )
+    for row in post:
+        row["v3_reference_sent"] = 0
+        row["v3_send_status"] = 3
+    trace = write_trace(tmp_path / "no-stale.csv", concatenate([pre, post]))
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.2)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+def test_epoch_reset_rejects_unsent_stale_reference(tmp_path: Path) -> None:
+    pre = sample_hold(
+        start_index=0, t0=0.0, duration_s=0.1,
+        yaw_rad=0.4, pitch_down_rad=0.0, pose_epoch=10,
+    )
+    post = sample_hold(
+        start_index=0, t0=0.1, duration_s=0.1,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+    )
+    for row in post:
+        row["v3_pose_epoch"] = 10
+        row["v3_status_flags"] = 1 << 8
+        row["v3_reference_sent"] = 0
+        row["v3_send_status"] = 3
+    trace = write_trace(tmp_path / "unsent-stale.csv", concatenate([pre, post]))
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.2)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+def test_epoch_reset_requires_fresh_mismatch_state_after_stale_send(
+    tmp_path: Path,
+) -> None:
+    pre = sample_hold(
+        start_index=0, t0=0.0, duration_s=0.1,
+        yaw_rad=0.4, pitch_down_rad=0.0, pose_epoch=10,
+    )
+    post = sample_hold(
+        start_index=0, t0=0.1, duration_s=0.1,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+    )
+    samples = concatenate([pre, post])
+    # The status on the stale-send event is the same cached EC state as the
+    # preceding event. No state response to that command was captured.
+    samples[-1]["v3_status_flags"] = 1 << 8
+    stale = make_sample(
+        index=len(samples) - 1, time_s=0.2,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+        reference_epoch=10, status_flags=1 << 8,
+    )
+    stale["v3_state_sequence"] = samples[-1]["v3_state_sequence"]
+    samples.append(stale)
+    trace = write_trace(tmp_path / "no-response.csv", samples)
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.2)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+def test_epoch_reset_accepts_cached_state_then_later_ec_mismatch(
+    tmp_path: Path,
+) -> None:
+    pre = make_sample(
+        index=0, time_s=0.00, yaw_rad=0.4, pitch_down_rad=0.0,
+        pose_epoch=10,
+    )
+    post = make_sample(
+        index=1, time_s=0.01, yaw_rad=0.0, pitch_down_rad=0.0,
+        pose_epoch=11,
+    )
+    stale = dict(post)
+    stale["v3_pose_epoch"] = 10
+    stale["v3_fire_request"] = 1
+    response = make_sample(
+        index=2, time_s=0.02, yaw_rad=0.0, pitch_down_rad=0.0,
+        pose_epoch=11, status_flags=1 << 8,
+    )
+    trace = write_trace(tmp_path / "cached-then-mismatch.csv", [
+        pre, post, stale, response,
+    ])
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.02)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is True
+
+
+def test_epoch_reset_rejects_ec_fire_output_even_without_host_fire_request(
+    tmp_path: Path,
+) -> None:
+    pre = sample_hold(
+        start_index=0, t0=0.0, duration_s=0.1,
+        yaw_rad=0.4, pitch_down_rad=0.0, pose_epoch=10,
+    )
+    post = sample_hold(
+        start_index=0, t0=0.1, duration_s=0.1,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+    )
+    for row in post:
+        row["v3_pose_epoch"] = 10
+        row["v3_status_flags"] = (1 << 8) | (1 << 7)
+        row["v3_fire_request"] = 0
+    trace = write_trace(tmp_path / "ec-fire.csv", concatenate([pre, post]))
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.2)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+def test_epoch_reset_requires_ec_mismatch_response(tmp_path: Path) -> None:
+    pre = sample_hold(
+        start_index=0, t0=0.0, duration_s=0.1,
+        yaw_rad=0.4, pitch_down_rad=0.0, pose_epoch=10,
+    )
+    post = sample_hold(
+        start_index=0, t0=0.1, duration_s=0.2,
+        yaw_rad=0.0, pitch_down_rad=0.0, pose_epoch=11,
+    )
+    post[1]["v3_pose_epoch"] = 10
+    trace = write_trace(tmp_path / "no-mismatch.csv", concatenate([pre, post]))
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.3)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+@pytest.mark.parametrize("epochs", [[10, 11, 10], [10, 11, 10, 11]])
+def test_epoch_reset_rejects_repeated_transitions(
+    tmp_path: Path, epochs: list[int],
+) -> None:
+    samples = [
+        make_sample(
+            index=i, time_s=i * 0.01,
+            yaw_rad=0.4 if i == 0 else 0.0,
+            pitch_down_rad=0.0, pose_epoch=epoch,
+            reference_epoch=10 if i >= 1 else epoch,
+            status_flags=(1 << 8) if i >= 1 else 0,
+        )
+        for i, epoch in enumerate(epochs)
+    ]
+    trace = write_trace(tmp_path / "oscillation.csv", samples)
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, (len(epochs) - 1) * 0.01)},
+        require_all=False,
+    )
+    assert report["epoch_reset_ok"] is False
+
+
+def test_epoch_reset_accepts_single_uint16_wrap_with_stale_rejection(
+    tmp_path: Path,
+) -> None:
+    samples = [
+        make_sample(
+            index=0, time_s=0.00, yaw_rad=0.4, pitch_down_rad=0.0,
+            pose_epoch=65_535,
+        ),
+        make_sample(
+            index=1, time_s=0.01, yaw_rad=0.0, pitch_down_rad=0.0,
+            pose_epoch=0,
+        ),
+        make_sample(
+            index=2, time_s=0.02, yaw_rad=0.0, pitch_down_rad=0.0,
+            pose_epoch=0, reference_epoch=65_535,
+        ),
+        make_sample(
+            index=3, time_s=0.03, yaw_rad=0.0, pitch_down_rad=0.0,
+            pose_epoch=0, status_flags=1 << 8,
+        ),
+    ]
+    trace = write_trace(tmp_path / "wrap.csv", samples)
+    report = check_attitude(
+        trace, segments={"epoch_reset": (0.0, 0.03)}, require_all=False,
+    )
+    assert report["epoch_reset_ok"] is True
+
+
+@pytest.mark.parametrize(
+    "minimum", [float("nan"), float("inf"), float("-inf"), -1.0, 0.0]
+)
+def test_invalid_stillness_duration_fails_closed_in_api_and_cli(
+    tmp_path: Path, minimum: float, capsys,
+) -> None:
+    trace = write_trace(
+        tmp_path / "short-still.csv",
+        sample_hold(
+            start_index=0, t0=0.0, duration_s=1.0,
+            yaw_rad=0.0, pitch_down_rad=0.0,
+        ),
+    )
+    with pytest.raises(AnalysisError):
+        check_attitude(
+            trace, segments={"stillness": (0.0, 1.0)},
+            require_all=False, stillness_min_duration_s=minimum,
+        )
+    assert main([
+        "--trace", str(trace), "--stillness", "0:1", "--partial",
+        f"--stillness-min-duration-s={minimum}",
+    ]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_full_gate_cannot_lower_sixty_second_stillness_minimum(
+    tmp_path: Path,
+) -> None:
+    trace, segments = default_passing_trace(tmp_path / "full-short.csv")
+    segments["stillness"] = (0.0, 1.0)
+    report = check_attitude(
+        trace, segments=segments, stillness_min_duration_s=1.0,
+    )
+    assert report["stillness_ok"] is False
+    assert report["pass"] is False
+    partial = check_attitude(
+        trace, segments={"stillness": (0.0, 1.0)},
+        require_all=False, stillness_min_duration_s=1.0,
+    )
+    assert partial["stillness_ok"] is True
 
 
 @pytest.mark.parametrize(
