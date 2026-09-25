@@ -6,7 +6,7 @@ Produce a complete, test-first implementation plan for a new `/home/ubuntu22/Ast
 
 ## Current Phase
 
-Phase 5 in progress — Tasks 1–16 software reviewed; Task 17 software next; hardware gates remain pending
+Phase 5 in progress — Tasks 1–17 software reviewed; Task 18 software next; hardware gates remain pending
 
 ## Phases
 
