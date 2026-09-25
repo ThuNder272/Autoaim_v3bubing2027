@@ -53,6 +53,9 @@ def samples(*, drift=0, gain=1, lag=0, pitch_bias=0, fixed=False):
                    v3_clock_sync_valid=1, v3_trace_complete=0)
         row["v3_link_state_frames_total"] = i + 1
         row["v3_link_telemetry_frames_total"] = i // 5 + 1
+        row["v3_command_sequence"] = i
+        row["v3_reference_time_ec_us"] = i * 10000
+        row["v3_clock_offset_us"] = 0
         rows.append(row)
     marker = dict.fromkeys(rows[0], 0)
     marker["v3_trace_complete"] = 1
@@ -226,6 +229,7 @@ def test_slow_contiguous_stream_is_not_full_rate_evidence(tmp_path):
     for row in rows[:-1]:
         row["v3_state_time_s"] *= 2
         row["v3_telemetry_time_s"] *= 2
+        row["v3_reference_time_ec_us"] *= 2
     report = analyzer().analyze_trace(write(tmp_path / "slow.csv", rows))
     assert not report["pass"]
     assert "state_timing" in report["failed_criteria"]
@@ -272,3 +276,176 @@ def test_cli_exit_codes_and_no_report_for_missing_trace(tmp_path):
                               "--output", str(tmp_path / "absent.json")], capture_output=True)
     assert missing.returncode == 2
     assert not (tmp_path / "absent.json").exists()
+
+
+def insert_cached_command(rows, *, no_state=False, **changes):
+    extra = dict(rows[100])
+    extra.update(v3_state_sample_valid=0 if no_state else 1,
+                 v3_status_flags=0 if no_state else 0x0F)
+    extra.update(changes)
+    rows.insert(101, extra)
+    for i, row in enumerate(rows[:-1]):
+        row["v3_transaction_sequence"] = i + 1
+        row["v3_command_sequence"] = i
+    return rows
+
+
+@pytest.mark.parametrize("no_state", [False, True])
+def test_every_sent_command_audits_control_even_without_new_state(tmp_path, no_state):
+    rows = insert_cached_command(samples(), no_state=no_state, v3_control_enable=0)
+    report = analyzer().analyze_trace(write(tmp_path / "control.csv", rows))
+    assert not report["pass"]
+    assert "control_enabled" in report["failed_criteria"]
+
+
+def test_no_state_command_cannot_hide_missing_pitch_evidence(tmp_path):
+    rows = insert_cached_command(samples(), no_state=True, v3_pitch_evidence_valid=0)
+    module = analyzer()
+    with pytest.raises(module.AnalysisError, match="pitch evidence"):
+        module.analyze_trace(write(tmp_path / "evidence.csv", rows))
+
+
+@pytest.mark.parametrize("status", [0x0C, 0x0D, 0x0E])
+def test_invalid_imu_or_attitude_feedback_cannot_pass_without_fire(tmp_path, status):
+    rows = samples()
+    rows[120]["v3_status_flags"] = status
+    report = analyzer().analyze_trace(write(tmp_path / "imu.csv", rows))
+    assert not report["pass"]
+    assert "tracking_attitude" in report["failed_criteria"]
+    assert report["counts"]["invalid_tracking_attitude_samples"] == 1
+
+
+@pytest.mark.parametrize("key,value", [
+    ("v3_command_sequence", "nan"), ("v3_command_sequence", 65536),
+    ("v3_command_sequence", 1.5), ("v3_reference_time_ec_us", "nan"),
+    ("v3_reference_time_ec_us", 2**32), ("v3_reference_time_ec_us", -1),
+    ("v3_clock_offset_us", "nan"),
+])
+def test_sent_identity_and_clock_mapping_must_be_valid(tmp_path, key, value):
+    rows = insert_cached_command(samples(), no_state=True, **{key: value})
+    # The insertion helper assigns sequence IDs after applying changes.
+    rows[101][key] = value
+    module = analyzer()
+    with pytest.raises(module.AnalysisError, match=key):
+        module.analyze_trace(write(tmp_path / "identity.csv", rows))
+
+
+def test_isolated_ec_drop_count_fails_acceptance(tmp_path):
+    rows = samples()
+    for row in rows[100:-1]:
+        row["v3_rx_drop_count"] = 3
+    report = analyzer().analyze_trace(write(tmp_path / "drops.csv", rows))
+    assert not report["pass"]
+    assert "ec_drops" in report["failed_criteria"]
+
+
+def test_reference_epoch_is_not_replaced_by_cached_state_time(tmp_path):
+    rows = samples(gain=.95, lag=.05)
+    for row in rows[:-1]:
+        row["v3_reference_time_ec_us"] = (row["v3_reference_time_ec_us"] - 40000) % 2**32
+    report = analyzer().analyze_trace(write(tmp_path / "epoch-time.csv", rows))
+    assert report["yaw"]["lag_s"] == pytest.approx(.09, abs=.001)
+    assert report["yaw"]["gain"] == pytest.approx(.95, abs=.005)
+
+
+@pytest.mark.parametrize("offset,rounded", [(1234.5, 1235), (-1234.5, -1235)])
+def test_ec_time_wrap_and_offset_use_cpp_rounding(tmp_path, offset, rounded):
+    rows = samples(gain=.95, lag=.05)
+    anchor_us = 2**32 - 25000
+    for row in rows[:-1]:
+        row["v3_state_time_s"] += anchor_us / 1e6
+        row["v3_telemetry_time_s"] += anchor_us / 1e6
+        row["v3_reference_time_ec_us"] = (row["v3_reference_time_ec_us"] + anchor_us + rounded) % 2**32
+        row["v3_clock_offset_us"] = offset
+        row["v3_command_sequence"] = (row["v3_command_sequence"] + 65530) % 65536
+    report = analyzer().analyze_trace(write(tmp_path / "wrap.csv", rows))
+    assert report["yaw"]["lag_s"] == pytest.approx(.05, abs=.001)
+    assert report["alignment"]["first_reference_host_time_s"] == pytest.approx(anchor_us / 1e6, abs=1e-7, rel=0)
+
+
+def test_reference_without_nearby_feedback_rejected(tmp_path):
+    rows = insert_cached_command(samples(), no_state=True, v3_reference_time_ec_us=1400000)
+    module = analyzer()
+    with pytest.raises(module.AnalysisError, match="pair|mapping"):
+        module.analyze_trace(write(tmp_path / "unpaired.csv", rows))
+
+
+def test_command_only_and_state_only_rows_form_independent_timelines(tmp_path):
+    original = samples()
+    rows = []
+    for row in original[:-1]:
+        command = dict(row)
+        command.update(v3_state_sample_valid=0, v3_status_flags=0, v3_telemetry_valid=0)
+        feedback = dict(row)
+        feedback.update(v3_reference_sent=0)
+        rows.extend([command, feedback])
+    for i, row in enumerate(rows):
+        row["v3_transaction_sequence"] = i + 1
+    rows.append(original[-1])
+    report = analyzer().analyze_trace(write(tmp_path / "async.csv", rows))
+    assert report["pass"]
+    assert report["command_samples"] == 401
+    assert report["state_samples"] == 401
+    assert report["yaw"]["gain"] == pytest.approx(1)
+
+
+def test_no_state_command_pitch_excursion_is_not_lost(tmp_path):
+    rows = insert_cached_command(samples(), no_state=True, v3_reference_time_ec_us=1005000,
+                                 v3_pitch_ref_rad=math.radians(-1.6))
+    report = analyzer().analyze_trace(write(tmp_path / "pitch-command.csv", rows))
+    assert not report["pass"]
+    assert report["pitch_reference_events"] == 402
+    assert report["pitch_decomposition"]["unexplained_drift_deg"] == pytest.approx(.4)
+
+
+def test_replay_does_not_exempt_unsafe_fire_request_on_no_state_row(tmp_path):
+    rows = insert_cached_command(samples(), no_state=True, v3_control_enable=0, v3_fire_request=1)
+    report = analyzer().analyze_trace(write(tmp_path / "unsafe-request.csv", rows), profile="replay")
+    assert not report["pass"]
+    assert report["counts"]["unsafe_fire_request_events"] == 1
+
+
+@pytest.mark.parametrize("changes,match", [
+    ({"v3_clock_sync_valid": 0}, "synchronized"),
+    ({"v3_clock_offset_us": 2**32}, "clock_offset"),
+    ({"v3_reference_time_ec_us": 990000}, "monotonic"),
+    ({"v3_reference_time_ec_us": 1000000, "v3_yaw_ref_rad": 1}, "conflicting"),
+    ({"v3_status_flags": 0x10}, "without valid state"),
+    ({"v3_pose_epoch": 8}, "epoch"),
+])
+def test_ambiguous_no_state_reference_cannot_be_aligned(tmp_path, changes, match):
+    rows = insert_cached_command(samples(), no_state=True, **changes)
+    module = analyzer()
+    with pytest.raises(module.AnalysisError, match=match):
+        module.analyze_trace(write(tmp_path / "ambiguous.csv", rows))
+
+
+@pytest.mark.parametrize("sequence", [99, 100])
+def test_sent_command_sequence_reorder_or_duplicate_rejected(tmp_path, sequence):
+    rows = insert_cached_command(samples(), no_state=True)
+    rows[101]["v3_command_sequence"] = sequence
+    module = analyzer()
+    with pytest.raises(module.AnalysisError, match="v3_command_sequence"):
+        module.analyze_trace(write(tmp_path / "reordered-command.csv", rows))
+
+
+@pytest.mark.parametrize("status", [0x0C, 0])
+def test_invalid_attitude_outside_interpolated_span_is_still_audited(tmp_path, status):
+    rows = samples()
+    for row in rows[:-1]:
+        row["v3_reference_time_ec_us"] += 40000
+    rows[0]["v3_status_flags"] = status
+    report = analyzer().analyze_trace(write(tmp_path / "edge-imu.csv", rows))
+    assert report["alignment"]["feedback_outside_reference_span"] == 4
+    assert report["counts"]["invalid_tracking_attitude_samples"] == 1
+    assert not report["pass"]
+
+
+def test_lag_includes_feedback_receive_latency(tmp_path):
+    rows = samples(lag=.02)
+    for row in rows[:-1]:
+        row["v3_state_time_s"] += .03
+        row["v3_telemetry_time_s"] += .03
+    report = analyzer().analyze_trace(write(tmp_path / "receive-latency.csv", rows))
+    assert report["yaw"]["lag_s"] == pytest.approx(.05, abs=.001)
+    assert report["yaw"]["gain"] == pytest.approx(1, abs=.001)

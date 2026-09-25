@@ -3,6 +3,7 @@
 Status: SOFTWARE_IMPLEMENTED_AND_VERIFIED; HARDWARE_GATE_PENDING.
 Base: `29caabc` (`docs: record reviewed trajectory software gate`).
 Implementation: `3b7c56ed6a728f9ed8b712c49ab1e78f48c78cb8` (`docs: finalize v3 acceptance and operation guide`).
+Review fix round 1 below supersedes the original analyzer's command/state audit and time-alignment descriptions. The original full-build results remain historical; the fix was verified with 92 affected/adjacent Python tests.
 No live control, fire, feedforward, physical tuning, or physical fault injection was performed.
 
 Concise verification: environment-corrected clean visual build and CTest **30/30**, firmware host **64/64**, ARM V3 build, and all six Python suites **193/193** passed. The original default visual link failed due to mixed Conda/system libcurl; the documented existing linker override resolved it. Hardware acceptance remains pending, and the absent horizontal trace produced exit 2 with no report.
@@ -165,3 +166,79 @@ command results, exact counts, RED/GREEN sequence, warnings, artifact hashes
 and physical-pending evidence above are historical results from that
 implementation verification. This report-only condensation does not claim a
 new suite run; its check is `git diff --check`.
+
+## Review fix round 1 — independent commands, valid attitude, clock alignment
+
+Base: `5f083d3`. Independent review identified three Important fail-open paths:
+commands on no-state rows bypassed evidence validation; control checks omitted
+cached-state sends; and tracking feedback could lack IMU/attitude validity.
+It also found that command identity/time were not validated and references
+were incorrectly assigned a cached state's receive time. The minor EC-drop
+inconsistency was verified: an isolated `rx_drop_count=3` previously passed.
+
+Changes are limited to `tools/analyze_v3_tracking.py`, its Python test file,
+the operation guide, and this report. No C++ trace fields or mapping code,
+firmware, configuration, control/fire/feedforward gates, or gains changed.
+
+- Every sent command is now audited before state handling. Valid-target sends
+  require independent selected pitch evidence; all such sends contribute to
+  control and pitch-drift audits even when state is cached or absent. Fire
+  requests with missing/unsafe state or invalid intent fail acceptance.
+- Both IMU_VALID and ATTITUDE_VALID are required on tracking feedback,
+  including the 50 ms pairing margins and active-target samples outside the
+  interpolated metric span. Invalid intervals are counted, not filtered out.
+- Command sequence and reference time are required finite unsigned 16-/32-bit
+  integers. Duplicate/reordered IDs reject the file; skipped command IDs and
+  any EC drop count fail acceptance. Command and state epochs must agree.
+- The sender's actual mapping was checked in `ClockSyncEstimator::vision_to_ec`
+  and `GimbalV3Link::send_checked`: EC reference time equals host reference time
+  plus C++ `llround(offset)`, modulo 2^32. The analyzer reverses that mapping,
+  including positive/negative half-away-from-zero rounding. Adjacent feedback
+  transactions resolve only the wrap cycle, never the reference epoch itself.
+- A mapping must have exactly one candidate within 50 ms of adjacent
+  feedback. Regressing reference times, conflicting values at a repeated
+  epoch, missing sync, >50 ms reference gaps and interpolation through target
+  loss reject the analysis. Repeated identical source samples remain possible;
+  every transmitted instance is still audited independently.
+- Distinct mapped reference epochs and distinct feedback receive times form
+  separate timelines. Metrics interpolate reference values at feedback times
+  without extrapolation; excluded boundary feedback is counted and remains
+  subject to safety checks. Lag includes UART/host receive latency; it is not
+  an EC actuator-delay measurement or proof of EC command acknowledgement.
+
+### RED and GREEN
+
+All tracking commands below use `/usr/bin/python3 -m pytest tests/test_analyze_v3_tracking.py -q`, except where another exact command is given.
+
+| Stage | Observed result |
+| --- | --- |
+| Added review regressions before implementation | Exit 1: `19 failed, 32 passed in 19.25s` |
+| Initial implementation | Exit 1: `1 failed, 50 passed in 14.86s`; slow-stream fixture now failed earlier on inconsistent command/state clocks |
+| Updated slow-stream fixture to slow both independent clocks; added guards | Exit 0: `62 passed in 18.50s` |
+| Boundary-invalid-attitude RED: `/usr/bin/python3 -m pytest tests/test_analyze_v3_tracking.py -q -k 'outside_interpolated_span or receive_latency or cpp_rounding'` | Exit 1: `1 failed, 4 passed, 59 deselected in 0.84s` |
+| Audited attitude in pairing margins; final tracking suite | Exit 0: `64 passed in 5.80s` |
+| `/usr/bin/python3 -m pytest tests/test_analyze_v3_tracking.py tests/test_analyze_v3_step_response.py -q` | Exit 0: `92 passed in 20.32s` |
+| `/usr/bin/python3 -m py_compile tools/analyze_v3_tracking.py` | Exit 0 |
+| `git diff --check` | Exit 0 |
+
+Initial RED outputs included `assert not report["pass"]` observing True for
+disabled-control cached/no-state sends, invalid IMU/attitude, and isolated EC
+drops; `DID NOT RAISE AnalysisError` for missing evidence and NaN/out-of-range
+IDs/times; and lag `Obtained: 0.05, Expected: 0.09`. Command-only/state-only
+asynchronous rows previously failed with `insufficient distinct tracking
+evidence`. All these tests now pass. The later boundary probe observed zero
+invalid-attitude samples where one was required; that interval is now counted.
+
+Coverage includes 16-bit sequence and 32-bit reference-time wrap, signed
+offset rounding at ±1234.5 us with a strict 0.1 us assertion, independently
+mapped command epochs, arbitrary no-state commands, missing/unsafe evidence,
+sequence reorder/duplicates, out-of-bounds pairing, and conflicting epochs.
+A separate latency fixture has 20 ms simulated response delay plus 30 ms
+feedback receive delay and correctly reports 50 ms; no physical measurement
+is implied. The original pitch-decomposition regression remains unchanged.
+
+Only Python analysis and documentation changed, so C++/ARM builds were not
+rerun for this fix. Their original results above are not claimed as new runs.
+The horizontal command was rerun exactly as listed above: exit 2, missing
+`build/v3_horizontal_trace.csv`; no pass report was generated. All physical
+pending checklist items remain open and every live gate remains false.

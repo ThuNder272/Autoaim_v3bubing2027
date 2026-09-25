@@ -129,9 +129,18 @@ exit code and trace hash with each report.
 The report gives both axes' RMS, p95, peak and signed mean error, reference
 span, gain, lag and overshoot; pitch attribution; EC CRC/drop counts; host
 CRC, rejected-frame and missing-event counts; watchdog/epoch/fire counts;
-and separate yaw/pitch saturation fractions. CRC or epoch faults, unsafe
-fire output, missing packets, rejected states, invalid clock synchronization,
-or fault status prevent a pass. State must average 95–105 Hz with gaps below
+and separate yaw/pitch saturation fractions. CRC or epoch faults, any EC
+drop count, unsafe fire request/output, missing packets, rejected states,
+invalid IMU/attitude or clock synchronization, or fault status prevent a pass.
+Every sent command is audited independently, including rows with cached or
+absent state. Sent command sequence and reference time must be finite unsigned
+16-bit/32-bit integers; sequence gaps fail acceptance and duplicate/reordered
+IDs reject the file. Each sent valid-target command needs selected pitch
+evidence and enabled control (only replay exempts the control-enable check).
+IMU_VALID and ATTITUDE_VALID are required throughout the tracking interval,
+including its 50 ms pairing margins; invalid feedback cannot be discarded
+merely because it lies outside the metric interpolation span. State must
+average 95–105 Hz with gaps below
 30 ms; telemetry 18–22 Hz with gaps below 150 ms and cover both state-span
 ends within 150 ms. At least 100 distinct tracking samples and one second
 are necessary. These minimums do not replace the Task 15 ten-minute soak.
@@ -140,6 +149,7 @@ are necessary. These minimums do not replace the Task 15 ten-minute soak.
 | --- | --- |
 | `v3_event_new`, `v3_transaction_sequence` | One publisher transaction, independent of camera frame rate. Non-event drawing rows do not add samples. |
 | `v3_reference_sent`, `v3_command_sequence`, `v3_reference_time_ec_us` | Whether and which reference was actually sent; failed/rate-limited sends cannot supply reference evidence. |
+| `v3_clock_offset_us` | EC-minus-host clock offset used for this sent reference; inverse mapping uses C++ half-away-from-zero rounding and uint32 wrap. |
 | `v3_target_valid`, `v3_control_enable`, `v3_fire_request` | Actual transmitted flags. Host fire request is not EC fire output. |
 | `v3_state_sequence`, `v3_state_time_s`, `v3_state_pose_epoch` | Distinct accepted state identity, host receive time and EC epoch. Cached identical samples are counted once. |
 | `v3_telemetry_sequence`, `v3_telemetry_time_s` | Independent 20 Hz telemetry identity and host receive time. |
@@ -167,10 +177,26 @@ hide drift. Reported drift is residual peak-to-peak, so a transient excursion
 cannot disappear by returning to baseline. World-z/range spans are reported
 for the operator to compare with physical target measurements.
 
-Yaw is unwrapped before gain estimation. Positive lag means actual follows
-an earlier reference. The search uses host receive times, linear interpolation
-and a common support window over 0–500 ms at 10 ms resolution; gain is a
-least-squares slope with a fitted intercept. Pure ramps, short records or
+Commands and states form separate timelines. Reference host time is
+`(reference_time_ec_us - llround(clock_offset_us)) mod 2^32` microseconds;
+the wrap cycle must be uniquely consistent with adjacent feedback transactions
+within 50 ms. The state receive time resolves the wrap cycle only; it never
+replaces the reference timestamp. Missing synchronization, ambiguous mapping,
+reference-time regression, or a gap over 50 ms rejects the analysis. Repeated
+source epochs are allowed only for identical reference/geometry evidence;
+all repeated sends still undergo control/fire/identity audits. Interpolation
+cannot cross a target-inactive interval: capture separate continuous tracking
+trials for numeric acceptance and retain loss/fault captures as distinct tests.
+
+Yaw is unwrapped before gain estimation. Positive lag means received feedback
+follows an earlier clock-mapped reference. Reference values are linearly
+interpolated at state receive times, with no extrapolation; feedback outside
+the observed reference span is counted separately and remains in safety
+audits. The delay search uses a common support window over 0–500 ms at 10 ms
+resolution; gain is a least-squares slope with a fitted intercept. This lag
+includes UART and host receive latency and is not an EC actuator-delay
+measurement. Validating sent command identities does not prove EC command
+acknowledgement; retain raw UART for that check. Pure ramps, short records or
 repetitive motion can make lag ambiguous. A constant axis has null gain,
 lag and overshoot and must be accepted by a separate excited step. Instantaneous
 error and signed bias are not lag-compensated. Tracking overshoot means
