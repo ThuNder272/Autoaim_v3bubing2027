@@ -139,3 +139,5 @@
   - Task 17 is limited to software analyzers and a safe tuning procedure until Tasks 15–16 physical gates pass; live v3 control remains disabled and no unmeasured gains will be committed.
   - Task 17 software preparation passed independent review at `cd90f8d` after requiring zero derivative references on angle-only traces and proving ±180° yaw shortest-path behavior in the HAL-free controller test. Fresh focused verification: 28/28 analyzer tests and 1/1 yaw-wrap test. Real gain tuning and closed-loop acceptance remain pending.
   - Task 18 may add trajectory/derivative software, but live rate/acceleration feedforward will stay off until measured angle-only control passes on the robot.
+  - Task 18 software passed independent review after fix `be98c27`: the reference timestamp uses the post-catch-up epoch without double-counting image latency, and acceleration-only limiting preserves the valid velocity filter. Fresh focused CTest 5/5. Live control/fire/feedforward remain off; physical validation remains pending.
+  - Task 19 will complete software acceptance tooling and the operating guide without claiming final robot acceptance from synthetic traces.
