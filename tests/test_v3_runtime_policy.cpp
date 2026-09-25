@@ -1464,6 +1464,10 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
   record.sent_reference = tracking_reference();
   record.sent_reference->control_enable = false;
   record.sent_reference->fire_request = false;
+  record.sent_reference->velocity_valid = true;
+  record.sent_reference->acceleration_valid = true;
+  record.sent_reference->yaw_acceleration_rad_s2 = 0.08;
+  record.sent_reference->pitch_down_acceleration_rad_s2 = -0.03;
   record.command_sequence = 19;
   sf2::io::GimbalV3StateSample state_sample;
   state_sample.state = tracking_state();
@@ -1501,6 +1505,10 @@ TEST(V3RuntimePolicy, PublisherDebugExposesCoherentShadowAcceptanceSamples)
 
   EXPECT_FALSE(debug.v3_control_enable);
   EXPECT_FALSE(debug.v3_fire_request);
+  EXPECT_TRUE(debug.v3_velocity_valid);
+  EXPECT_TRUE(debug.v3_acceleration_valid);
+  EXPECT_DOUBLE_EQ(debug.v3_yaw_acc_ref_rad_s2, 0.08);
+  EXPECT_DOUBLE_EQ(debug.v3_pitch_acc_ref_rad_s2, -0.03);
   EXPECT_TRUE(debug.v3_state_sample_valid);
   EXPECT_EQ(debug.v3_state_sequence, 88u);
   EXPECT_DOUBLE_EQ(debug.v3_state_time_s, 123.0);
@@ -1562,6 +1570,10 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     trace.v3_command_sequence = 19;
     trace.v3_yaw_ref_rad = 1.25;
     trace.v3_pitch_ref_rad = -0.2;
+    trace.v3_velocity_valid = true;
+    trace.v3_acceleration_valid = true;
+    trace.v3_yaw_acc_ref_rad_s2 = 0.08;
+    trace.v3_pitch_acc_ref_rad_s2 = -0.03;
     trace.v3_yaw_actual_rad = 1.24;
     trace.v3_pitch_actual_rad = -0.195;
     trace.v3_yaw_error_rad = 0.01;
@@ -1640,7 +1652,9 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
     "v3_send_status", "v3_reference_sent", "v3_control_enable", "v3_fire_request",
     "v3_pose_epoch", "v3_reference_time_ec_us", "v3_command_sequence",
     "v3_yaw_ref_rad", "v3_pitch_ref_rad", "v3_yaw_rate_ref_rad_s",
-    "v3_pitch_rate_ref_rad_s", "v3_yaw_actual_rad", "v3_pitch_actual_rad",
+    "v3_pitch_rate_ref_rad_s", "v3_velocity_valid", "v3_acceleration_valid",
+    "v3_yaw_acc_ref_rad_s2", "v3_pitch_acc_ref_rad_s2",
+    "v3_yaw_actual_rad", "v3_pitch_actual_rad",
     "v3_yaw_rate_actual_rad_s", "v3_pitch_rate_actual_rad_s", "v3_yaw_error_rad",
     "v3_pitch_error_rad", "v3_yaw_output_permille", "v3_pitch_output_permille",
     "v3_command_age_ms", "v3_status_flags",
@@ -1698,6 +1712,10 @@ TEST(V3RuntimePolicy, TraceWritesAllRequiredV3CauseAndEffectColumns)
   EXPECT_EQ(value_for("v3_state_sequence"), "88");
   EXPECT_EQ(value_for("v3_state_raw_q_norm"), "1.000000");
   EXPECT_EQ(value_for("v3_telemetry_sequence"), "91");
+  EXPECT_EQ(value_for("v3_velocity_valid"), "1");
+  EXPECT_EQ(value_for("v3_acceleration_valid"), "1");
+  EXPECT_EQ(value_for("v3_yaw_acc_ref_rad_s2"), "0.080000");
+  EXPECT_EQ(value_for("v3_pitch_acc_ref_rad_s2"), "-0.030000");
   EXPECT_EQ(value_for("v3_telemetry_time_s"), "124.000000");
   EXPECT_EQ(value_for("v3_control_loop_dt_us"), "1010");
   EXPECT_EQ(value_for("v3_control_loop_dt_max_us"), "2240");

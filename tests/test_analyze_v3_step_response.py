@@ -14,6 +14,9 @@ FIELDS = [
     "v3_event_new", "v3_reference_sent", "v3_control_enable", "v3_fire_request",
     "v3_pose_epoch", "v3_state_sample_valid", "v3_state_sequence", "v3_state_time_s",
     "v3_state_pose_epoch", "v3_yaw_ref_rad", "v3_pitch_ref_rad",
+    "v3_velocity_valid", "v3_acceleration_valid",
+    "v3_yaw_rate_ref_rad_s", "v3_pitch_rate_ref_rad_s",
+    "v3_yaw_acc_ref_rad_s2", "v3_pitch_acc_ref_rad_s2",
     "v3_yaw_actual_rad", "v3_pitch_actual_rad", "v3_status_flags",
     "v3_telemetry_valid", "v3_telemetry_sequence", "v3_telemetry_time_s",
     "v3_yaw_output_permille", "v3_pitch_output_permille",
@@ -172,6 +175,40 @@ def test_new_reference_on_cached_state_waits_for_next_distinct_state(tmp_path):
     report = analyze_trace(path)
     assert report["pass"] is True
     assert report["state_samples"] == 401
+
+
+@pytest.mark.parametrize("field,value", [
+    ("v3_yaw_rate_ref_rad_s", "0.01"),
+    ("v3_pitch_rate_ref_rad_s", "-0.01"),
+    ("v3_yaw_acc_ref_rad_s2", "0.01"),
+    ("v3_pitch_acc_ref_rad_s2", "-0.01"),
+    ("v3_velocity_valid", "1"),
+    ("v3_acceleration_valid", "1"),
+])
+def test_angle_only_rejects_derivative_on_selected_reference(tmp_path, field, value):
+    path = write_step(tmp_path / "derivative.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    rows[250][field] = value
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(AnalysisError, match="angle-only"):
+        analyze_trace(path)
+
+
+def test_angle_only_rejects_derivative_on_cached_state_transaction(tmp_path):
+    path = write_step(tmp_path / "cached-derivative.csv")
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    cached = dict(rows[249])
+    cached["v3_yaw_rate_ref_rad_s"] = "0.01"
+    rows.insert(250, cached)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(AnalysisError, match="angle-only"):
+        analyze_trace(path)
 
 
 @pytest.mark.parametrize("field,value", [

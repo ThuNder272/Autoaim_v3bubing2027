@@ -231,6 +231,10 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.v3_pitch_ref_rad << ','
     << trace.v3_yaw_rate_ref_rad_s << ','
     << trace.v3_pitch_rate_ref_rad_s << ','
+    << trace.v3_velocity_valid << ','
+    << trace.v3_acceleration_valid << ','
+    << trace.v3_yaw_acc_ref_rad_s2 << ','
+    << trace.v3_pitch_acc_ref_rad_s2 << ','
     << trace.v3_yaw_actual_rad << ','
     << trace.v3_pitch_actual_rad << ','
     << trace.v3_yaw_rate_actual_rad_s << ','
@@ -355,6 +359,8 @@ void FrameTraceWriter::write_header()
     << "v3_send_status,v3_reference_sent,v3_control_enable,v3_fire_request,"
     << "v3_pose_epoch,v3_reference_time_ec_us,v3_command_sequence,"
     << "v3_yaw_ref_rad,v3_pitch_ref_rad,v3_yaw_rate_ref_rad_s,v3_pitch_rate_ref_rad_s,"
+    << "v3_velocity_valid,v3_acceleration_valid,"
+    << "v3_yaw_acc_ref_rad_s2,v3_pitch_acc_ref_rad_s2,"
     << "v3_yaw_actual_rad,v3_pitch_actual_rad,v3_yaw_rate_actual_rad_s,"
     << "v3_pitch_rate_actual_rad_s,v3_yaw_error_rad,v3_pitch_error_rad,"
     << "v3_yaw_output_permille,v3_pitch_output_permille,v3_command_age_ms,"
@@ -508,6 +514,10 @@ FrameTrace FrameTrace::build(
   trace.v3_pitch_ref_rad = debug_state.v3_pitch_ref_rad;
   trace.v3_yaw_rate_ref_rad_s = debug_state.v3_yaw_rate_ref_rad_s;
   trace.v3_pitch_rate_ref_rad_s = debug_state.v3_pitch_rate_ref_rad_s;
+  trace.v3_velocity_valid = debug_state.v3_velocity_valid;
+  trace.v3_acceleration_valid = debug_state.v3_acceleration_valid;
+  trace.v3_yaw_acc_ref_rad_s2 = debug_state.v3_yaw_acc_ref_rad_s2;
+  trace.v3_pitch_acc_ref_rad_s2 = debug_state.v3_pitch_acc_ref_rad_s2;
   trace.v3_yaw_actual_rad = debug_state.v3_yaw_actual_rad;
   trace.v3_pitch_actual_rad = debug_state.v3_pitch_actual_rad;
   trace.v3_yaw_rate_actual_rad_s = debug_state.v3_yaw_rate_actual_rad_s;

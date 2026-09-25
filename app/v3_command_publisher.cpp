@@ -391,6 +391,10 @@ void populate_v3_debug(DebugFrameState & debug, const V3PublishRecord & record)
     debug.v3_pitch_ref_rad = record.sent_reference->pitch_down_rad;
     debug.v3_yaw_rate_ref_rad_s = record.sent_reference->yaw_rate_rad_s;
     debug.v3_pitch_rate_ref_rad_s = record.sent_reference->pitch_down_rate_rad_s;
+    debug.v3_velocity_valid = record.sent_reference->velocity_valid;
+    debug.v3_acceleration_valid = record.sent_reference->acceleration_valid;
+    debug.v3_yaw_acc_ref_rad_s2 = record.sent_reference->yaw_acceleration_rad_s2;
+    debug.v3_pitch_acc_ref_rad_s2 = record.sent_reference->pitch_down_acceleration_rad_s2;
     if (record.state_sample) {
       debug.v3_yaw_error_rad = std::remainder(
         record.sent_reference->yaw_rad - record.state_sample->state.yaw_rad,
@@ -483,6 +487,10 @@ void clear_v3_transaction_debug(DebugFrameState & debug)
   debug.v3_pitch_ref_rad = invalid;
   debug.v3_yaw_rate_ref_rad_s = invalid;
   debug.v3_pitch_rate_ref_rad_s = invalid;
+  debug.v3_velocity_valid = false;
+  debug.v3_acceleration_valid = false;
+  debug.v3_yaw_acc_ref_rad_s2 = invalid;
+  debug.v3_pitch_acc_ref_rad_s2 = invalid;
   debug.v3_yaw_error_rad = invalid;
   debug.v3_pitch_error_rad = invalid;
   debug.v3_state_sample_valid = false;

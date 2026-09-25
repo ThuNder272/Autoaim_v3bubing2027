@@ -20,6 +20,9 @@ REQUIRED = {
     "v3_event_new", "v3_reference_sent", "v3_control_enable", "v3_fire_request",
     "v3_pose_epoch", "v3_state_sample_valid", "v3_state_sequence", "v3_state_time_s",
     "v3_state_pose_epoch", "v3_yaw_ref_rad", "v3_pitch_ref_rad",
+    "v3_velocity_valid", "v3_acceleration_valid",
+    "v3_yaw_rate_ref_rad_s", "v3_pitch_rate_ref_rad_s",
+    "v3_yaw_acc_ref_rad_s2", "v3_pitch_acc_ref_rad_s2",
     "v3_yaw_actual_rad", "v3_pitch_actual_rad", "v3_status_flags",
     "v3_telemetry_valid", "v3_telemetry_sequence", "v3_telemetry_time_s",
     "v3_yaw_output_permille", "v3_pitch_output_permille",
@@ -96,16 +99,28 @@ def analyze_trace(path: Path, *, axis: str = "yaw", start_s: float | None = None
         seen_states = {}
         seen_telemetry = {}
         selected_epoch = None
-        for row in reader:
+        selected_row_indices = []
+        derivative_events = []
+        for row_index, row in enumerate(reader):
             if None in row or any(value is None for value in row.values()):
                 raise AnalysisError("CSV row width differs from header")
             if _integer(row, "v3_event_new") == 0:
                 continue
+            if _integer(row, "v3_reference_sent"):
+                derivative_events.append((row_index, any((
+                    _integer(row, "v3_velocity_valid"),
+                    _integer(row, "v3_acceleration_valid"),
+                    _number(row, "v3_yaw_rate_ref_rad_s"),
+                    _number(row, "v3_pitch_rate_ref_rad_s"),
+                    _number(row, "v3_yaw_acc_ref_rad_s2"),
+                    _number(row, "v3_pitch_acc_ref_rad_s2"),
+                ))))
             if not _integer(row, "v3_state_sample_valid"):
                 continue
             t = _number(row, "v3_state_time_s")
             if (start_s is not None and t < start_s) or (end_s is not None and t > end_s):
                 continue
+            selected_row_indices.append(row_index)
             state = {
                 "time": t,
                 "sequence": _integer(row, "v3_state_sequence"),
@@ -160,6 +175,9 @@ def analyze_trace(path: Path, *, axis: str = "yaw", start_s: float | None = None
                     telemetry.append(tele)
     if len(states) < 20 or len(telemetry) < 4:
         raise AnalysisError("insufficient distinct state or telemetry samples")
+    if any(invalid for row_index, invalid in derivative_events
+           if selected_row_indices[0] <= row_index <= selected_row_indices[-1]):
+        raise AnalysisError("angle-only step contains derivative reference or validity flag")
     baseline_ref = states[0]["ref"]
     baseline_actual = states[0]["actual"]
     baseline_other = states[0]["other"]

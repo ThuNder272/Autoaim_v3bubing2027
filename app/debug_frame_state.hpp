@@ -126,6 +126,10 @@ struct DebugFrameState
   double v3_pitch_ref_rad = 0.0;
   double v3_yaw_rate_ref_rad_s = 0.0;
   double v3_pitch_rate_ref_rad_s = 0.0;
+  bool v3_velocity_valid = false;
+  bool v3_acceleration_valid = false;
+  double v3_yaw_acc_ref_rad_s2 = 0.0;
+  double v3_pitch_acc_ref_rad_s2 = 0.0;
   double v3_yaw_actual_rad = 0.0;
   double v3_pitch_actual_rad = 0.0;
   double v3_yaw_rate_actual_rad_s = 0.0;

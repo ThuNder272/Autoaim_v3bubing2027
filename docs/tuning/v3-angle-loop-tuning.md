@@ -11,7 +11,10 @@ have a safety observer. Never infer these gates from synthetic tests.
 `aim_world` is yaw left-positive, pitch down-positive. A zero absolute angle is
 a real inertial direction. Do not interpret it as “no correction.” Keep both
 visual derivative flags false throughout angle-only acceptance. Fire remains
-disabled. The host reference and state stream is 100 Hz; EC telemetry is 20 Hz.
+disabled. Every selected sent reference must have both derivative validity
+flags false and yaw/pitch rate and acceleration references exactly zero;
+the step analyzer verifies these fields even on cached-state transactions.
+The host reference and state stream is 100 Hz; EC telemetry is 20 Hz.
 
 ## Gain and configuration audit
 
@@ -87,6 +90,24 @@ new software work with tests and review, not an undocumented bench tweak.
 Verify yaw shortest-path behavior across `+180/-180 deg` in the simulator
 before any physical boundary experiment. Do not cross a physical limit based
 on a simulator pass alone.
+
+Software preparation result on this revision: the HAL-free firmware controller
+test `AngleOnlyYawUsesShortestPathAcrossPlusMinus180` passed both boundary
+directions. At actual yaw `+179 deg` and absolute reference `-179 deg`, it
+produced `+2 deg` position error and positive rate request. At actual yaw
+`-179 deg` and reference `+179 deg`, both were `-2 deg`; neither demanded a
+358-degree rotation. The test used zero derivative references with validity
+flags false and fire disabled. Reproduce before bench work:
+
+```bash
+cmake --build firmware/gimbal_ec_v3/tests/host/build \
+  --target test_v3_aim_control -j2
+ctest --test-dir firmware/gimbal_ec_v3/tests/host/build \
+  -R 'v3_aim_control.*AngleOnlyYawUsesShortestPathAcrossPlusMinus180' \
+  --output-on-failure
+```
+
+Observed result: `1/1` passed; this is a software controller check only.
 
 ## Stage 4: original complaint checks
 

@@ -442,6 +442,39 @@ TEST_F(V3AimControlTest, SynchronizedReferenceExtrapolatesAngleRateAndAccelerati
   EXPECT_NEAR(output.yaw_pid.feedforward, 0.1F, 1.0e-6F);
 }
 
+TEST_F(V3AimControlTest, AngleOnlyYawUsesShortestPathAcrossPlusMinus180)
+{
+  config_.yaw.position_kp = 1.0F;
+  config_.yaw.rate_kp = 0.0F;
+  config_.yaw.rate_ki = 0.0F;
+  config_.yaw.rate_kd = 0.0F;
+  const struct {
+    float actual_deg;
+    float reference_deg;
+    float expected_error_deg;
+  } cases[] = {
+    {179.0F, -179.0F, 2.0F},
+    {-179.0F, 179.0F, -2.0F},
+  };
+  for (const auto &sample : cases) {
+    SCOPED_TRACE(sample.actual_deg);
+    v3_aim_control_init(&controller_);
+    attitude_.yaw_rad = sample.actual_deg * kDeg;
+    auto reference = valid_reference();
+    reference.fire_request = false;
+    reference.velocity_valid = false;
+    reference.acceleration_valid = false;
+    reference.yaw_ref_rad = sample.reference_deg * kDeg;
+    const auto output = run(reference);
+    ASSERT_EQ(output.mode, V3_CONTROL_AUTO_TRACK);
+    EXPECT_FALSE(output.fire_output);
+    EXPECT_NEAR(output.yaw_position_error_rad,
+                sample.expected_error_deg * kDeg, 1.0e-5F);
+    EXPECT_NEAR(output.yaw_rate_request_rad_s,
+                sample.expected_error_deg * kDeg, 1.0e-5F);
+  }
+}
+
 TEST_F(V3AimControlTest, ReferenceTimestampFaultIsIndependentOfReceiveAge)
 {
   auto reference = valid_reference();
