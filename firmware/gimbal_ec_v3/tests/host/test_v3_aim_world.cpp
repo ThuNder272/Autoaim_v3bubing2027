@@ -85,6 +85,42 @@ TEST(V3AimWorld, UsesDownPositivePitchFromGunForwardVector)
   EXPECT_NEAR(snapshot.pitch_down_rad, 0.2F, 1.0e-5F);
 }
 
+TEST(V3AimWorld, TiltedInitializationAndRezeroPreserveGravityAndHorizontalHeight)
+{
+  v3_aim_world_t world{};
+  ASSERT_TRUE(v3_aim_world_init(&world, zyx_q(0.7F, 0.3F, -0.2F), kIdentity, 9U));
+  for (int i = 0; i < 3; ++i) {
+    const float heading = 0.7F + i * 0.4F;
+    ASSERT_TRUE(v3_aim_world_update(
+      &world, zyx_q(heading, 0.3F, -0.2F), kZeroGyro, 1000U + i * 1000U));
+    const auto s = v3_aim_world_snapshot(&world);
+    EXPECT_NEAR(s.yaw_rad, i * 0.4F, 1e-5F);
+    EXPECT_NEAR(s.pitch_down_rad, 0.3F, 1e-5F);
+    const auto q = s.q_aim_world_from_gimbal;
+    // The world height of a point 2 m in front of the barrel is invariant
+    // under a horizontal yaw sweep, even when initialization was tilted.
+    EXPECT_NEAR(4.0F * (q.x * q.z - q.w * q.y), -0.5910404F, 1e-5F);
+    EXPECT_NEAR(std::atan2(2 * (q.w*q.x + q.y*q.z),
+                          1 - 2 * (q.x*q.x + q.y*q.y)), -0.2F, 1e-5F);
+  }
+  ASSERT_TRUE(v3_aim_world_rezero(&world, zyx_q(1.5F, 0.3F, -0.2F), 4000U));
+  const auto s = v3_aim_world_snapshot(&world);
+  EXPECT_EQ(s.pose_epoch, 10U);
+  EXPECT_NEAR(s.yaw_rad, 0.0F, 1e-5F);
+  EXPECT_NEAR(s.pitch_down_rad, 0.3F, 1e-5F);
+}
+
+TEST(V3AimWorld, SingularRezeroDoesNotChangeBasisOrEpoch)
+{
+  v3_aim_world_t world{};
+  ASSERT_TRUE(v3_aim_world_init(&world, yaw_q(0.2F), kIdentity, 9U));
+  ASSERT_TRUE(v3_aim_world_update(&world, yaw_q(0.4F), kZeroGyro, 1000U));
+  EXPECT_FALSE(v3_aim_world_rezero(&world, pitch_q(kPi / 2), 2000U));
+  EXPECT_EQ(v3_aim_world_snapshot(&world).pose_epoch, 9U);
+  ASSERT_TRUE(v3_aim_world_update(&world, yaw_q(0.4F), kZeroGyro, 3000U));
+  EXPECT_NEAR(v3_aim_world_snapshot(&world).yaw_rad, 0.2F, 1e-5F);
+}
+
 TEST(V3AimWorld, RezeroRebasesLocallyAndIncrementsEpoch)
 {
   v3_aim_world_t world{};

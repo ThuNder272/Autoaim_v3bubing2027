@@ -29,6 +29,8 @@ struct V3CommandSnapshot
   std::uint32_t vision_time_us = 0;
   int target_id = -1;
   std::optional<auto_aim::AimPoint> aim_point;
+  // Mapping used while computing this snapshot, captured with the source pose.
+  std::optional<std::uint64_t> clock_generation;
 };
 
 struct V3PublishRecord
@@ -91,6 +93,7 @@ private:
     std::chrono::steady_clock::time_point updated_at;
     std::uint64_t generation = 0;
     std::vector<std::uint8_t> wire_identity;
+    std::uint64_t clock_generation = 0;
   };
 
   struct SentCommand

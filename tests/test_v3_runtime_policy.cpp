@@ -187,6 +187,146 @@ std::size_t count_reference_frames(int fd, std::chrono::milliseconds idle_timeou
   return count;
 }
 
+class V3RuntimeTimingTest : public ::testing::Test
+{
+protected:
+  int master = -1, slave = -1;
+  std::unique_ptr<sf2::io::GimbalV3Link> link;
+  void SetUp() override {
+    char name[128]{};
+    ASSERT_EQ(openpty(&master, &slave, name, nullptr, nullptr), 0);
+    link = std::make_unique<sf2::io::GimbalV3Link>(name);
+    exchange(1000);
+    ASSERT_TRUE(link->clock_sync_valid());
+  }
+  void TearDown() override {
+    link.reset();
+    if (master >= 0) close(master);
+    if (slave >= 0) close(slave);
+  }
+  void exchange(std::uint32_t offset, bool slow = false) {
+    auto f = read_frame(master);
+    ASSERT_TRUE(f);
+    while (f && f->message_type != GIMBAL_V3_MSG_SYNC_REQUEST) f = read_frame(master);
+    ASSERT_TRUE(f);
+    auto request = sf2::protocol::decode_sync_request({f->bytes, f->size});
+    ASSERT_TRUE(request);
+    const auto t2 = request->t1_vision_us + offset;
+    const auto t3 = slow ? t2 : vision_now_us() + offset;
+    if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const auto count = link->counters().sync_responses;
+    write_all(master, sf2::protocol::encode_sync_response(
+      {request->sync_id, request->t1_vision_us, t2, t3}, 1, t3));
+    for (int i = 0; i < 100 && link->counters().sync_responses == count; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_GT(link->counters().sync_responses, count);
+  }
+  void state(std::uint16_t seq, std::uint32_t time, double yaw) {
+    auto s = tracking_state();
+    s.status_flags |= 1u << 1;
+    s.yaw_rad = yaw;
+    s.attitude = Eigen::Quaterniond(Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()));
+    write_all(master, sf2::protocol::encode_state(s, seq, time));
+  }
+};
+
+TEST_F(V3RuntimeTimingTest, ReceiptTimestampWaitsForDelayed100HzBracketAndTimesOutClosed)
+{
+  const V3RuntimePolicy policy(false, 50);
+  const auto frame_time = vision_now_us();
+  const auto ec_time = *link->ec_time_for(frame_time);
+  state(1, ec_time - 5000, 0.1);
+  for (int i = 0; i < 100 && link->counters().state_frames < 1; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_FALSE(link->pose_at(frame_time));
+  // A 100 Hz sample after receipt takes another 5 ms plus about 5.2 ms
+  // UART serialization. Fast inference can finish before this frame arrives.
+  auto incoming = std::async(std::launch::async, [&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(11));
+    state(2, ec_time + 5000, 0.3);
+  });
+  const auto pose = policy.frame_pose(*link, frame_time);
+  incoming.get();
+  ASSERT_TRUE(pose);
+  EXPECT_NEAR(pose->yaw_rad, 0.2, 1e-5);
+  EXPECT_TRUE(policy.pose_usable(pose, link->latest_state(), true, link->clock_sync_valid()));
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(policy.frame_pose(*link, frame_time + 50000));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(100));
+}
+
+TEST_F(V3RuntimeTimingTest, ClockAnomaliesDiscardMappedHistoryAndPublisherDerivatives)
+{
+  const auto fire_path = write_fire_config();
+  sf2::tracking::FireController fire(fire_path);
+  sf2::app::V3CommandPublisher publisher(*link, fire, true, std::chrono::milliseconds(10), false);
+  std::uint16_t sequence = 0;
+  std::uint32_t offset = 1000;
+  for (const bool high_rtt : {false, true}) {
+    const auto query = vision_now_us();
+    const auto ec = *link->ec_time_for(query);
+    state(++sequence, ec - 5000, 0.1);
+    state(++sequence, ec + 5000, 0.3);
+    for (int i = 0; i < 100 && !link->pose_at(query); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(link->pose_at(query));
+    auto reference = tracking_reference();
+    reference.velocity_valid = reference.acceleration_valid = true;
+    reference.yaw_rate_rad_s = 1.0;
+    reference.yaw_acceleration_rad_s2 = 2.0;
+    publisher.update({reference, query, 3});
+    if (!high_rtt) offset += 10000;
+    exchange(offset, high_rtt);
+    EXPECT_FALSE(link->clock_sync_valid());
+    EXPECT_FALSE(link->pose_at(query));
+    EXPECT_FALSE(link->latest_state_sample());
+    const auto result = publisher.publish_once();
+    ASSERT_TRUE(result.reference_sent);
+    ASSERT_TRUE(result.sent_reference);
+    EXPECT_FALSE(result.sent_reference->time_sync_valid);
+    EXPECT_FALSE(result.sent_reference->fire_request);
+    EXPECT_FALSE(result.sent_reference->velocity_valid);
+    EXPECT_FALSE(result.sent_reference->acceleration_valid);
+    // Reacquisition must not resurrect states mapped under the old offset.
+    const int remaining = high_rtt ? 3 : 2;
+    for (int i = 0; i < remaining; ++i) exchange(offset);
+    ASSERT_TRUE(link->clock_sync_valid());
+    EXPECT_FALSE(link->pose_at(query));
+  }
+  std::filesystem::remove(fire_path);
+}
+
+TEST_F(V3RuntimeTimingTest, ClockReacquisitionCannotReuseAnOldPublisherSnapshot)
+{
+  const auto path = write_fire_config();
+  sf2::tracking::FireController fire(path);
+  sf2::app::V3CommandPublisher publisher(*link, fire, true, std::chrono::milliseconds(10),
+    false, std::chrono::milliseconds(50), std::chrono::seconds(5));
+  auto reference = tracking_reference();
+  reference.velocity_valid = reference.acceleration_valid = true;
+  sf2::app::V3CommandSnapshot computed{reference, vision_now_us(), 3};
+  computed.clock_generation = link->clock_sync_generation();
+  publisher.update(computed);
+  exchange(11000);
+  exchange(11000);
+  exchange(11000);
+  ASSERT_TRUE(link->clock_sync_valid());
+  const auto record = publisher.publish_once();
+  ASSERT_TRUE(record.sent_reference);
+  EXPECT_FALSE(record.sent_reference->target_valid);
+  EXPECT_FALSE(record.sent_reference->fire_request);
+  EXPECT_FALSE(record.sent_reference->velocity_valid);
+  EXPECT_FALSE(record.sent_reference->acceleration_valid);
+  // Inference may finish after reacquisition. Submitting its old pose mapping
+  // must not relabel that result as a newly computed, safe command.
+  publisher.update(computed);
+  std::this_thread::sleep_for(std::chrono::milliseconds(11));
+  const auto late = publisher.publish_once();
+  ASSERT_TRUE(late.sent_reference);
+  EXPECT_FALSE(late.sent_reference->target_valid);
+  std::filesystem::remove(path);
+}
+
 TEST(V3RuntimePolicy, ShadowClearsOnlyControlAndFire)
 {
   V3RuntimePolicy policy(false, 50);

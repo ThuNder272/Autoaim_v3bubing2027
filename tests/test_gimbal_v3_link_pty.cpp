@@ -82,6 +82,29 @@ std::optional<gimbal_v3_frame_t> read_frame(int fd)
   return std::nullopt;
 }
 
+// Backpressure fixtures fill tens of kilobytes with non-frame bytes. Drain
+// those in bulk so test-side 64-byte syscalls do not consume the production
+// sender's deliberately strict 4 ms write budget. Keep the real deadline and
+// parser, and ignore periodic sync requests while waiting for the reference.
+std::optional<gimbal_v3_frame_t> drain_reference(int fd)
+{
+  gimbal_v3_parser_t parser{};
+  gimbal_v3_parser_init(&parser);
+  const auto deadline = std::chrono::steady_clock::now() + 750ms;
+  while (std::chrono::steady_clock::now() < deadline) {
+    pollfd descriptor{fd, POLLIN, 0};
+    if (::poll(&descriptor, 1, 10) <= 0) continue;
+    std::array<std::uint8_t, 4096> bytes{};
+    const auto count = ::read(fd, bytes.data(), bytes.size());
+    for (ssize_t i = 0; i < count; ++i) {
+      gimbal_v3_frame_t frame{};
+      if (gimbal_v3_parser_feed_byte(&parser, bytes[static_cast<std::size_t>(i)], &frame) &&
+          frame.message_type == GIMBAL_V3_MSG_REFERENCE) return frame;
+    }
+  }
+  return std::nullopt;
+}
+
 std::size_t open_fd_count()
 {
   return static_cast<std::size_t>(std::distance(
@@ -712,7 +735,7 @@ TEST_F(GimbalV3LinkPtyTest, CompletesNonBlockingWriteAfterPtyBackpressureClears)
   std::optional<gimbal_v3_frame_t> received;
   std::thread drain([&] {
     std::this_thread::sleep_for(1ms);
-    received = read_frame(master_fd_);
+    received = drain_reference(master_fd_);
   });
   sf2::protocol::GimbalReference reference;
   reference.control_enable = true;
@@ -739,7 +762,7 @@ TEST_F(GimbalV3LinkPtyTest, RetriesPollInterruptedBySignalAndCompletesWrite)
     std::this_thread::sleep_for(1ms);
     signal_result.store(::pthread_kill(sending_thread, SIGUSR1));
     std::this_thread::sleep_for(1ms);
-    received = read_frame(master_fd_);
+    received = drain_reference(master_fd_);
   });
 
   sf2::protocol::GimbalReference reference;

@@ -64,7 +64,8 @@ up:    min(delta_pitch) < -5 deg, max|delta_yaw| < 1 deg
 - Stillness: window duration ≥ 60 s, yaw and pitch peak-to-peak ≤ 0.5 deg,
   and quaternion agreement holds.
 - Epoch reset: `pose_epoch` makes exactly one ordered uint16 increment
-  (including `65535 → 0`), the first post-reset yaw/pitch are near zero, and
+  (including `65535 → 0`), the first post-reset yaw is near zero and pitch
+  remains within 0.5 deg of its pre-reset value while the barrel is held still, and
   the trace shows a reference from the old epoch actually sent after the
   reset (`v3_event_new=1`, `v3_reference_sent=1`, `v3_send_status=0`). A later,
   distinct EC state must set `POSE_EPOCH_MISMATCH` (status bit 8); every
@@ -135,16 +136,40 @@ physical check remains pending.
 
 ## HARDWARE_GATE_PENDING — re-zero capture
 
-Trigger the explicit re-zero once on hardware. Assert:
+For a later controlled bench session, invoke `Gimbal_V3_RequestRezero()` once
+from a deliberate local task-context service call. It queues one request;
+the Gimbal task consumes it with a fresh INS snapshot, rebases heading,
+invalidates the command mailbox, clears controller history, and publishes
+hold/status in that iteration. Pending duplicate requests are coalesced.
+No UART reset opcode or automatic runtime reset exists. A local task-context
+service hook must call this API rather than editing world or mailbox variables.
+The V3 linker retains this entry point; do not invoke it from an interrupt or
+while the RTOS scheduler is halted.
+Keep motor outputs disabled for the calibration capture. Assert:
 
 - `pose_epoch` increments by one
-- yaw/pitch become zero at the current pose
+- yaw becomes zero; physical pitch and roll retain their gravity-relative values
 - old commands report epoch mismatch
 - no fire output is possible
 
-Host firmware tests already prove `v3_aim_world_rezero` increments epoch and
-zeros angles; the checker’s synthetic `epoch_reset` window covers the trace
-shape. A physical re-zero was **not** performed in this session.
+Host firmware tests cover heading-only reset at nonzero pitch/roll, old-command
+rejection, hold output and fresh-epoch recovery through the reset coordinator.
+The checker’s synthetic `epoch_reset` window covers yaw reset and pitch
+continuity. A physical re-zero was **not** performed in this session.
+
+## Camera time qualification
+
+The current live camera timestamp is host receipt/conversion completion time,
+not a measured exposure timestamp. Runtime queries after inference and allows
+up to 30 ms of additional waiting for bracketing 100 Hz states; missing or
+unsynchronized brackets produce `NO_POSE_HOLD`. This fixes availability only.
+Exposure latency and jitter still require physical measurement or a sensor
+timestamp-to-host-clock mapping before dynamic accuracy can be accepted.
+
+Clock offset jumps over 5 ms, RTT over 20 ms, and a 2 s gap revoke sync.
+After an anomaly, three fresh low-RTT exchanges consistent within 1 ms of
+the candidate median are required to reacquire it. Mapped pose history and
+queued command snapshots from the previous clock mapping are discarded.
 
 **Status: `HARDWARE_GATE_PENDING`**
 

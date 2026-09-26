@@ -43,6 +43,7 @@ C_SOURCES =  \
 ../../shared/gimbal_protocol/gimbal_v3_wire.c \
 App/Src/V3CommandMailbox.c \
 App/Src/V3AimWorld.c \
+App/Src/V3EpochReset.c \
 App/Src/V3AimControl.c \
 App/Src/V3GimbalOwnership.c \
 App/Src/V3McuTime.c \
@@ -213,6 +214,10 @@ LDSCRIPT = STM32F407IGHx_FLASH.ld
 LIBS = -lc -lm -lnosys 
 LIBDIR = 
 LDFLAGS = $(MCU) -specs=nano.specs -T$(LDSCRIPT) $(LIBDIR) $(LIBS) -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections
+ifeq ($(AIM_PROTOCOL),v3)
+# Retain the explicit local service entry point even without a built-in trigger.
+LDFLAGS += -Wl,--undefined=Gimbal_V3_RequestRezero
+endif
 
 # default action: build all
 all: $(BUILD_DIR)/$(TARGET).elf $(BUILD_DIR)/$(TARGET).hex $(BUILD_DIR)/$(TARGET).bin

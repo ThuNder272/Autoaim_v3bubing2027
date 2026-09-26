@@ -85,13 +85,18 @@ TEST(ClockSyncEstimator, HandlesUint32TimestampWrapWithSignedModularDeltas)
   EXPECT_DOUBLE_EQ(sync.offset_us(), 3000.0);
 }
 
-TEST(ClockSyncEstimator, ClearsPriorEpochWhenOffsetJumpsOverFiveMilliseconds)
+TEST(ClockSyncEstimator, OffsetJumpInvalidatesUntilThreeConsistentNewExchanges)
 {
   sf2::io::ClockSyncEstimator sync;
   sync.add_exchange(100000u, 103500u, 103600u, 101100u);
   sync.add_exchange(200000u, 209500u, 209600u, 201100u);
 
-  ASSERT_TRUE(sync.valid(201100u));
+  EXPECT_FALSE(sync.valid(201100u));
+  EXPECT_FALSE(sync.vision_to_ec(300000u));
+  sync.add_exchange(300000u, 309500u, 309600u, 301100u);
+  EXPECT_FALSE(sync.valid(301100u));
+  sync.add_exchange(400000u, 409500u, 409600u, 401100u);
+  ASSERT_TRUE(sync.valid(401100u));
   EXPECT_DOUBLE_EQ(sync.offset_us(), 9000.0);
   ASSERT_TRUE(sync.vision_to_ec(300000u).has_value());
   EXPECT_EQ(*sync.vision_to_ec(300000u), 309000u);
@@ -119,10 +124,29 @@ TEST(ClockSyncEstimator, NewExchangeAfterExpiryDoesNotReuseOldEpochSamples)
   // More than two seconds after the first response, with a modest (+1000 us) offset change.
   sync.add_exchange(2200000u, 2204500u, 2204600u, 2201100u);
 
-  ASSERT_TRUE(sync.valid(2201100u));
+  EXPECT_FALSE(sync.valid(2201100u));
+  sync.add_exchange(2300000u, 2304500u, 2304600u, 2301100u);
+  EXPECT_FALSE(sync.valid(2301100u));
+  sync.add_exchange(2400000u, 2404500u, 2404600u, 2401100u);
+  ASSERT_TRUE(sync.valid(2401100u));
   EXPECT_DOUBLE_EQ(sync.offset_us(), 4000.0);
   ASSERT_TRUE(sync.vision_to_ec(2300000u).has_value());
   EXPECT_EQ(*sync.vision_to_ec(2300000u), 2304000u);
+}
+
+TEST(ClockSyncEstimator, HighRttRevokesAnExistingLockAndRequiresFreshSamples)
+{
+  sf2::io::ClockSyncEstimator sync;
+  sync.add_exchange(100000u, 103500u, 103600u, 101100u);
+  ASSERT_TRUE(sync.valid(101100u));
+  sync.add_exchange(200000u, 213500u, 213600u, 221100u);
+  EXPECT_FALSE(sync.valid(221100u));
+  EXPECT_FALSE(sync.vision_to_ec(300000u));
+  for (std::uint32_t i = 0; i < 3; ++i) {
+    const auto t = 300000u + i * 100000u;
+    sync.add_exchange(t, t + 3500u, t + 3600u, t + 1100u);
+    EXPECT_EQ(sync.valid(t + 1100u), i == 2);
+  }
 }
 
 }  // namespace

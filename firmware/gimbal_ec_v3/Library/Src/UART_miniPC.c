@@ -318,6 +318,18 @@ bool uart_miniPC_v3_command_snapshot(v3_command_snapshot_t *out)
     return v3_command_mailbox_snapshot(&v3_mailbox, out);
 }
 
+bool uart_miniPC_v3_epoch_mismatch(void)
+{
+    return v3_command_mailbox_epoch_mismatch(&v3_mailbox);
+}
+
+bool uart_miniPC_v3_local_rezero(
+    v3_aim_world_t *world, v3_aim_control_t *controller,
+    const v3_sensor_snapshot_t *sensor, v3_reference_input_t *hold_reference)
+{
+    return v3_epoch_reset_apply(world, controller, &v3_mailbox, sensor, hold_reference);
+}
+
 void uart_miniPC_v3_process_rx(void)
 {
     while (v3_rx_chunk_tail != v3_rx_chunk_head)

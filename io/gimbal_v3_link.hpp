@@ -34,6 +34,7 @@ struct GimbalV3Pose
   double pitch_down_rate_rad_s = 0.0;
   std::chrono::steady_clock::time_point received_at =
     std::chrono::steady_clock::time_point::min();
+  std::uint64_t clock_generation = 0;
 };
 
 struct GimbalV3LinkCounters
@@ -122,6 +123,7 @@ public:
   std::optional<GimbalV3TelemetrySample> latest_telemetry_sample() const;
   bool state_fresh() const;
   bool clock_sync_valid() const;
+  std::uint64_t clock_sync_generation() const;
   std::int64_t clock_sync_remaining_us() const;
   std::optional<std::uint32_t> ec_time_for(std::uint32_t vision_time_us) const;
   double clock_offset_us() const;

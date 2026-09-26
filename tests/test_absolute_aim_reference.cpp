@@ -356,8 +356,15 @@ TEST(AbsoluteAimReference, BridgePublishesSelectedTrajectoryAndClearsItOnSyncOrT
 
   bridge.set_absolute_reference_context(10, 123020, false, true);
   bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
-  const auto new_epoch = bridge.process_frame(
+  auto new_epoch = bridge.process_frame(
     frame, detections, t0 + std::chrono::milliseconds(45), 23.0, false);
+  // A new basis starts a new detection/confirmation lifecycle.
+  EXPECT_FALSE(new_epoch.absolute_reference);
+  for (int i = 10; i < 18 && !new_epoch.absolute_reference; ++i) {
+    bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    new_epoch = bridge.process_frame(
+      frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0, false);
+  }
   ASSERT_TRUE(new_epoch.absolute_reference.has_value());
   EXPECT_EQ(new_epoch.absolute_reference->pose_epoch, 10u);
   EXPECT_TRUE(new_epoch.absolute_reference->velocity_valid);

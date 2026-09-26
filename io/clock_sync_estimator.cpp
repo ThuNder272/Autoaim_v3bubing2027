@@ -40,23 +40,35 @@ void ClockSyncEstimator::add_exchange(
 {
   const std::int64_t round_trip = modular_delta(t4, t1) - modular_delta(t3, t2);
   if (round_trip < 0 || round_trip > kMaxRoundTripUs) {
+    invalidate();
     return;
   }
   const double offset = (static_cast<double>(modular_delta(t2, t1))
                          + static_cast<double>(modular_delta(t3, t4)))
                         / 2.0;
   if (last_accepted_vision_us_.has_value()
-      && modular_delta(t4, *last_accepted_vision_us_) > kExpiryUs) {
-    candidates_.clear();
+      && modular_delta(t4, *last_accepted_vision_us_) >= kExpiryUs) {
+    invalidate();
   }
-  if (!candidates_.empty() && std::abs(offset - offset_us()) > kMaxOffsetJumpUs) {
-    candidates_.clear();
+  // After an anomaly require three fresh, mutually consistent low-RTT
+  // exchanges. The anomalous jump may seed recovery but cannot restore lock.
+  const auto jump_limit = candidates_.size() < minimum_samples_ ? 1000.0 : kMaxOffsetJumpUs;
+  if (!candidates_.empty() && std::abs(offset - offset_us()) > jump_limit) {
+    invalidate();
   }
   candidates_.push_back(Sample{offset, static_cast<double>(round_trip)});
   if (candidates_.size() > kCandidateWindowSize) {
     candidates_.erase(candidates_.begin());
   }
   last_accepted_vision_us_ = t4;
+}
+
+void ClockSyncEstimator::invalidate()
+{
+  candidates_.clear();
+  last_accepted_vision_us_.reset();
+  minimum_samples_ = 3;
+  ++generation_;
 }
 
 bool ClockSyncEstimator::valid(std::uint32_t vision_now_us) const
@@ -73,7 +85,7 @@ bool ClockSyncEstimator::valid_for(
 std::int64_t ClockSyncEstimator::remaining_validity_us(
   const std::uint32_t vision_now_us) const
 {
-  if (candidates_.empty() || !last_accepted_vision_us_) {
+  if (candidates_.size() < minimum_samples_ || !last_accepted_vision_us_) {
     return 0;
   }
   const auto age = modular_delta(vision_now_us, *last_accepted_vision_us_);
@@ -85,7 +97,7 @@ std::int64_t ClockSyncEstimator::remaining_validity_us(
 
 std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t vision_time_us) const
 {
-  if (candidates_.empty()) {
+  if (candidates_.size() < minimum_samples_) {
     return std::nullopt;
   }
   const auto rounded_offset = std::llround(offset_us());

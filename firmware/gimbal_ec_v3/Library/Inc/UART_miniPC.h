@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "V3CommandMailbox.h"
+#include "V3EpochReset.h"
 #include "gimbal_v3_wire.h"
 
 #ifndef V3_UART_HOST_TEST
@@ -212,6 +213,10 @@ void uart_miniPC_aim_send_data(void);
 void uart_miniPC_send_frames(void);
 uint32_t uart_miniPC_v3_now_us(void);
 bool uart_miniPC_v3_command_snapshot(v3_command_snapshot_t *out);
+bool uart_miniPC_v3_epoch_mismatch(void);
+bool uart_miniPC_v3_local_rezero(
+  v3_aim_world_t *world, v3_aim_control_t *controller,
+  const v3_sensor_snapshot_t *sensor, v3_reference_input_t *hold_reference);
 void uart_miniPC_v3_process_rx(void);
 uint16_t uart_miniPC_v3_crc_error_count(void);
 uint16_t uart_miniPC_v3_drop_count(void);

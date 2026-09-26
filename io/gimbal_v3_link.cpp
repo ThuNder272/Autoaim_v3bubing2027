@@ -497,6 +497,9 @@ void GimbalV3Link::process_sync_response(const gimbal_v3_frame_t & frame)
   }
 
   const auto t4 = vision_now_us();
+  // Match process_state/pose_at lock order. No pose from an incompatible clock
+  // mapping survives an anomaly or a post-expiry reacquisition.
+  std::lock_guard<std::mutex> state_lock(state_mutex_);
   std::lock_guard<std::mutex> sync_lock(sync_mutex_);
   const auto pending = std::find_if(
     pending_syncs_.begin(), pending_syncs_.end(), [&](const auto & item) {
@@ -508,8 +511,14 @@ void GimbalV3Link::process_sync_response(const gimbal_v3_frame_t & frame)
     return;
   }
   pending_syncs_.erase(pending);
+  const auto generation = clock_sync_.generation();
   clock_sync_.add_exchange(
     response->t1_vision_us, response->t2_ec_receive_us, response->t3_ec_send_us, t4);
+  if (generation != clock_sync_.generation()) {
+    states_.clear();
+    latest_state_.reset();
+    latest_state_sample_.reset();
+  }
   std::lock_guard<std::mutex> lock(counters_mutex_);
   ++counters_.sync_responses;
 }
@@ -517,6 +526,7 @@ void GimbalV3Link::process_sync_response(const gimbal_v3_frame_t & frame)
 std::optional<GimbalV3Pose> GimbalV3Link::pose_at(std::uint32_t query) const
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
+  if (!clock_sync_valid()) return std::nullopt;
   if (!latest_state_ ||
       std::chrono::steady_clock::now() - latest_state_received_ >= kStateFreshness)
   {
@@ -550,6 +560,7 @@ std::optional<GimbalV3Pose> GimbalV3Link::pose_at(std::uint32_t query) const
     pose.pitch_down_rate_rad_s = before.state.pitch_down_rate_rad_s +
       (after.state.pitch_down_rate_rad_s - before.state.pitch_down_rate_rad_s) * alpha;
     pose.received_at = after.received_at;
+    pose.clock_generation = clock_sync_generation();
     return pose;
   }
   return std::nullopt;
@@ -590,6 +601,12 @@ bool GimbalV3Link::clock_sync_valid() const
 {
   std::lock_guard<std::mutex> lock(sync_mutex_);
   return clock_sync_.valid(vision_now_us());
+}
+
+std::uint64_t GimbalV3Link::clock_sync_generation() const
+{
+  std::lock_guard<std::mutex> lock(sync_mutex_);
+  return clock_sync_.generation();
 }
 
 std::int64_t GimbalV3Link::clock_sync_remaining_us() const

@@ -256,7 +256,7 @@ def default_passing_trace(path: Path) -> tuple[Path, dict[str, tuple[float, floa
         t0=77.0,
         duration_s=1.0,
         yaw_rad=0.0,
-        pitch_down_rad=0.0,
+        pitch_down_rad=-3.0 * DEG,
         pose_epoch=8,
     )
     # One stale-command window after re-zero: epoch mismatch, fire forced off.
@@ -265,7 +265,7 @@ def default_passing_trace(path: Path) -> tuple[Path, dict[str, tuple[float, floa
             index=0,
             time_s=78.0 + i * 0.01,
             yaw_rad=0.0,
-            pitch_down_rad=0.0,
+            pitch_down_rad=-3.0 * DEG,
             pose_epoch=8,
             reference_epoch=7,
             status_flags=1 << 8,
@@ -480,7 +480,7 @@ def test_chassis_motion_with_inertially_fixed_gun_is_not_left_motion(
     assert report["pass"] is False
 
 
-def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
+def test_epoch_reset_increments_epoch_preserves_pitch_and_blocks_fire(
     tmp_path: Path,
 ) -> None:
     pre = sample_hold(
@@ -496,7 +496,7 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
         t0=1.0,
         duration_s=1.0,
         yaw_rad=0.0,
-        pitch_down_rad=0.0,
+        pitch_down_rad=-0.1,
         pose_epoch=11,
     )
     stale = [
@@ -504,7 +504,7 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
             index=0,
             time_s=2.0 + i * 0.01,
             yaw_rad=0.0,
-            pitch_down_rad=0.0,
+            pitch_down_rad=-0.1,
             pose_epoch=11,
             reference_epoch=10,
             status_flags=1 << 8,
@@ -520,7 +520,7 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
     )
     assert report["epoch_reset_ok"] is True
 
-    # Epoch jumps by more than one, or angles not zeroed → fail.
+    # Heading not zeroed, or pitch spuriously zeroed → fail.
     bad_post = sample_hold(
         start_index=0,
         t0=1.0,
@@ -537,6 +537,13 @@ def test_epoch_reset_increments_epoch_zeros_angles_and_blocks_fire(
     )
     assert report_bad["epoch_reset_ok"] is False
     assert report_bad["pass"] is False
+
+    zeroed_pitch = concatenate([pre, [dict(s, v3_pitch_actual_rad=0.0) for s in post], stale])
+    # This deliberately violates the gravity-preserving reset even if yaw is zero.
+    assert check_attitude(
+        write_trace(tmp_path / "tilt-erased.csv", zeroed_pitch),
+        segments={"epoch_reset": (0.0, 2.2)}, require_all=False,
+    )["epoch_reset_ok"] is False
 
 
 def test_epoch_reset_requires_a_sent_old_epoch_reference(tmp_path: Path) -> None:

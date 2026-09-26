@@ -55,7 +55,9 @@ void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
   std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   const auto now = std::chrono::steady_clock::now();
+  const auto clock_generation = snapshot.clock_generation.value_or(link_.clock_sync_generation());
   if (snapshot_ && !identity.empty() &&
+      snapshot_->clock_generation == clock_generation &&
       snapshot_->value.target_id == snapshot.target_id &&
       snapshot_->wire_identity == identity)
   {
@@ -64,7 +66,7 @@ void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
     return;
   }
   const auto generation = snapshot_generation_.fetch_add(1) + 1;
-  snapshot_ = StoredSnapshot{snapshot, now, generation, identity};
+  snapshot_ = StoredSnapshot{snapshot, now, generation, identity, clock_generation};
   invalidate_fire_readiness();
 }
 
@@ -109,6 +111,7 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
 {
   std::lock_guard<std::mutex> publish_lock(publish_mutex_);
   const auto started = std::chrono::steady_clock::now();
+  const auto clock_generation = link_.clock_sync_generation();
   std::optional<StoredSnapshot> snapshot;
   {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
@@ -126,7 +129,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     snapshot && started >= snapshot->updated_at &&
     started + kTransactionSafetyMargin <=
     snapshot->updated_at + snapshot_timeout_ &&
-    snapshot->generation == snapshot_generation_.load();
+    snapshot->generation == snapshot_generation_.load() &&
+    snapshot->clock_generation == clock_generation;
   protocol::GimbalReference reference;
   std::uint32_t reference_time_us = vision_now_us();
   int target_id = -1;
@@ -183,8 +187,9 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     snapshot_current ?
     snapshot->updated_at + snapshot_timeout_ - kTransactionSafetyMargin :
     std::chrono::steady_clock::time_point::max();
-  const auto still_valid = [this, generation, valid_until] {
+  const auto still_valid = [this, generation, valid_until, clock_generation] {
       return snapshot_generation_.load() == generation &&
+             link_.clock_sync_generation() == clock_generation &&
              std::chrono::steady_clock::now() <= valid_until;
     };
   if (pre_send_hook_) {

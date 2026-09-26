@@ -1,5 +1,7 @@
 #include "UART_miniPC.h"
 #include "V3GimbalOwnership.h"
+#include "V3AimControl.h"
+#include "V3EpochReset.h"
 
 #include <algorithm>
 #include <array>
@@ -95,6 +97,63 @@ TEST(V3FirmwareScheduler, FeedsOneReferenceAcrossDmaChunks)
   ASSERT_TRUE(v3_command_mailbox_snapshot(&mailbox, &snapshot));
   EXPECT_EQ(snapshot.sequence, 7u);
   EXPECT_EQ(snapshot.received_at_us, 300u);
+}
+
+TEST(V3FirmwareScheduler, LocalResetRejectsOldCommandAndRecoversOnlyWithFreshEpoch)
+{
+  gimbal_v3_parser_t parser{};
+  v3_command_mailbox_t box{};
+  v3_aim_world_t world{};
+  v3_aim_control_t controller{};
+  v3_command_mailbox_init(&box, 1);
+  gimbal_v3_parser_init(&parser);
+  v3_aim_control_init(&controller);
+  const v3_quaternion_t identity{1, 0, 0, 0};
+  ASSERT_TRUE(v3_aim_world_init(&world, identity, identity, 1));
+  ASSERT_TRUE(v3_aim_world_update(&world, identity, {0, 0, 0}, 1000));
+  auto bytes = make_reference(7);
+  ASSERT_EQ(v3_uart_feed_stream(&parser, &box, bytes.data(), bytes.size(),
+    1000, true, nullptr, nullptr).references_published, 1u);
+  v3_command_snapshot_t command{};
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&box, &command));
+  const auto config = v3_aim_control_default_config();
+  const v3_aim_control_limits_t limits{};
+  auto attitude = v3_aim_world_snapshot(&world);
+  auto reference = v3_reference_input_from_mailbox(&command, true);
+  ASSERT_EQ(v3_aim_control_step(&controller, &reference, &attitude, &limits,
+    1000, 0.002F, &config).mode, V3_CONTROL_AUTO_TRACK);
+  const v3_sensor_snapshot_t sensor{identity, {0, 0, 0}, 2000};
+  ASSERT_TRUE(v3_epoch_reset_apply(&world, &controller, &box, &sensor, &reference));
+  attitude = v3_aim_world_snapshot(&world);
+  EXPECT_EQ(attitude.pose_epoch, 2);
+  const auto hold = v3_aim_control_step(&controller, &reference, &attitude,
+    &limits, 2000, 0.002F, &config);
+  EXPECT_EQ(hold.mode, V3_CONTROL_AUTO_HOLD);
+  EXPECT_FALSE(hold.status_flags & (V3_STATUS_TARGET_ACTIVE | V3_STATUS_FIRE_OUTPUT));
+  EXPECT_FLOAT_EQ(hold.yaw_rate_feedforward_rad_s, 0);
+  EXPECT_FALSE(hold.fire_output);
+  EXPECT_FALSE(v3_command_mailbox_snapshot(&box, &command));
+  bytes = make_reference(8);
+  EXPECT_EQ(v3_uart_feed_stream(&parser, &box, bytes.data(), bytes.size(),
+    2100, true, nullptr, nullptr).references_published, 0u);
+  EXPECT_TRUE(v3_command_mailbox_epoch_mismatch(&box));
+  // A fresh new-epoch command must be accepted even after old-epoch rejection.
+  gimbal_v3_reference_t fresh{};
+  fresh.pose_epoch = 2;
+  fresh.flags = V3_REFERENCE_CONTROL_ENABLE | V3_REFERENCE_TARGET_VALID;
+  fresh.yaw_ref_urad = 200000;
+  ASSERT_EQ(gimbal_v3_encode_reference(bytes.data(), bytes.size(), 9, 2200, &fresh), bytes.size());
+  ASSERT_EQ(v3_uart_feed_stream(&parser, &box, bytes.data(), bytes.size(),
+    2200, true, nullptr, nullptr).references_published, 1u);
+  ASSERT_TRUE(v3_command_mailbox_snapshot(&box, &command));
+  EXPECT_FALSE(v3_command_mailbox_epoch_mismatch(&box));
+  reference = v3_reference_input_from_mailbox(&command, true);
+  attitude = v3_aim_world_snapshot(&world);
+  const auto output = v3_aim_control_step(&controller, &reference, &attitude,
+    &limits, 2200, 0.002F, &config);
+  EXPECT_EQ(output.mode, V3_CONTROL_AUTO_TRACK);
+  EXPECT_NEAR(output.yaw_angle_set_rad, 0.2F, 1e-6F);
+  EXPECT_FALSE(output.fire_output);
 }
 
 TEST(V3FirmwareScheduler, RecoversFromNoiseAndPublishesTwoFramesInOneChunk)

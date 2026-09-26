@@ -145,7 +145,7 @@ static bool publish_attitude(
   float cos_roll;
 
   q_aim_world_from_gimbal = quaternion_multiply(
-    quaternion_inverse_unit(world->q_earth_from_gimbal_at_zero),
+    quaternion_inverse_unit(world->q_earth_from_aim_world),
     q_earth_from_gimbal);
   if (!quaternion_normalize(
         q_aim_world_from_gimbal, &q_aim_world_from_gimbal)) {
@@ -213,6 +213,20 @@ v3_quaternion_t v3_aim_world_default_mounting(void)
   return mounting;
 }
 
+static bool set_heading_origin(v3_aim_world_t *world, v3_quaternion_t q)
+{
+  const float x = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+  const float y = 2.0f * (q.x * q.y + q.w * q.z);
+  float half_heading;
+  if (hypotf(x, y) < V3_AIM_WORLD_MIN_COS_PITCH) {
+    return false;
+  }
+  half_heading = 0.5f * atan2f(y, x);
+  world->q_earth_from_aim_world =
+    (v3_quaternion_t){cosf(half_heading), 0.0f, 0.0f, sinf(half_heading)};
+  return true;
+}
+
 bool v3_aim_world_init(
   v3_aim_world_t *world,
   v3_quaternion_t q_earth_from_sensor_at_zero,
@@ -220,6 +234,7 @@ bool v3_aim_world_init(
   uint16_t pose_epoch)
 {
   const v3_aim_world_t empty = {0};
+  v3_quaternion_t q_earth_from_gimbal;
 
   if (world == NULL) {
     return false;
@@ -232,7 +247,8 @@ bool v3_aim_world_init(
       !compose_earth_from_gimbal(
         world,
         q_earth_from_sensor_at_zero,
-        &world->q_earth_from_gimbal_at_zero)) {
+        &q_earth_from_gimbal) ||
+      !set_heading_origin(world, q_earth_from_gimbal)) {
     return false;
   }
 
@@ -279,6 +295,7 @@ bool v3_aim_world_rezero(
 {
   const v3_vector3_t zero_gyro = {0.0f, 0.0f, 0.0f};
   v3_quaternion_t q_earth_from_gimbal;
+  v3_aim_world_t candidate;
 
   if (world == NULL || !world->initialized) {
     return false;
@@ -294,15 +311,20 @@ bool v3_aim_world_rezero(
     return false;
   }
 
-  world->q_earth_from_gimbal_at_zero = q_earth_from_gimbal;
-  world->snapshot.pose_epoch++;
+  candidate = *world;
+  if (!set_heading_origin(&candidate, q_earth_from_gimbal)) {
+    mark_invalid(world, false);
+    return false;
+  }
+  candidate.snapshot.pose_epoch++;
   if (!publish_attitude(
-        world, q_earth_from_gimbal, zero_gyro, sample_time_us)) {
+        &candidate, q_earth_from_gimbal, zero_gyro, sample_time_us)) {
     mark_invalid(world, false);
     return false;
   }
 
-  world->has_sample = true;
+  candidate.has_sample = true;
+  *world = candidate;
   return true;
 }
 

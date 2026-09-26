@@ -43,6 +43,10 @@ void v3_gimbal_status_store(
 bool v3_gimbal_status_snapshot(
    v3_gimbal_status_snapshot_t *snapshot);
 
+/* Local task-context service request only; no UART command is assigned.
+ * Coalesces pending requests. Gimbal consumes it once with a fresh INS sample. */
+bool Gimbal_V3_RequestRezero(void);
+
 #define Q 0.1f
 #define R 0.5f
 

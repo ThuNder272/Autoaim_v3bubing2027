@@ -119,6 +119,10 @@ static void v3_populate_status(
     state->pose_epoch = attitude->pose_epoch;
     state->control_mode = (uint8_t)output->mode;
     state->status_flags = output->status_flags;
+    if (uart_miniPC_v3_epoch_mismatch())
+    {
+        state->status_flags |= V3_STATUS_POSE_EPOCH_MISMATCH;
+    }
     if (uart_miniPC_v3_drop_count() != 0u)
     {
         state->status_flags |= V3_STATUS_SEQUENCE_FAULT;
@@ -149,6 +153,28 @@ static void v3_populate_status(
     published->valid = true;
 }
 
+static volatile bool v3_rezero_requested = false;
+
+bool Gimbal_V3_RequestRezero(void)
+{
+    bool accepted;
+    taskENTER_CRITICAL();
+    accepted = !v3_rezero_requested;
+    v3_rezero_requested = true;
+    taskEXIT_CRITICAL();
+    return accepted;
+}
+
+static bool v3_take_rezero_request(void)
+{
+    bool requested;
+    taskENTER_CRITICAL();
+    requested = v3_rezero_requested;
+    v3_rezero_requested = false;
+    taskEXIT_CRITICAL();
+    return requested;
+}
+
 void Gimbal_Task()
 {
     v3_aim_world_t aim_world = {0};
@@ -161,6 +187,8 @@ void Gimbal_Task()
     uint32_t control_tick = 0u;
     uint16_t published_dt_max_us = 0u;
     bool pitch_motor_enabled = false;
+    bool reset_hold_pending = false;
+    v3_reference_input_t reset_hold_reference = {0};
 
     v3_aim_control_init(&controller);
     PID_init(
@@ -191,7 +219,7 @@ void Gimbal_Task()
         const uint32_t now_us = uart_miniPC_v3_now_us();
         const float dt_s =
             (float)(now_us - previous_control_time_us) * 1.0e-6f;
-        const bool command_available =
+        bool command_available =
             uart_miniPC_v3_command_snapshot(&command);
 
         previous_control_time_us = now_us;
@@ -212,6 +240,27 @@ void Gimbal_Task()
                         sensor.sample_time_us);
                 }
             }
+            else if ((uint32_t)(now_us - sensor.sample_time_us) <= 10000u &&
+                     (uint32_t)(sensor.sample_time_us - aim_world.snapshot.sample_time_us) != 0u &&
+                     (uint32_t)(sensor.sample_time_us - aim_world.snapshot.sample_time_us) < 0x80000000u &&
+                     v3_take_rezero_request())
+            {
+                if (uart_miniPC_v3_local_rezero(
+                        &aim_world, &controller, &sensor, &reset_hold_reference))
+                {
+                    reset_hold_pending = true;
+                    command_available = false;
+                    memset(&command, 0, sizeof(command));
+                }
+                else
+                {
+                    /* A failed local request must still validate this sensor
+                     * sample instead of leaving a previously valid pose cached. */
+                    (void)v3_aim_world_update(
+                        &aim_world, sensor.q_earth_from_sensor,
+                        sensor.gyro_sensor_rad_s, sensor.sample_time_us);
+                }
+            }
             else
             {
                 (void)v3_aim_world_update(
@@ -224,6 +273,21 @@ void Gimbal_Task()
         attitude = v3_aim_world_snapshot(&aim_world);
         reference = v3_reference_input_from_mailbox(
             &command, command_available);
+        if (command_available)
+        {
+            reset_hold_pending = false;
+        }
+        else if (reset_hold_pending)
+        {
+            reference = reset_hold_reference;
+        }
+        if (uart_miniPC_v3_epoch_mismatch())
+        {
+            /* An old-epoch arrival cannot retain fire or tracking permission
+             * from a previously accepted command in the new epoch. */
+            reference.target_valid = false;
+            reference.fire_request = false;
+        }
         owner = v3_gimbal_select_owner(
             data_c2g_gimbal.c2c_info_gimbal_power == 1u,
             data_rc.status_gimbal,

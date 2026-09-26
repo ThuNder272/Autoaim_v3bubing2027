@@ -23,6 +23,7 @@ typedef struct {
   volatile uint8_t active_index;
   volatile bool has_snapshot;
   volatile bool publisher_active;
+  volatile bool epoch_mismatch;
 } v3_command_mailbox_t;
 
 void v3_command_mailbox_init(v3_command_mailbox_t *box, uint16_t pose_epoch);
@@ -43,6 +44,7 @@ bool v3_command_mailbox_publish(
 bool v3_command_mailbox_snapshot(
   const v3_command_mailbox_t *box, v3_command_snapshot_t *out);
 void v3_command_mailbox_set_epoch(v3_command_mailbox_t *box, uint16_t pose_epoch);
+bool v3_command_mailbox_epoch_mismatch(const v3_command_mailbox_t *box);
 
 #ifdef __cplusplus
 }

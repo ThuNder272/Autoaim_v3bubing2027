@@ -22,6 +22,7 @@ void v3_command_mailbox_init(v3_command_mailbox_t *box, uint16_t pose_epoch)
   box->active_index = 0u;
   box->has_snapshot = false;
   box->publisher_active = false;
+  box->epoch_mismatch = false;
 }
 
 bool v3_command_mailbox_publish(
@@ -67,12 +68,16 @@ bool v3_command_mailbox_publish(
   candidate->received_at_us = received_at_us;
 
   V3_MAILBOX_ENTER_CRITICAL();
+  if (candidate->reference.pose_epoch != box->pose_epoch) {
+    box->epoch_mismatch = true;
+  }
   if (candidate->reference.pose_epoch == box->pose_epoch &&
       (!box->has_snapshot ||
        gimbal_v3_sequence_is_newer(candidate->sequence,
                                    box->slots[box->active_index].sequence))) {
     box->active_index = inactive_index;
     box->has_snapshot = true;
+    box->epoch_mismatch = false;
     accepted = true;
   }
   box->publisher_active = false;
@@ -113,6 +118,17 @@ void v3_command_mailbox_set_epoch(v3_command_mailbox_t *box, uint16_t pose_epoch
   if (box->pose_epoch != pose_epoch) {
     box->pose_epoch = pose_epoch;
     box->has_snapshot = false;
+    box->epoch_mismatch = false;
   }
   V3_MAILBOX_EXIT_CRITICAL();
+}
+
+bool v3_command_mailbox_epoch_mismatch(const v3_command_mailbox_t *box)
+{
+  bool mismatch;
+  if (box == NULL) return false;
+  V3_MAILBOX_ENTER_CRITICAL();
+  mismatch = box->epoch_mismatch;
+  V3_MAILBOX_EXIT_CRITICAL();
+  return mismatch;
 }

@@ -20,6 +20,7 @@ public:
   std::optional<std::uint32_t> vision_to_ec(std::uint32_t vision_time_us) const;
   double offset_us() const;
   double round_trip_us() const;
+  std::uint64_t generation() const { return generation_; }
 
 private:
   struct Sample
@@ -30,6 +31,9 @@ private:
 
   std::vector<Sample> candidates_;
   std::optional<std::uint32_t> last_accepted_vision_us_;
+  std::size_t minimum_samples_ = 1;
+  std::uint64_t generation_ = 0;
+  void invalidate();
 
   static double median(std::vector<double> values);
   std::vector<Sample> best_samples() const;

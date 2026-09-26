@@ -17,6 +17,7 @@
 #include <numbers>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "gimbal_v3_wire.h"
@@ -35,6 +36,23 @@ V3RuntimePolicy::V3RuntimePolicy(
 bool V3RuntimePolicy::control_enable(const bool requested) const
 {
   return v3_control_enable_ && requested;
+}
+
+std::optional<io::GimbalV3Pose> V3RuntimePolicy::frame_pose(
+  const io::GimbalV3Link & link, std::uint32_t frame_vision_time_us) const
+{
+  // A receipt-time image needs a future 100 Hz state sample, including its
+  // UART transit time. Inference usually supplies that delay; cap any residual
+  // wait at 30 ms and never extrapolate or reuse an unmatched latest attitude.
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::milliseconds(std::min<std::uint16_t>(30, state_timeout_ms_));
+  do {
+    if (!link.clock_sync_valid()) return std::nullopt;
+    if (const auto pose = link.pose_at(frame_vision_time_us)) return pose;
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  } while (true);
+  return std::nullopt;
 }
 
 std::uint32_t V3RuntimePolicy::reference_vision_time_us(
@@ -243,6 +261,12 @@ int Runtime::run()
       std::chrono::duration_cast<std::chrono::microseconds>(timestamp.time_since_epoch()).count());
     double bullet_speed_m_s = config_.fixed_bullet_speed_m_s;
 
+    const auto detections = detector_.detect(frame);
+    const auto detector_total_ms = detector_.last_total_ms();
+    const auto detector_pre_ms = detector_.last_preprocess_ms();
+    const auto detector_forward_ms = detector_.last_forward_ms();
+    const auto detector_post_ms = detector_.last_postprocess_ms();
+
     if (!v3_mode) {
       feedback = uart_->latest_feedback();
       feedback_fresh = uart_->feedback_fresh();
@@ -264,6 +288,7 @@ int Runtime::run()
       }
       bullet_speed_m_s = uart_->bullet_speed();
     } else {
+      v3_pose = v3_policy_.frame_pose(*gimbal_v3_, frame_vision_time_us);
       v3_state_sample = gimbal_v3_->latest_state_sample();
       if (v3_state_sample) {
         v3_state = v3_state_sample->state;
@@ -274,9 +299,9 @@ int Runtime::run()
             std::chrono::milliseconds(config_.v3_state_timeout_ms);
       }
       v3_clock_sync_valid = gimbal_v3_->clock_sync_valid();
-      v3_pose = gimbal_v3_->pose_at(frame_vision_time_us);
       v3_pose_usable =
-        v3_policy_.pose_usable(v3_pose, v3_state, v3_state_fresh, v3_clock_sync_valid);
+        v3_policy_.pose_usable(v3_pose, v3_state, v3_state_fresh, v3_clock_sync_valid) &&
+        v3_pose->clock_generation == gimbal_v3_->clock_sync_generation();
       if (v3_pose_usable) {
         bridge_.set_gimbal_quaternion(v3_pose->attitude);
         bridge_.set_command_euler_deg(
@@ -291,12 +316,6 @@ int Runtime::run()
         v3_pose_usable ? v3_pose->pose_epoch : 0u, reference_time.value_or(0u), false,
         v3_clock_sync_valid && reference_time.has_value());
     }
-
-    const auto detections = detector_.detect(frame);
-    const auto detector_total_ms = detector_.last_total_ms();
-    const auto detector_pre_ms = detector_.last_preprocess_ms();
-    const auto detector_forward_ms = detector_.last_forward_ms();
-    const auto detector_post_ms = detector_.last_postprocess_ms();
 
     const auto track_start = std::chrono::steady_clock::now();
     static const std::vector<vision::Detection2D> no_detections;
@@ -482,7 +501,8 @@ int Runtime::run()
         v3_publisher_->update(
           {*desired_reference,
             V3RuntimePolicy::reference_vision_time_us(track_result, frame_vision_time_us),
-            track_result.aim_command_armor_id, track_result.absolute_aim_point});
+            track_result.aim_command_armor_id, track_result.absolute_aim_point,
+            v3_pose ? std::optional<std::uint64_t>(v3_pose->clock_generation) : std::nullopt});
         debug_state.has_target = desired_reference->target_valid;
         debug_state.yaw_deg = desired_reference->yaw_rad * 180.0 / std::numbers::pi;
         debug_state.pitch_deg =

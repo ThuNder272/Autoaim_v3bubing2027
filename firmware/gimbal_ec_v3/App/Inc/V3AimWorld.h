@@ -41,7 +41,8 @@ typedef struct {
 
 typedef struct {
   v3_quaternion_t q_sensor_from_gimbal;
-  v3_quaternion_t q_earth_from_gimbal_at_zero;
+  /* Heading only: earth and aim_world share the gravity-aligned vertical. */
+  v3_quaternion_t q_earth_from_aim_world;
   v3_aim_world_snapshot_t snapshot;
   bool initialized;
   bool has_sample;

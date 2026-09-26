@@ -358,7 +358,10 @@ def check_epoch_reset(window: list[dict]) -> bool:
     first_new = window[transitions[0]]
     if abs(first_new["yaw_actual_rad"]) * DEG > EPOCH_ZERO_ANGLE_LIMIT_DEG:
         return False
-    if abs(first_new["pitch_actual_rad"]) * DEG > EPOCH_ZERO_ANGLE_LIMIT_DEG:
+    # A heading reset leaves gravity, physical pitch and roll unchanged. The
+    # barrel must be held still across the reset in this calibration segment.
+    last_old = window[transitions[0] - 1]
+    if abs(first_new["pitch_actual_rad"] - last_old["pitch_actual_rad"]) * DEG > EPOCH_ZERO_ANGLE_LIMIT_DEG:
         return False
     post = window[transitions[0]:]
     if any(s["status_flags"] & FIRE_OUTPUT_FLAG for s in post):

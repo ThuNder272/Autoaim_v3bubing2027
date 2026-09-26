@@ -68,6 +68,9 @@ gtest_discover_tests(test_v3_aim_control TEST_PREFIX "v3_aim_control.")
 
 add_executable(test_v3_scheduler
   test_v3_scheduler.cpp
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3EpochReset.c"
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3AimWorld.c"
+  "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3AimControl.c"
   "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/App/Src/V3GimbalOwnership.c"
   "${REPOSITORY_ROOT}/firmware/gimbal_ec_v3/Library/Src/UART_miniPC.c"
 )

@@ -128,6 +128,47 @@ TEST(BridgePoseLifecycle, SecondFrameWithoutPoseDoesNotSendAim)
   EXPECT_EQ(without_pose.aim_block_reason, "no_gimbal_pose");
 }
 
+TEST(BridgePoseLifecycle, EpochChangeDropsOldWorldTargetAndReacquiresInNewBasis)
+{
+  const auto path = write_temp_yaml(bridge_yaml() + "  tracking_frame: aim_world\n"
+    "  enable_velocity_feedforward: false\n  enable_acceleration_feedforward: false\n" +
+    "serial:\n  protocol: absolute_inertial_v3\n  require_quaternion: true\n  v3_control_enable: false\n");
+  const auto flat = sf2::tracking::config::create_flattened_config(path, "");
+  auto_aim::Solver solver(flat);
+  solver.set_R_gimbal2world(Eigen::Matrix3d::Identity());
+  const auto detections = std::vector{armor_to_detection(
+    make_reprojected_armor(solver, {2.0, 0.0, 0.0}, 0.0))};
+  sf2::tracking::AutoAimBridge bridge(path);
+  const cv::Mat frame(640, 640, CV_8UC3);
+  const auto start = std::chrono::steady_clock::now();
+  sf2::tracking::TrackResult result;
+  for (int i = 0; i < 12; ++i) {
+    bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    bridge.set_absolute_reference_context(7, 100000 + i * 10000, false, true);
+    result = bridge.process_frame(frame, detections, start + i * 10ms, 23.0);
+  }
+  ASSERT_TRUE(result.absolute_reference);
+  // The same barrel is now +90 degrees in the new world basis. No observation
+  // arrived yet: the old EKF and reusable selection must not become epoch 8.
+  const auto rotation = Eigen::AngleAxisd(CV_PI / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  bridge.set_gimbal_rotation(rotation);
+  bridge.set_absolute_reference_context(8, 220000, false, true);
+  result = bridge.process_frame(frame, {}, start + 120ms, 23.0);
+  EXPECT_TRUE(result.targets.empty());
+  EXPECT_FALSE(result.absolute_reference);
+  EXPECT_FALSE(result.preview_available);
+  for (int i = 13; i < 25; ++i) {
+    bridge.set_gimbal_rotation(rotation);
+    bridge.set_absolute_reference_context(8, 100000 + i * 10000, false, true);
+    result = bridge.process_frame(frame, detections, start + i * 10ms, 23.0);
+  }
+  ASSERT_TRUE(result.absolute_reference) << result.aim_block_reason << " " << result.tracker_state;
+  EXPECT_EQ(result.absolute_reference->pose_epoch, 8);
+  EXPECT_NEAR(result.absolute_reference->yaw_rad, CV_PI / 2, 0.05);
+  remove_if_exists(flat);
+  remove_if_exists(path);
+}
+
 namespace
 {
 auto_aim::Armor make_detection_armor(

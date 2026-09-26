@@ -201,6 +201,34 @@ void AutoAimBridge::set_absolute_reference_context(
   std::uint16_t pose_epoch, std::uint32_t reference_time_ec_us, bool fire_request,
   bool time_sync_valid)
 {
+  if (protocol_ == config::SerialProtocol::absolute_inertial_v3 && pose_epoch_ != pose_epoch) {
+    // No cross-epoch transform is available. Recreate all world-frame estimator
+    // and candidate state before observations in the new basis are consumed.
+    tracker_ = std::make_unique<auto_aim::Tracker>(
+      flattened_config_path_, *solver_, auto_aim::TrackingFrame::aim_world);
+    aimer_ = std::make_unique<auto_aim::Aimer>(flattened_config_path_);
+    derivative_filter_.reset();
+    has_prev_gimbal_pose_ = false;
+    prev_gimbal_yaw_deg_ = 0.0;
+    prev_gimbal_R_ = Eigen::Matrix3d::Identity();
+    has_last_aim_ = false;
+    last_aim_armor_id_ = -1;
+    pending_aim_switch_armor_id_ = -1;
+    pending_aim_switch_count_ = 0;
+    last_aim_center_ = {};
+    last_aim_polygon_.clear();
+    last_aim_distance_m_ = last_aim_pitch_drop_rad_ = 0.0;
+    last_aim_yaw_deg_ = last_aim_pitch_deg_ = 0.0;
+    last_aim_timestamp_ = last_command_switch_timestamp_ = {};
+    has_last_preview_ = false;
+    last_preview_armor_id_ = -1;
+    last_preview_center_ = {};
+    last_preview_polygon_.clear();
+    last_preview_distance_m_ = 0.0;
+    last_preview_timestamp_ = {};
+    has_prev_frame_timestamp_ = false;
+    prev_frame_timestamp_ = {};
+  }
   pose_epoch_ = pose_epoch;
   reference_time_ec_us_ = reference_time_ec_us;
   fire_request_ = fire_request;
@@ -257,10 +285,16 @@ TrackResult AutoAimBridge::process_frame(
   result.preview_source = "none";
   result.preview_dt_ms = preview_dt_s_ * 1e3;
 
+  const auto project_target = [&](const Eigen::Vector4d & xyza, const auto_aim::Target & target) {
+    return protocol_ == config::SerialProtocol::absolute_inertial_v3 ?
+      solver_->reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name) :
+      solver_->reproject_armor_from_gimbal(xyza.head(3), xyza[3], target.armor_type, target.name);
+  };
+
   for (const auto & target : result.targets) {
     for (const auto & xyza : target.armor_xyza_list()) {
       result.tracked_polygons.emplace_back(
-        solver_->reproject_armor_from_gimbal(xyza.head(3), xyza[3], target.armor_type, target.name));
+        project_target(xyza, target));
     }
   }
 
@@ -338,7 +372,7 @@ TrackResult AutoAimBridge::process_frame(
         }
         const auto & xyza = preview_xyza_list[armor_id];
         auto polygon =
-          solver_->reproject_armor_from_gimbal(xyza.head(3), xyza[3], target.armor_type, target.name);
+          project_target(xyza, target);
         const auto distance = xyza.head(3).norm();
         if (distance <= 0.0 || distance >= 10.0 || !polygon_is_reasonable(polygon, frame.size())) {
           continue;
@@ -432,8 +466,7 @@ TrackResult AutoAimBridge::process_frame(
         continue;
       }
 
-      auto polygon = solver_->reproject_armor_from_gimbal(
-        candidate.xyza.head(3), candidate.xyza[3], target.armor_type, target.name);
+      auto polygon = project_target(candidate.xyza, target);
       const auto distance = candidate.xyza.head(3).norm();
       if (distance <= 0.0 || distance >= 10.0 || !polygon_is_reasonable(polygon, frame.size())) {
         reject_reason = distance <= 0.0 || distance >= 10.0 ? "distance_gate" : "polygon_gate";

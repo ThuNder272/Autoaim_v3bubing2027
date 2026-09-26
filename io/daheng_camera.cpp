@@ -290,6 +290,8 @@ bool DahengCamera::read(cv::Mat & image, std::chrono::steady_clock::time_point &
     if (!converted || image.empty()) {
       return false;
     }
+    // Host receipt/conversion completion time, NOT the sensor exposure time.
+    // An exposure-clock mapping remains a separate physical calibration gate.
     timestamp = std::chrono::steady_clock::now();
     return true;
   }
