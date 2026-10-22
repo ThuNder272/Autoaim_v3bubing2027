@@ -278,3 +278,4 @@
 - 已知单文件差异：`configs/live_mer139_v3_lite.yaml` 电脑仓库为 `/dev/ttyTHS1` 版（SHA `c1d858…`），NX 上 2026-10-14 深夜改过 `/dev/ttyTHS2`（SHA `b7b8878…`）；NX 回来同步时以 NX 实际接线为准，勿直接覆盖。
 - 新增 `configs/pc_live_mer139_v3_lite.yaml`（port=/dev/ttyUSB0、engine=rm4pt_best.engine、trace 落 build-lite）与 `docs/nx_sync_procedure.md`（NX 恢复后的同步手册）。
 - 电脑运行：`LD_LIBRARY_PATH=$PWD/.local_tensorrt/lib ./build-lite/sf2_main configs/pc_live_mer139_v3_lite.yaml`。前提：C 板固件为 V3-lite 协议；若 `/dev/ttyUSB0` 仍收不到 V3 状态，按 2026-10-14 结论优先查电控发送侧。
+- 修复电脑端相机 fatal：`cmake/FindGalaxySDK.cmake` 需要 `GxIAPI.h` 头文件，系统只装了运行库（`/lib/libgxiapi.so`），头文件在 `/home/ubuntu22/GalaxySDK-2.6.2606.9251/inc`。以 `GXIAPI_ROOT=/home/ubuntu22/GalaxySDK-2.6.2606.9251` 重新配置 build-lite 后 `SF2_HAVE_GALAXY` 生效。`sf2_detector_bench --camera` 验证：相机打开 + TensorRT 推理 30 帧约 90.4 FPS，RPATH 生效无需 LD_LIBRARY_PATH。新增 `run_sf2_pc.sh`（带 SDK 路径重编并启动，缺省 pc_live 配置）。
