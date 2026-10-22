@@ -6,7 +6,7 @@
 
 **Architecture:** A bounded pending-frame queue in the existing visual thread selects the latest image with a usable interpolated pose. UART reader and 100 Hz publisher remain independent. Epoch changes, clock changes, expired observations and diagnostic-only frames cannot continue stale target/fire authorization.
 
-**Tech Stack:** C++20, OpenCV, existing GimbalV3Link and AutoAimBridge, GoogleTest/PTY, Python unittest, CMake, SSH/rsync.
+**Tech Stack:** C++20, OpenCV, existing GimbalV3Link and AutoAimBridge, GoogleTest/PTY, Python pytest (including unittest fixtures), CMake, SSH/rsync.
 
 **Spec:** `docs/superpowers/specs/2026-09-28-v3-nonblocking-pose-pipeline-design.md` (approved by user's “继续” on 2026-09-28).
 
@@ -21,7 +21,7 @@
 - Keep legacy behavior and production control/fire/feedforward, model, engine, camera exposure and UART protocol unchanged.
 - Preserve all pre-existing dirty changes. User explicitly selected this directory; work in place on `feature/absolute-inertial-v3`, not main/master, rather than move their dirty working snapshot into another checkout.
 - Task-owned changes must be reviewed against the dirty baseline, not silently include unrelated pre-existing edits. Do not stage/commit another session's changes; controller will package task diffs if protected Git writes are unavailable.
-- Only synchronize exact reviewed files to `/home/nvidia/Autoaim_workv3` at `nvidia@10.153.75.154`, after backups and current-hash comparison. No remote robot restart, motion, config enabling, firmware flashing or asset/log overwrite.
+- Only directly update exact reviewed files in `/home/nvidia/Autoaim_workv3` at `nvidia@10.153.75.154`, after current-hash comparison. User explicitly revoked extra backups; do not create backup copies/directories. No remote robot restart, motion, config enabling, firmware flashing or asset/log overwrite.
 
 ## Execution choice and ownership
 
@@ -104,6 +104,8 @@ if (context.now < frame.timestamp || context.now - frame.timestamp >= std::chron
 
 **Produces:** Runtime uses selector without sleep; `AutoAimBridge::reset_tracking()` resets the existing world estimation/candidate/derivative lifecycle (factor the existing epoch-change reset body). The runtime owns last matched time, last authoritative epoch and true-epoch/long-outage reset counts for Task 3 to expose.
 
+**Testability ruling:** Runtime constructs real camera/detector dependencies. If needed, extract a small production-used `app/v3_tracking_session.hpp/.cpp` coordinator for selection/revalidation/lifecycle and register it in `app/CMakeLists.txt`. Tests must call this same production path with the real bridge, not reproduce runtime logic in test-only code. Keep publication and legacy execution in Runtime; do not create a second processing architecture.
+
 - [ ] Add RED real-PTY policy test: synchronized link with no future bracket returns null promptly, rather than waiting ~30 ms; sending the later bracket then permits a subsequent query. Replace old blocking-wait expectation with the pending-selector behavior, not a source-text test.
 - [ ] Add RED bridge/runtime behavior proving repeated unavailable pose does not change epoch or reset tracking, confirmed new epoch and genuine zero do, and a 150 ms interruption resets only on recovery. Test actual tracking output/target continuity rather than constructor-count mocks.
 - [ ] Implement one-shot policy and main-loop selection, preserving all legacy code and the pre-existing optional `aim` YAML guard.
@@ -126,9 +128,11 @@ std::optional<io::GimbalV3Pose> V3RuntimePolicy::frame_pose(
 
 ### Task 3: Coherent diagnostics, performance analysis and whole-software verification
 
-**Files:** Modify `app/runtime.cpp`, `app/runtime.hpp`, `app/debug_frame_state.hpp`, `app/frame_trace.hpp`, `app/frame_trace.cpp`, `app/display.cpp`, relevant existing trace/analysis tests; create `tools/analyze_v3_pipeline.py`, `tests/test_analyze_v3_pipeline.py` and a focused C++ trace test if none covers new columns. Register only necessary tests.
+**Files:** Modify `app/runtime.cpp`, `app/runtime.hpp`, `app/debug_frame_state.hpp`, `app/frame_trace.hpp`, `app/frame_trace.cpp`, `app/display.cpp`, `app/profiler.hpp`, `app/profiler.cpp`, relevant existing trace/analysis tests; create `tools/analyze_v3_pipeline.py`, `tests/test_analyze_v3_pipeline.py` and a focused C++ trace test if none covers new columns. Register only necessary tests.
 
 **Consumes:** Task 1 counters and Task 2 selected-bundle identity/lifecycle counters.
+
+**Counter integration:** If Task 2's production coordinator clears pending frames during epoch/generation/sync invalidation, include `app/v3_tracking_session.hpp/.cpp` in this task solely to account for those actual reason-specific drops. Do not silently omit them from combined runtime diagnostics, double-count them, or change tracker behavior for telemetry.
 
 **Produces:** Append columns (never reorder existing columns): `v3_capture_frame_id`, `v3_capture_time_s`, `v3_tracking_source_frame_id`, `v3_tracking_updated`, `v3_source_age_ms`, `v3_tracking_fps`, `camera_read_ms`, `pose_lookup_ms`, `wait_key_ms`, `v3_pending_frames`, `v3_dropped_expired`, `v3_dropped_overflow`, `v3_dropped_generation`, `v3_dropped_epoch`, `v3_dropped_superseded`, `v3_epoch_resets`, `v3_gap_resets`. Legacy/default rows use zero IDs and invalid source age -1.0. Existing `frame_id`/`timestamp_s` identify the image whose detections/PnP/overlays are recorded; the capture columns identify the loop's newest acquisition.
 
@@ -152,18 +156,18 @@ def test_duplicate_tx_rows_do_not_inflate_tracking_rate(self):
 - [ ] Run fresh `cmake --build build-final -j2`, full `ctest --test-dir build-final --output-on-failure -j2`, all Python analyzer/attitude tests and compile syntax for the new script. Record exact commands and results, distinguish existing external warnings from new warnings, check unchanged production gates/assets and dirty-baseline preservation.
 - [ ] Obtain task spec/quality review and then one broad final review over this plan's diff only, including uncommitted files and deferred findings. Fix important findings through the original implementer and scoped re-review, not controller shortcuts.
 
-### Task 4: Backed-up NX synchronization and ARM verification
+### Task 4: Direct NX update and ARM verification (user override: no backups)
 
 **Files:** Create a deployment report under `docs/tuning/2026-09-28-nx-nonblocking-deployment.md`; exact remote manifest derives from reviewed Task 1–3 changed files and preserves overlapping pre-existing edits. Do not transfer local x86 binaries, `.git`, engine/assets, configs or traces.
 
-**Interfaces:** NX target `nvidia@10.153.75.154:/home/nvidia/Autoaim_workv3`; standalone ARM build directory `build-nonblocking-v3`; backup directory created via `mktemp -d` inside remote project, recording its explicit path.
+**Interfaces:** NX target `nvidia@10.153.75.154:/home/nvidia/Autoaim_workv3`; standalone ARM build directory `build-nonblocking-v3`. Direct source update, no backup copies or directories, per user's explicit later instruction.
 
 - [ ] Read-only SSH check of process list, Git diff/status, current source/config hashes and dependency cache. Compare relevant source to saved remote baseline; coordinate rather than overwrite new conflicting edits.
-- [ ] Back up each manifest file and original `build/sf2_main` with `cp --parents`/explicit paths into the unique backup; store hashes and inverse restore instructions. File backups/copies are workflow artifacts, not manual source edits.
+- [ ] Record exact manifest and pre-update hashes only; do not create backup source or binary copies. Explain that uncommitted prior source cannot be guaranteed recoverable.
 - [ ] `rsync -av --relative` only exact reviewed relative source/document paths into the project. No `--delete`, no whole-tree mutation. Verify remote source hashes equal local manifest.
 - [ ] Configure independent ARM CMake build using remote cache's already verified TensorRT/CUDA/SDK paths, not local x86 paths. Build `sf2_main` and necessary tests/PTY simulator without opening hardware ports; verify executable architecture and `ldd` has no missing/V2 dependency.
-- [ ] If robot process is active, leave its running binary/process untouched and hand off new binary. If no process, back up then install verified ARM binary at standard build path; do not start it. Confirm control/fire/feedforward remain unchanged and no asset/trace overwritten.
-- [ ] Write report with backup, manifest, binary/hash, tests, deployment state and safe rollback commands. Report measured software results without claiming real swing-mode detection recovery or a guaranteed FPS value.
+- [ ] If robot process is active, leave its running binary/process untouched and hand off new binary. If no process, directly install verified ARM binary at standard build path; do not start it. Confirm control/fire/feedforward remain unchanged and no asset/trace overwritten.
+- [ ] Write report with manifest, binary/hash, tests, deployment state and explicit no-backup status. Do not promise recovery of uncommitted old files. Report measured software results without claiming real swing-mode detection recovery or a guaranteed FPS value.
 
 ## Preflight task boundaries
 

@@ -161,13 +161,14 @@ else()
   target_include_directories(sf2_common INTERFACE ${EIGEN3_INCLUDE_DIR})
 endif()
 
-add_library(gimbal_v3_wire STATIC shared/gimbal_protocol/gimbal_v3_wire.c)
-set_target_properties(gimbal_v3_wire PROPERTIES
+add_library(gimbal_v3_lite_wire STATIC shared/gimbal_protocol/gimbal_v3_lite_wire.c)
+set_target_properties(gimbal_v3_lite_wire PROPERTIES
   C_STANDARD 11
   C_STANDARD_REQUIRED YES
   C_EXTENSIONS NO
 )
-target_include_directories(gimbal_v3_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/shared/gimbal_protocol)
+target_include_directories(
+  gimbal_v3_lite_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/shared/gimbal_protocol)
 
 add_subdirectory(third_party/serial)
 

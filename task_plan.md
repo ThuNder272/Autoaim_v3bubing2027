@@ -6,7 +6,7 @@ Produce a complete, test-first implementation plan for a new `/home/ubuntu22/Ast
 
 ## Current Phase
 
-Phase 5 in progress — Tasks 1–19 software reviewed, whole-branch software review clean; hardware gates remain pending
+Phase 7 in progress — nonblocking pose matching approved in chat and NX sync requested; written design awaiting review, implementation/deployment not started
 
 ## Phases
 
@@ -49,6 +49,28 @@ Phase 5 in progress — Tasks 1–19 software reviewed, whole-branch software re
 - [ ] Hand off any real-hardware gates with exact commands and evidence requirements
 - **Status:** in progress
 
+### Phase 6: NX Absolute-Angle Deployment Audit
+
+- [x] Audit NX dependencies and deployment; record that EC firmware readiness remains unverified
+- [x] Verify the existing independent V3 tree, ARM binary, and absolute-angle configuration
+- [x] Build a TensorRT engine from V3's own ONNX model on NX; remove any V2 engine reference
+- [x] Make V3 fail closed when TensorRT is unavailable, then rebuild on NX
+- [x] Measure TensorRT inference and detector pipeline FPS against the 5.3 FPS CPU baseline
+- [x] Report exact hardware gates still needed before live angle control
+- **Status:** complete
+
+### Phase 7: Nonblocking V3 Pose Matching and NX Sync (2026-09-28)
+
+- [x] Diagnose the latest NX trace without altering robot state
+- [x] Obtain approval for cached matching instead of blocking pose waits, plus NX sync authority
+- [x] Record the written design and safety/deployment boundaries
+- [x] Obtain review of `docs/superpowers/specs/2026-09-28-v3-nonblocking-pose-pipeline-design.md` (user: continue)
+- [x] Write implementation plan and failing regression tests
+- [ ] Implement and verify while preserving existing dirty changes
+- [ ] Directly update exact NX targets without backups (user override), and compile an ARM binary
+- [ ] Report throughput separately from pending real-robot acceptance
+- **Status:** in progress
+
 ## Key Questions
 
 1. Which v2 components can be copied unchanged, and which hybrid relative-command components must be replaced?
@@ -74,6 +96,7 @@ Phase 5 in progress — Tasks 1–19 software reviewed, whole-branch software re
 | Error | Attempt | Resolution |
 |---|---:|---|
 | Final verification Python one-liner had nested f-string quoting syntax error | 1 | Replace the fragile f-string with simple comma-separated `print` calls and rerun the complete check |
+| Initial Phase 7 documentation patch referenced a findings line in progress.md | 1 | Atomic patch rejected without changes; corrected to actual progress tail |
 
 ## Notes
 

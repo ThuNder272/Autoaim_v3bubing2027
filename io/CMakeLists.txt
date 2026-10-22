@@ -1,8 +1,8 @@
 add_library(sf2_io STATIC
   clock_sync_estimator.cpp
   daheng_camera.cpp
-  gimbal_v3_link.cpp
-  uart_link.cpp
+  gimbal_v3_lite_runtime_link.cpp
+  gimbal_v3_lite_link.cpp
 )
 target_link_libraries(sf2_io PUBLIC sf2_common sf2_protocol sf2_tools serial)
 

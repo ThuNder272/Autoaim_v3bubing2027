@@ -92,7 +92,9 @@ TEST(ClockSyncEstimator, OffsetJumpInvalidatesUntilThreeConsistentNewExchanges)
   sync.add_exchange(200000u, 209500u, 209600u, 201100u);
 
   EXPECT_FALSE(sync.valid(201100u));
-  EXPECT_FALSE(sync.vision_to_ec(300000u));
+  // The lock is gone, but the last accepted offset still converts the reference time.
+  ASSERT_TRUE(sync.vision_to_ec(300000u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(300000u), 303000u);
   sync.add_exchange(300000u, 309500u, 309600u, 301100u);
   EXPECT_FALSE(sync.valid(301100u));
   sync.add_exchange(400000u, 409500u, 409600u, 401100u);
@@ -141,7 +143,8 @@ TEST(ClockSyncEstimator, HighRttRevokesAnExistingLockAndRequiresFreshSamples)
   ASSERT_TRUE(sync.valid(101100u));
   sync.add_exchange(200000u, 213500u, 213600u, 221100u);
   EXPECT_FALSE(sync.valid(221100u));
-  EXPECT_FALSE(sync.vision_to_ec(300000u));
+  ASSERT_TRUE(sync.vision_to_ec(300000u).has_value());
+  EXPECT_EQ(*sync.vision_to_ec(300000u), 303000u);
   for (std::uint32_t i = 0; i < 3; ++i) {
     const auto t = 300000u + i * 100000u;
     sync.add_exchange(t, t + 3500u, t + 3600u, t + 1100u);

@@ -1,7 +1,5 @@
 #include "app/display.hpp"
 
-#include "app/uart_diagnostics.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -135,11 +133,16 @@ void draw_overlay(
           << "ms offset=" << debug_state.pose_query_time_offset_ms << "ms";
       lines.push_back(oss.str());
     }
-    if (cfg.show_tx) {
-      const auto uart_lines = format_uart_osd_lines(debug_state);
-      for (const auto & uart_line : uart_lines) {
-        lines.push_back(uart_line);
-      }
+    {
+      std::ostringstream oss;
+      oss << "v3 rxB=" << debug_state.uart_rx_bytes
+          << " st=" << debug_state.v3_link_state_frames_total
+          << " tel=" << debug_state.v3_link_telemetry_frames_total
+          << " crc=" << debug_state.v3_link_crc_errors_total
+          << " badq=" << debug_state.v3_link_invalid_quaternion_frames_total
+          << " sync=" << (debug_state.v3_clock_sync_valid ? 1 : 0)
+          << " txRef=" << debug_state.uart_tx_ok;
+      lines.push_back(oss.str());
     }
     {
       std::ostringstream oss;

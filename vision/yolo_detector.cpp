@@ -112,6 +112,12 @@ YoloDetector::YoloDetector(
   }
   backend_preference_ = parse_backend_preference(
     yaml["detector"]["backend"] ? yaml["detector"]["backend"].as<std::string>() : "auto");
+  require_tensorrt_ =
+    yaml["serial"] && yaml["serial"]["protocol"] &&
+    yaml["serial"]["protocol"].as<std::string>() == "absolute_inertial_v3_lite_v1";
+  if (require_tensorrt_ && backend_preference_ != BackendPreference::TensorRt) {
+    throw std::runtime_error("V3-lite requires TensorRT backend");
+  }
   enemy_color_ = normalize_enemy_color(
     !enemy_color_override.empty()
       ? enemy_color_override
@@ -134,6 +140,9 @@ YoloDetector::YoloDetector(
   }
 
   if (!try_load_tensorrt()) {
+    if (require_tensorrt_) {
+      throw std::runtime_error("V3 requires TensorRT engine: " + engine_path_);
+    }
     load_fallback_backend();
   }
   std::cout << "[detector] enemy color filter=" << enemy_color_ << std::endl;
@@ -169,6 +178,9 @@ std::vector<Detection2D> YoloDetector::detect(const cv::Mat & raw_img)
       parsed_as_ir = active_backend_ == ActiveBackend::OpenVinoIr;
     }
   } catch (const std::exception & e) {
+    if (require_tensorrt_) {
+      throw;
+    }
     if (active_backend_ == ActiveBackend::TensorRt && !engine_path_.empty()) {
       if (!fallback_logged_) {
         std::cerr << "[detector] TensorRT inference failed, falling back to model_path: " << e.what() << std::endl;
@@ -266,11 +278,11 @@ bool YoloDetector::try_load_tensorrt()
     return false;
   }
   if (engine_path_.empty()) {
-    std::cerr << "[detector] TensorRT backend requested but engine_path is empty, falling back to model_path" << std::endl;
+    std::cerr << "[detector] TensorRT backend requested but engine_path is empty" << std::endl;
     return false;
   }
   if (!std::filesystem::exists(engine_path_)) {
-    std::cerr << "[detector] TensorRT engine not found at " << engine_path_ << ", falling back to model_path" << std::endl;
+    std::cerr << "[detector] TensorRT engine not found at " << engine_path_ << std::endl;
     return false;
   }
   if (!probe_tensorrt_engine(engine_path_)) {
@@ -304,14 +316,14 @@ bool YoloDetector::probe_tensorrt_engine(const std::string & engine_path)
 #ifdef __linux__
   const auto probe_path = locate_tensorrt_probe();
   if (probe_path.empty()) {
-    std::cerr << "[detector] TensorRT probe binary not found, falling back to model_path" << std::endl;
+    std::cerr << "[detector] TensorRT probe binary not found" << std::endl;
     return false;
   }
 
   const auto probe_path_str = probe_path.string();
   const pid_t child = fork();
   if (child < 0) {
-    std::cerr << "[detector] failed to fork TensorRT probe, falling back to model_path" << std::endl;
+    std::cerr << "[detector] failed to fork TensorRT probe" << std::endl;
     return false;
   }
   if (child == 0) {
@@ -321,7 +333,7 @@ bool YoloDetector::probe_tensorrt_engine(const std::string & engine_path)
 
   int status = 0;
   if (waitpid(child, &status, 0) < 0) {
-    std::cerr << "[detector] failed to wait for TensorRT probe, falling back to model_path" << std::endl;
+    std::cerr << "[detector] failed to wait for TensorRT probe" << std::endl;
     return false;
   }
   if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -329,11 +341,11 @@ bool YoloDetector::probe_tensorrt_engine(const std::string & engine_path)
   }
   if (WIFSIGNALED(status)) {
     std::cerr << "[detector] TensorRT probe crashed with signal " << WTERMSIG(status)
-              << ", falling back to model_path" << std::endl;
+              << std::endl;
   } else {
     std::cerr << "[detector] TensorRT probe failed with exit code "
               << (WIFEXITED(status) ? WEXITSTATUS(status) : -1)
-              << ", falling back to model_path" << std::endl;
+              << std::endl;
   }
   return false;
 #else

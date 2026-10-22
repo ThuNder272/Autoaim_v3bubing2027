@@ -9,8 +9,7 @@
 #include <sstream>
 
 #include "app/debug_frame_state.hpp"
-#include "io/gimbal_v3_link.hpp"
-#include "protocol/armor_packet.hpp"
+#include "io/gimbal_v3_lite_runtime_link.hpp"
 #include "tracking/auto_aim_bridge.hpp"
 #include "tasks/auto_aim/armor.hpp"
 #include "vision/detection_types.hpp"
@@ -201,12 +200,6 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.loop_ms << ','
     << std::setprecision(3) << trace.pipeline_latency_ms << ','
     << std::setprecision(6)
-    << trace.packet_has_target << ','
-    << trace.packet_fire << ','
-    << trace.packet_yaw_deg << ','
-    << trace.packet_pitch_deg << ','
-    << trace.packet_armor_x << ','
-    << trace.packet_armor_y << ','
     << trace.assoc_d2 << ','
     << trace.assoc_gate_pass << ','
     << trace.n_updated_armors << ','
@@ -294,7 +287,7 @@ void FrameTraceWriter::write(const FrameTrace & trace)
 }
 
 void FrameTraceWriter::write_completion_marker(
-  const io::GimbalV3LinkCounters & final_counters)
+  const io::GimbalV3LiteRuntimeCounters & final_counters)
 {
   if (!enabled()) {
     return;
@@ -355,8 +348,6 @@ void FrameTraceWriter::write_header()
     << "bullet_speed_mps,"
     << "fps_estimate,detector_total_ms,detector_pre_ms,detector_forward_ms,detector_post_ms,track_ms,"
     << "uart_send_ms,draw_ms,loop_ms,pipeline_latency_ms,"
-    << "packet_has_target,packet_fire,packet_yaw_deg,packet_pitch_deg,"
-    << "packet_armor_x,packet_armor_y,"
     << "assoc_d2,assoc_gate_pass,n_updated_armors,nis,"
     << "yaw_rate_smooth_dps,yaw_stall_pct,yaw_stop_rate,yaw_cmd_on_pct,yaw_exec_mismatch_pct,"
     << "aim_pitch_drop_rad,"
@@ -392,9 +383,8 @@ void FrameTraceWriter::write_header()
 FrameTrace FrameTrace::build(
   const cv::Size & frame_size,
   std::chrono::steady_clock::time_point timestamp,
-  const std::vector<vision::Detection2D> & detections,
-  const protocol::AimPacketCommand & packet_command,
-  const tracking::TrackResult & track_result,
+    const std::vector<vision::Detection2D> & detections,
+    const tracking::TrackResult & track_result,
   const DebugFrameState & debug_state)
 {
   FrameTrace trace;
@@ -492,12 +482,6 @@ FrameTrace FrameTrace::build(
   trace.fire_yaw_error_deg = debug_state.fire_yaw_error_deg;
   trace.fire_pitch_error_deg = debug_state.fire_pitch_error_deg;
   trace.fire_stable_count = debug_state.fire_stable_count;
-  trace.packet_has_target = packet_command.has_target;
-  trace.packet_fire = packet_command.fire;
-  trace.packet_yaw_deg = packet_command.yaw_deg;
-  trace.packet_pitch_deg = packet_command.pitch_deg;
-  trace.packet_armor_x = packet_command.armor_x;
-  trace.packet_armor_y = packet_command.armor_y;
   trace.assoc_d2 = track_result.assoc_d2;
   trace.assoc_gate_pass = track_result.assoc_gate_pass;
   trace.n_updated_armors = track_result.n_updated_armors;

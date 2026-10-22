@@ -45,11 +45,6 @@ struct AimTrajectory
 std::pair<double, double> assemble_absolute_aim_deg(
   double look_yaw_rad, double look_pitch_rad, double gimbal_yaw_deg, double gimbal_pitch_deg);
 
-// Wire contract matches AutoAim_work: TX is a relative look, not encoder pose.
-// yaw left-positive, pitch down-positive.
-std::pair<double, double> look_to_relative_command_deg(
-  double look_yaw_rad, double look_pitch_rad);
-
 // Outside confirmed spin mode, the currently observed armor is the only
 // trustworthy phase anchor.  Keep it first even when a stale lock_id points
 // at another virtual plate.

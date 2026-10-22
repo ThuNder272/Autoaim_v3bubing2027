@@ -13,6 +13,10 @@ namespace io
 class ClockSyncEstimator
 {
 public:
+  explicit ClockSyncEstimator(std::size_t minimum_samples = 1)
+  : minimum_samples_(minimum_samples)
+  {
+  }
   void add_exchange(std::uint32_t t1, std::uint32_t t2, std::uint32_t t3, std::uint32_t t4);
   bool valid(std::uint32_t vision_now_us) const;
   bool valid_for(std::uint32_t vision_now_us, std::int64_t minimum_remaining_us) const;
@@ -30,6 +34,7 @@ private:
   };
 
   std::vector<Sample> candidates_;
+  std::optional<double> held_offset_us_;
   std::optional<std::uint32_t> last_accepted_vision_us_;
   std::size_t minimum_samples_ = 1;
   std::uint64_t generation_ = 0;

@@ -54,11 +54,8 @@ bool require_bool(
 
 SerialProtocol parse_serial_protocol(const std::string & protocol)
 {
-  if (protocol == "legacy_relative_v1") {
-    return SerialProtocol::legacy_relative_v1;
-  }
-  if (protocol == "absolute_inertial_v3") {
-    return SerialProtocol::absolute_inertial_v3;
+  if (protocol == "absolute_inertial_v3_lite_v1") {
+    return SerialProtocol::absolute_inertial_v3_lite_v1;
   }
   throw std::runtime_error("unknown serial.protocol: " + protocol);
 }
@@ -82,33 +79,22 @@ MigrationConfig load_migration_config(const YAML::Node & root)
   MigrationConfig config{
     parse_serial_protocol(require_string(serial, "serial", "protocol")),
     parse_tracking_frame(require_string(auto_aim, "auto_aim", "tracking_frame")),
-    require_bool(serial, "serial", "require_quaternion"),
-    require_bool(serial, "serial", "v3_control_enable"),
+    true,
+    require_bool(serial, "serial", "control_enable"),
     require_bool(auto_aim, "auto_aim", "enable_velocity_feedforward"),
     require_bool(auto_aim, "auto_aim", "enable_acceleration_feedforward"),
   };
 
-  if (config.serial_protocol == SerialProtocol::absolute_inertial_v3 &&
-      config.tracking_frame != TrackingFrame::aim_world) {
+  if (config.tracking_frame != TrackingFrame::aim_world) {
     throw std::runtime_error(
-            "absolute_inertial_v3 requires auto_aim.tracking_frame=aim_world");
+            "absolute_inertial_v3_lite_v1 requires auto_aim.tracking_frame=aim_world");
   }
-  if (config.serial_protocol == SerialProtocol::absolute_inertial_v3 &&
-      !config.require_quaternion) {
-    throw std::runtime_error("absolute_inertial_v3 requires serial.require_quaternion=true");
+  if (root["fire"] && root["fire"]["enabled"] && root["fire"]["enabled"].as<bool>()) {
+    throw std::runtime_error("absolute_inertial_v3_lite_v1 requires fire.enabled=false");
   }
-  if (config.serial_protocol == SerialProtocol::legacy_relative_v1 &&
-      config.tracking_frame != TrackingFrame::gimbal) {
-    throw std::runtime_error("legacy_relative_v1 requires auto_aim.tracking_frame=gimbal");
-  }
-  if (config.serial_protocol == SerialProtocol::legacy_relative_v1 &&
-      (config.v3_control_enable || config.enable_velocity_feedforward ||
-       config.enable_acceleration_feedforward)) {
-    throw std::runtime_error("legacy_relative_v1 requires all v3 control stages disabled");
-  }
-  if (config.enable_acceleration_feedforward && !config.enable_velocity_feedforward) {
+  if (config.enable_velocity_feedforward || config.enable_acceleration_feedforward) {
     throw std::runtime_error(
-            "enable_acceleration_feedforward requires auto_aim.enable_velocity_feedforward=true");
+            "absolute_inertial_v3_lite_v1 does not support velocity or acceleration feedforward");
   }
   return config;
 }

@@ -65,6 +65,9 @@ void ClockSyncEstimator::add_exchange(
 
 void ClockSyncEstimator::invalidate()
 {
+  if (!candidates_.empty()) {
+    held_offset_us_ = offset_us();
+  }
   candidates_.clear();
   last_accepted_vision_us_.reset();
   minimum_samples_ = 3;
@@ -97,10 +100,16 @@ std::int64_t ClockSyncEstimator::remaining_validity_us(
 
 std::optional<std::uint32_t> ClockSyncEstimator::vision_to_ec(std::uint32_t vision_time_us) const
 {
-  if (candidates_.size() < minimum_samples_) {
+  std::optional<double> offset;
+  if (candidates_.size() >= minimum_samples_) {
+    offset = offset_us();
+  } else if (held_offset_us_) {
+    offset = *held_offset_us_;
+  }
+  if (!offset) {
     return std::nullopt;
   }
-  const auto rounded_offset = std::llround(offset_us());
+  const auto rounded_offset = std::llround(*offset);
   return static_cast<std::uint32_t>(
     static_cast<std::uint64_t>(vision_time_us) + static_cast<std::uint64_t>(rounded_offset));
 }

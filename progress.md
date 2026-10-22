@@ -144,3 +144,127 @@
   - Task 19 software passed independent review after fix `25194a6`: the tracking analyzer now audits every sent command, rejects IMU/attitude-invalid tracking intervals and EC drops, and computes metrics from separately clock-aligned command and feedback timelines. Fresh focused verification: 92/92 tracking/step tests. The real fixed/horizontal traces and physical acceptance remain pending.
   - Whole-branch review found five cross-task issues and a single final fix wave at `72f2256` addressed them: delayed camera/state bracketing, world-EKF reset on epoch changes, fail-closed clock-sync recovery, gravity-aligned heading-only re-zero, and coordinated firmware world/mailbox epoch reset. Scoped re-review found all five addressed with no new major finding.
   - Fresh final software verification: visual CTest 30/30, firmware host CTest 67/67, attitude/tracking Python 104/104, ARM V3 build exit 0. The implementer's six-suite Python run recorded 225/225. Live control, fire, and derivative feedforward stay disabled. Real UART soak, IMU calibration, angle-loop tuning and moving-target/fault-injection acceptance remain pending.
+
+### Phase 6: NX Absolute-Angle Deployment Audit (2026-09-27)
+
+- User requested continuation after finding that the previous NX launch command selected legacy relative yaw.
+- Verified the currently reachable NX is `10.153.167.151`. Its `/home/nvidia/AutoAim_work_v2` has no V3 live config, uses relative yaw, and was not running `sf2_main` at inspection time.
+- Next: inspect NX build dependencies and stage a separate V3 source tree while preserving both dirty worktrees and keeping control/fire disabled.
+- Found that the separate V3 tree was already deployed and built on NX. Verified ARM ELF, matching key source hashes, config gates, and successful TensorRT engine probe. Added a symlink to the existing NX-local engine without modifying the v2 file.
+- Audited the existing 8.09 s NX V3 trace: 830 V3 references sent, zero V3 state/telemetry received, all control/fire flags zero, no target-valid reference, no clean-shutdown marker. The analyzer rejects it. EC firmware readiness remains unverified.
+- User clarified that another agent was generating a V3-only TensorRT engine and that V3 must have no V2 runtime/model dependency. The other agent is now stopped; its long-running `trtexec` builder remains active.
+- Measured the old trace: ~5.3 FPS with ~178 ms median detector forward time. Added a V3 no-CPU-fallback regression test; observed it fail on the old behavior and pass after a V3-only TensorRT requirement in `YoloDetector`.
+- Added a detector-only benchmark executable that uses the real V3 detector without opening the camera or serial link. Synchronized the V3 detector changes and benchmark to NX; ARM `sf2_main` and `sf2_detector_bench` both built successfully. The benchmark currently fails explicitly on the missing V3-local engine, confirming CPU fallback is prevented.
+- Stopped the 25-minute level-3 TensorRT build and rebuilt V3-local FP16 engine at optimization level 0 in 82.22 s. Probe passed; promoted the checked `.build` output to `assets/rm4pt_best_nx_local.engine` as a regular file.
+- Benchmarks on NX: synthetic detector 73.759 FPS / 10.2402 ms forward; MER-139 camera plus detector 70.1529 FPS over 100 frames / 10.2867 ms forward. Old fallback trace was 5.31 FPS / 178.36 ms forward. Confirmed engine and linked runtime have no V2 path.
+- Ran 300 frames of the real V3 main loop with MER-139 and an isolated PTY EC simulator, never opening the physical serial port. Main exited 0, trace was complete, 475 V3 simulator state frames arrived, and effective post-startup FPS was 68.54. Profiler loop time stabilized near 14.59 ms/frame.
+
+## Session: 2026-09-28 — Low FPS and Nonblocking Pose Design
+
+- Audited ended NX trace at the new user-provided SSH address `10.153.75.154` without changing code, settings or robot processes.
+- Confirmed ~22 FPS despite ~15 ms detector time, frequent missing-pose blocks, synthetic-epoch tracker resets, and disabled control. State gaps/epoch changes are observed; actual EC source unavailable.
+- User approved nonblocking cached matching and requested synchronization to NX. Existing dirty TensorRT/benchmark/runtime/config-loader changes remain preserved.
+- Using Superpowers brainstorming for the architectural change and planning-with-files for persistent state. Wrote `docs/superpowers/specs/2026-09-28-v3-nonblocking-pose-pipeline-design.md`; awaiting written design review before implementation planning/code.
+- Initial atomic documentation patch failed on wrong progress context; confirmed no files changed, corrected context and retried.
+- No implementation tests run, no runtime changes made, no NX files synchronized or programs started in this design step.
+- Design self-review found no placeholder, safety contradiction or unbounded queue; repository diff check emitted no whitespace errors. The new-file no-index check returned 1 for its expected file difference and emitted no whitespace diagnostics.
+- Committed only the new design document as `b1acc11`; existing code and planning-file changes were not staged into that commit. Written design confirmation is the current Superpowers gate.
+- User confirmed the written design with “继续”. Wrote the four-task implementation/deployment plan and selected the earlier approved subagent-driven workflow. Work stays in the explicitly requested dirty V3 directory on its feature branch, preserving previous changes.
+- Rebuilt dirty baseline, then CTest passed 31/31; pre-existing local Galaxy SDK warning unchanged. Task 1 selector implementation dispatched with TDD and no unrelated staging.
+- NX read-only synchronization preflight found the same dirty runtime/detector files and no active robot program; saved source/config/binary hashes before any remote mutation. Dependency cache uses ARM TensorRT/CUDA, remote tests currently off.
+- System Python baseline analyzer/attitude tests passed 217/217. The initial Conda/unittest attempt had missing-pytest imports; corrected the runner without changing dependencies or production code.
+- Clarified short-outage HOLD to the user: preserve tracker memory, use fresh valid EC state for angle-only hold without target/fire; expired feedback revokes the visual snapshot. No change to the approved design.
+- Task 1 bounded selector completed focused TDD: 24/24 real GoogleTests passed, including extreme full-clock ages. Independent task-scoped spec/quality review dispatched; Task 2 has not started.
+- Task 1 independent gate approved both spec and quality, with no findings. Task 2 fresh implementer now integrating the production runtime/lifecycle path; optional small production coordinator is explicitly allowed for real bridge behavioral tests.
+- User explicitly requested direct NX modification with no extra backup copies. Updated deployment spec/plan accordingly; exact-file/hash checks, independent ARM compilation and no robot activation still apply. NX has not yet been modified.
+- Task 2 scoped verification passed 10/10 CTest executables and compiled sf2_main. Independent runtime/lifecycle review dispatched. Task 3 must include actual queued-frame drops on lifecycle invalidations, which selector clear alone does not count.
+
+## Session: 2026-10-10 — V3-lite v1 Vision Cutover
+
+- Replaced the visual wire path with fixed-size V3-lite v1 frames: 18-byte command, 24-byte pose, 10-byte sync request, and 18-byte sync response.
+- Added CRC-16/CCITT-FALSE codec, stream parser, typed conversion, three-sample time synchronization, quaternion pose history/interpolation, epoch reset, ACK+1 command recovery, 100 Hz command limiting, and 50 ms pose freshness gating.
+- Kept tracking in `aim_world`; velocity, acceleration, and telemetry are no longer serialized.
+- Changed the only accepted runtime protocol to `absolute_inertial_v3_lite_v1`; old `absolute_inertial_v3` is rejected.
+- Added `configs/live_mer139_v3_lite.yaml`; all active V3 configs now use `serial.control_enable` and keep `fire.enabled: false`.
+- Removed the old visual V3 codec, serial implementation, simulator, and wire/end-to-end tests from the visual build. The old shared files remain only because the untouched firmware snapshot still references them; no visual CMake target links them.
+- Renamed the runtime link to `GimbalV3LiteRuntimeLink`, which owns only `GimbalV3LiteLink`; the runtime can no longer emit the old 48/60/24/32-byte frames.
+- User explicitly canceled NX synchronization. No remote files were changed and no robot process was started.
+- Local full build passed after supplying the system-library `rpath-link` needed by this x86 host's pre-existing Conda/system libcurl split.
+- Local CTest passed 25/25, including wire golden vectors, parser recovery, PTY link, clock sync, AimWorld/gimbal EKFs, pose lifecycle, runtime pipeline, config rejection, detector backend, and ballistics.
+
+## Session: 2026-10-13 — V3-lite Firmware-Contract Hardening
+
+- Locked the firmware COMMAND and SYNC_REQUEST golden bytes into tests and matched the EC command rejection rules, including reserved flags, nonzero epoch, yaw/pitch bounds, FIRE dependencies, and TARGET/reference-time coupling.
+- Corrected the protocol boundary between internal down-positive pitch and firmware up-positive pitch in both directions; corrected quaternion-derived pitch and added adjacent-POSE yaw/pitch rate estimation with yaw wrap handling.
+- Normalized rounded yaw into the wire domain `[-18000, 18000)`, including values immediately below positive 180 degrees.
+- Split duplicate and reordered 32-bit POSE timestamps into separate counters.
+- Hardened stream recovery to drop only the failed two-byte header, recover nested frames, and preserve bytes buffered after a recovered short frame.
+- Isolated pose history by clock-sync generation and cleared stale state on generation changes; command transmission now rechecks state freshness, epoch, sync validity, and generation before and during the write.
+- Wired `runtime.invert_yaw` to outgoing V3-lite commands only. Incoming pose and protocol definitions remain unchanged.
+- Rejected all velocity/acceleration feedforward configuration for the only V3-lite transport; fire remains disabled.
+- Added PTY coverage for pitch sign, angular rates, duplicate/reordered timestamps, yaw inversion, sync-generation invalidation, unavailable status, and freshness expiry.
+- Independent review found no remaining Critical issue. The retained 16-bit state token can repeat only as a conservative fire-stability diagnostic edge; the V3-lite duplicate/reorder path itself uses the full 32-bit EC timestamp, and live fire remains out of scope and disabled.
+- Fresh full build passed; CTest passed 25/25; `git diff --check` passed.
+- `clang-format` is not installed on this host. IDE lint diagnostics could not resolve the CMake include paths/C++20 mode, while the authoritative full CMake build completed successfully.
+- No NX synchronization, deployment, real-device startup, or firing action was performed.
+
+## Session: 2026-10-13 — V3-lite SCAN Mode and Shared Protocol Document
+
+- Added `GIMBAL_V3_LITE_MODE_SCAN = 4` to the active V3-lite contract and accepted it in POSE encoding/decoding without normalizing it to HOLD, FAULT, or MANUAL_IDLE.
+- Kept values `5` and above illegal; tests now cover rejection on both POSE encode and valid-CRC POSE decode paths.
+- Kept firing fail-closed outside TRACK. Added coverage for SCAN through both `V3RuntimePolicy` and the production `FireController::v3_fire_safe()` gate.
+- Added the shared visual/EC protocol document at `docs/视觉电控_V3-lite通讯协议_v1.md`, including byte layouts, CRC, flags, pitch convention, time synchronization, parallel startup handshake, 50/150/500 ms state-machine timing, SCAN semantics, and bench acceptance steps.
+- Independent read-only review found no blocking issue. Its handshake-order, 50 ms boundary, invalid-decode coverage, and production fire-gate coverage findings were corrected.
+- Fresh full build passed; CTest passed 25/25; `git diff --check` passed; edited source/test files have no IDE lint errors.
+- The retained firmware snapshot/full V3 path was not restored or modified. No NX synchronization, EC modification, deployment, real-device startup, or firing action was performed.
+- Clarified the shared protocol pitch contract as up-positive/down-negative. The existing encoder already negates internal `pitch_down_rad` before writing `aim_pitch_cdeg`, so the wire sign was not inverted again.
+- Searched `10.153.114.44` and found no pre-existing file with this name. Copied the updated document to `/home/nvidia/Autoaim_workv3/docs/视觉电控_V3-lite通讯协议_v1.md`; local and remote SHA-256 both are `7018e1eb083e7d35cda3b473f457d3ee30981d6ac8b4519acc53ba9f8586cd0d`.
+- Diagnosed the reversed live pitch response: NX was still running the 2026-10-10 binary and its old codec serialized internal down-positive pitch without negation. The trace showed an above-target command near `-0.108 rad`, which the new up-positive EC contract correctly interpreted as a downward command.
+- The latest trace contained 19,493 valid V3-lite state rows with `status_flags` in `{3, 7, 15, 19}`; all include `ZERO_READY` bit 1. `ZERO_READY` is EC-to-vision POSE status, not a visual-to-EC COMMAND field.
+- Synchronized the current local source, configuration, tests, and documentation to `nvidia@10.153.114.44:/home/nvidia/Autoaim_workv3`, while preserving the NX ARM build directory, TensorRT models, and camera assets.
+- Rebuilt `build/sf2_main` successfully on NX. The result is an ARM aarch64 executable dated 2026-10-13 21:05:21; `ldd` reported no missing dependency.
+- Verified matching local/NX hashes for the V3-lite codec, link/runtime link, wire codec, live configuration, and shared protocol document. Confirmed `SCAN=4`, command pitch negation, and quaternion pitch negation in the synchronized NX sources.
+- No `sf2_main` process was running during synchronization, and the rebuilt program was not started.
+- Investigated the first post-sync live run with no prediction box and zero yaw/pitch. Its 568 unique frames included 84 detector hits, but every frame was blocked by `v3_pose_pending`; UART RX and clock sync were healthy while accepted POSE count stayed zero.
+- A read-only two-second serial capture decoded 200/200 valid `0x81` POSE frames with zero CRC failures, `status_flags=0x03`, `ZERO_READY=1`, `pose_epoch=1`, and a valid near-unit Q14 quaternion. This disproved an EC wire-format or ZERO_READY failure.
+- An isolated link diagnostic then reproduced 300/300 POSE frames being rejected. The cause was a stale NX `sf2_protocol` object: rsync preserved an older header timestamp, so the incremental build mixed old and new `GimbalPoseState` ABIs.
+- Performed an NX `--clean-first` rebuild. Fresh diagnostics now decode the captured POSE correctly (`valid=1`, norm `0.999973`) and accept live feedback (`pose=129`, `invalid_pose=0`, CRC/type errors zero, clock sync valid).
+- Rebuilt NX `build/sf2_main` is ARM aarch64 with build time 2026-10-13 21:16:53. It was not started automatically.
+- The clean rebuild removed the separately built `build/sf2_trt_probe`, causing the next launch to fail closed even though the configured NX-local engine path and engine file were unchanged.
+- Rebuilt `sf2_trt_probe` and validated `assets/rm4pt_best_nx_local.engine`: SHA-256 `ad80df0549817270a11026aba8cdaa6df7ed6c08c38a8603dcdd26abf8dfe9c6`, one CUDA device, input `[1,3,640,640]`, output `[1,25200,49]`, probe result `ok`.
+- User confirmed that the current outgoing yaw command direction must be reversed while leaving POSE yaw unchanged. Changed only `configs/live_mer139_v3_lite.yaml` from `runtime.invert_yaw: true` to `false`.
+- `test_v3_config` passed 1/1. Synchronized the config to NX; local and remote SHA-256 both are `c1d858804fbaa32870be62f46fd702f7259a84d4a302e40ceec211e13b98714a`. No rebuild is required and no program was started.
+
+## Session: 2026-10-13 — Aim Grace Window for Brief Pose Loss
+
+- User approved the previously pending 40 ms grace plan; implemented it test-first. The goal is to stop the 16°→14° reference yank caused by revoking the aim snapshot the moment frame-pose matching hiccups.
+- `V3CommandPublisher::hold_last_aim()` marks the stored snapshot as held and resets fire readiness without dropping it, so the last valid aim keeps publishing with `TARGET_VALID=1`.
+- The grace window is anchored to the last valid aim's age, not to the hold request, so repeated holds cannot extend it. The first publish more than `aim_grace_timeout` past the last update lazily drops the snapshot (generation bump + fire invalidation) and falls back to the existing fail-safe: current-attitude fill with `TARGET_VALID=0`.
+- FIRE is forced low throughout the grace window on both the outgoing `fire_request` and the `fire_request_next_` latch, so a held aim can never carry FIRE=1.
+- Runtime wiring: frame pose missing while the pose stream is still fresh and valid calls `hold_last_aim()`; a dead/stale pose stream still calls `clear()`. The debug status `NO_POSE_HOLD` became `POSE_GRACE` (state healthy, frame pose missing); genuine no-target still reports `HOLD`; epoch and clock-generation changes still hard-clear immediately.
+- New config `serial.aim_grace_timeout_ms` (default 40). `configs/live_mer139_v3_lite.yaml` is untouched, so its published SHA-256 stays valid and the code default applies on the robot.
+- Fixed a latent identity bug exposed by the new tests: `wire_identity()` never set `pose_epoch`, and the wire codec rejects epoch 0, so identities were always empty. Every `update()` therefore reset fire readiness — the fast refresh path was dead code and live FIRE could only pulse in the gap between frame updates. Identities now carry a placeholder epoch plus the real epoch byte and stay distinct across epoch changes.
+- Added PTY-driven `tests/test_v3_command_publisher.cpp` (5 cases: hold-then-expire-to-attitude-fill, FIRE forced off while on target, identical-aim refresh keeps fire armed, update-after-hold resumes tracking, hard clear not deferred). Mutation checks confirmed the suite fails with a no-op `hold_last_aim()` and with the epoch-free identity.
+- Local fresh build passed; CTest passed 26/26 (was 25/25).
+- Synchronized the six changed source/test files to NX and rebuilt only `build/sf2_main` incrementally (no `--clean-first`; `sf2_trt_probe` untouched and still present). New ARM aarch64 binary dated 2026-10-13 22:49:48, BuildID `e89288090c75f4f3cff70d75c1e50ebb3ab0b7b2`. Local/NX source hashes match. No `sf2_main` process was running and the rebuilt program was not started.
+
+## Session: 2026-10-14 — Predicted Aim During Tracker Temp-Lost (Pitch Square-Wave Fix)
+
+- Analyzed the first live trace with the pose grace window (248 s, 2026-10-14 20:59). `POSE_GRACE` appeared (433 rows) and the old 16°→14° pose yank is gone; remaining pitch problems are target-side.
+- Trace findings: `target_valid` flipped 1→0 804 times (~3.2/s); each 1→0→1 round trip swung the pitch command by >3° 83 times (median 7.6°, adjacent-row steps up to 32.9°); engage-to-TRACK pitch error exceeded 5° on 16 of 330 engages with post-engage pitch rates up to 301 dps. The harmful gaps had median duration 80 ms — inside the tracker's temp_lost budget (8 frames). Root cause: during temp_lost the tracker keeps predicting, but the aim path dropped the whole aim on `no_observation`/`detection_delta_gate`, so the runtime fell back to the attitude fill and the command square-waved between the aim angle and the current attitude. The -10° commands themselves were correct (target genuinely ~10° above the gimbal axis: `aim_center_y`≈126 vs image center 320); pitch actual is hard-limited to [-12°, +11°]. EC telemetry frames never arrived (`v3_telemetry_valid` all zero), so EC-side loop health is unobservable from the vision trace.
+- User approved the fix plan: keep emitting the predicted aim during temp_lost (RPS26/Tongji TEMP_LOST behavior), never fire on it.
+- `tracking/auto_aim_bridge.cpp`: the `no_observation` rejection was replaced — when no fresh observation exists but the tracker is still locked, the EKF-predicted aim is emitted with `aim_source="predicted"` (observed aims stay `"current"`), and the bridge forces the reference fire bit low for predicted aims. Tracker going fully `lost` still drops the aim via the existing locked gate; the temp_lost budget (default 8 frames) bounds the hold. `no_observation` disappears as a block reason; single-frame selection-gate flickers (`detection_delta_gate` etc.) are unchanged this round.
+- Fire safety plumbing: the publisher recomputes the wire FIRE bit from its own controller gates, so the bridge bit alone cannot guarantee no-fire. Added `V3CommandSnapshot::fire_inhibited`: the publisher now suppresses both the outgoing fire bit and the `fire_request_next_` latch while the current snapshot is fire-inhibited; the runtime sets it from `track_result.aim_source == "predicted"`.
+- Tests (test-first, both watched failing): `test_bridge_pose_lifecycle.cpp` gained `TempLostKeepsPredictedAimWithoutFireUntilBudgetExpires` (acquire → 4 blind frames each keep a predicted fire-free reference → budget expiry drops the aim → reacquisition returns to `current` with fire through; requires derivative-rate yaml keys so the trajectory path can carry fire at all). `test_v3_command_publisher.cpp` gained `FireInhibitedSnapshotSuppressesFireBit`. Mutation checks: letting predicted aims carry fire fails the bridge test; removing the publisher `fire_inhibited` gates fails the PTY test. Real implementations restored afterwards.
+- Local full build passed; CTest passed 26/26.
+- Synchronized the five changed files to NX (current address `10.153.243.190`; the handoff's `10.153.114.44` no longer routes — the NX changed IP) and rebuilt only `build/sf2_main` incrementally. New ARM aarch64 binary dated 2026-10-14 21:33:27, BuildID `e017c61ee3e71320508dfa2a364012d9398b764f`; `sf2_trt_probe` untouched; local/NX source hashes match; the program was not started.
+- Field verification for the next run: watch `aim_source` (expect a `predicted` cluster where the square waves used to be), `target_valid` flip count (was 804), pitch reference steps >4° (was 231), and engage-time pitch error (16 engages >5°).
+
+## Session: 2026-10-14 深夜 — 串口链路排障与换口
+
+- After the temp-lost fix build, three live attempts (21:45, ~21:57–23:01, ~23:26) all received zero serial bytes; `status=NO_POSE` throughout, detection and pipeline otherwise healthy.
+- Ruled out software: raw byte reads and hand-crafted SYNC_REQUEST probes (correct frame format from the wire codec) bypassing the program saw zero bytes in both directions. No flow control, port opens cleanly, baud 115200 confirmed via stty.
+- Ruled out permissions (chmod verified) and NX port hardware duplication: passive + active probes on both `/dev/ttyTHS1` and `/dev/ttyTHS2` return zero bytes, so two independent UARTs are equally silent — the fault is on the shared path (EC not transmitting, or cable/connector toward the EC). TIOCOUTQ is unimplemented on this tegra driver, so TX-drain could not be verified in software; a physical loopback test remains available if needed.
+- The NX rebooted twice during the window (21:10 and 22:57), which reset tty permissions and changed nothing about the silence.
+- Wiring was moved to `/dev/ttyTHS2` per user; changed `serial.port` in `configs/live_mer139_v3_lite.yaml` from `/dev/ttyTHS1` to `/dev/ttyTHS2` (local + NX synced; new SHA-256 `b7b88789e8f09f2c9850506ae13a6f7295b07178aed2a70ece0898965e78a731`, replacing `c1d85880…`). Config-only change, no rebuild. `ttyTHS2` is `root:dialout` and the nvidia user is in dialout, so the start sequence's chmod line is no longer needed.
+- Note: one failed run (21:45) predated a chmod redo, but chmod alone did not restore traffic — the physical-layer conclusion stands. Next action is on the robot side: confirm the EC is powered and its firmware runs, then probe the EC TX pin with a USB-TTL adapter or replace the cable.

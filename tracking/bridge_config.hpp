@@ -16,8 +16,7 @@ namespace config
 
 enum class SerialProtocol
 {
-  legacy_relative_v1,
-  absolute_inertial_v3,
+  absolute_inertial_v3_lite_v1,
 };
 
 enum class TrackingFrame

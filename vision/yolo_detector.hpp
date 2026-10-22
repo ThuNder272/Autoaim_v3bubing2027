@@ -66,6 +66,7 @@ private:
   bool prefer_fp16_target_ = false;
   bool use_roi_ = false;
   bool fallback_logged_ = false;
+  bool require_tensorrt_ = false;
   cv::Rect roi_ {0, 0, -1, -1};
   cv::Point2f offset_ {0.0F, 0.0F};
   double score_threshold_ = 0.25;

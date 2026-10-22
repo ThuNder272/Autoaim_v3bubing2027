@@ -1,6 +1,7 @@
 runtime:
   show_window: true
   window_name: "specific_fire_2_cpp_live_mer139"
+  window_scale: 2.0
   show_tx: true
   show_debug_text: true
   profile_timing: false
@@ -19,39 +20,13 @@ camera:
   frame_rate: 210
 
 serial:
-  # NX 实车走板载串口;开发机台架用 USB 转串口时临时改回 /dev/ttyUSB0
+  protocol: absolute_inertial_v3_lite_v1
   port: /dev/ttyTHS1
   baud: 115200
-  send_rate_hz: 210
-  angle_scale: 100.0
-  # 视觉发相机相对 yaw；EC 用当前编码器 + 相对角生成内部位置目标。
-  yaw_control_mode: relative_position
-  # 2026-09-13 定稿:回退到 284bb21(新代码实车验证,20:4x 打中装甲板)的串口
-  # 组合——tx_invert false/true + prefer_quaternion false;a825a59 误参照了
-  # 老代码时代的开关值。EC PID 调稳后以此为准。
-  tx_invert_yaw: false
-  tx_invert_pitch: true
-  rx_invert_yaw: false
-  rx_invert_pitch: false
-  # 电控机械角度为抬头正,而视觉坐标解算采用低头正。只反转进入 EKF 的
-  # legacy pitch 姿态；反馈显示、软限位和开火判断仍保留电控原始符号。
-  pose_invert_pitch: true
-  simulate_feedback: false
-  feedback_timeout_ms: 200
-  pose_time_offset_ms: 0.0
-  pose_history_ms: 1000
-  pose_timeout_ms: 200
-  pose_max_lookup_gap_ms: 12.0
-  pose_transport_delay_ms: 5.0
-  pose_clock_alpha: 0.1
-  pose_prefer_quaternion: false
-  # 允许带启动补偿的连续 yaw 指令一帧到位；输出本身在 aim 段限到 8°。
-  uart_max_step_yaw_deg: 8.0
-  # 2026-09-13:0.2° 小步低于俯仰静摩擦(~1.9°)会整轴冻住;PID 调稳前放大步长,
-  # 调稳后可收紧到 0.5~1.0
-  uart_max_step_pitch_deg: 4.0
-  uart_deadzone_yaw_deg: 0.0
-  uart_deadzone_pitch_deg: 0.12
+  command_rate_hz: 100
+  state_timeout_ms: 50
+  watchdog_timeout_ms: 150
+  control_enable: true
   fixed_bullet_speed: 23.0
 
 detector:
@@ -87,25 +62,6 @@ pnp:
   max_pnp_error: 5.0
 
 aim:
-  # 2026-09-14 定幅脉冲模式:稳态小指令(≤1.5°)低于云台静摩擦死区执行不动,
-  # 脉冲以 ±3° 定幅冲过死区。注意:yaml 重复键取第一个,本键必须放这个 aim: 段
-  pulse_modulation_enable: true
-  pulse_cmd_on_yaw_deg: 3.0
-  pulse_cmd_max_yaw_deg: 8.0
-  pulse_yaw_proportional_gain: 0.6
-  # EC pitch reapplies the latest relative correction each control cycle;
-  # use a smooth command and normalize its gain for repeated ~17 ms updates.
-  pitch_pulse_mode: false
-  pitch_continuous_gain: 0.6
-  pitch_continuous_max_deg: 4.0
-  # 不对称幅度:向上静摩擦~2.7°需大脉冲拉入;向下~1.5°用温和幅度防过冲打摆。
-  # 静止带0.8°:带内停发脉冲,牺牲少量压靶精度换云台静止(2026-09-14 实车)
-  pulse_cmd_on_pitch_up_deg: 3.0
-  pulse_cmd_on_pitch_down_deg: 1.8
-  pulse_settle_band_pitch_deg: 0.8
-  pulse_settle_band_yaw_deg: 0.8
-  aim_max_step_yaw_deg: 20.0
-  aim_max_step_pitch_deg: 20.0
   lost_threshold: 8
   preview_tracker_bonus_px: 35.0
   aim_tracker_bonus_px: 60.0
@@ -113,20 +69,12 @@ aim:
   aim_pending_switch_penalty_px: 60.0
 
 fire:
-  # 2026-09-13 应车组要求开启视觉火控:瞄准就绪(跟踪态+误差门持续3帧+
-  # PnP误差<1.0+反馈新鲜)时 TX 置 fire 位,由 EC 决定是否执行拨弹
-  enabled: true
+  enabled: false
   require_fresh_feedback: true
   stable_frames: 3
   yaw_tolerance_deg: 1.0
   pitch_tolerance_deg: 1.0
-  # 真正读的是这个键,不是上面的 yaw_tolerance。偏置改到 1.2° 后稳态
-  # yaw 指令约 1.8°,默认 1° 会永久 TRACKING/cmd_active(2026-09-14 01:21 trace)
-  on_target_max_cmd_deg: 2.5
-  # 脉冲模式下指令为 0/±3°,原 1.5/1.0 的跳变门会永久拦截 SHOOT_NOW(2026-09-13)
-  max_command_step_yaw_deg: 4.0
-  max_command_step_pitch_deg: 4.0
-  max_pnp_error: 1.0
+  max_gimbal_rate_dps: 10.0
 
 trace:
   enabled: true
@@ -141,7 +89,12 @@ latency_viz:
 
 auto_aim:
   enabled: true
-  # EKF 过程噪声:越大越信量测(红框贴黄框更紧);历史默认 4/8/0.4
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
+  derivative_max_rate_rad_s: 0.0
+  derivative_max_acceleration_rad_s2: 0.0
+  derivative_filter_cutoff_hz: 0.0
   ekf_process_noise_xy: 8.0
   ekf_process_noise_yaw: 16.0
   ekf_process_noise_z: 0.4

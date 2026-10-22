@@ -46,6 +46,9 @@ void remove_if_exists(const std::string & path)
 std::string bridge_yaml()
 {
   return
+    "serial:\n"
+    "  protocol: absolute_inertial_v3_lite_v1\n"
+    "  control_enable: false\n"
     "pnp:\n"
     "  camera_matrix: [1400.0, 0.0, 320.0, 0.0, 1400.0, 320.0, 0.0, 0.0, 1.0]\n"
     "  dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]\n"
@@ -53,7 +56,10 @@ std::string bridge_yaml()
     "  use_detector_corners: true\n"
     "auto_aim:\n"
     "  enemy_color: blue\n"
-    "  min_detect_count: 1\n";
+    "  min_detect_count: 1\n"
+    "  tracking_frame: aim_world\n"
+    "  enable_velocity_feedforward: false\n"
+    "  enable_acceleration_feedforward: false\n";
 }
 
 auto_aim::Armor make_reprojected_armor(
@@ -114,7 +120,7 @@ TEST(BridgePoseLifecycle, SecondFrameWithoutPoseDoesNotSendAim)
     bridge.set_gimbal_euler_deg(0.0, 0.0);
     const auto result = bridge.process_frame(
       frame, detections, t0 + std::chrono::milliseconds(i * 5), 23.0);
-    if (result.legacy_command.has_target && result.aim_valid) {
+    if (result.aim_valid && result.absolute_reference.has_value()) {
       saw_posed_aim = true;
       break;
     }
@@ -123,7 +129,7 @@ TEST(BridgePoseLifecycle, SecondFrameWithoutPoseDoesNotSendAim)
 
   const auto without_pose = bridge.process_frame(
     frame, detections, t0 + 50ms, 23.0);
-  EXPECT_FALSE(without_pose.legacy_command.has_target);
+  EXPECT_FALSE(without_pose.absolute_reference.has_value());
   EXPECT_FALSE(without_pose.aim_valid);
   EXPECT_EQ(without_pose.aim_block_reason, "no_gimbal_pose");
 }
@@ -132,7 +138,7 @@ TEST(BridgePoseLifecycle, EpochChangeDropsOldWorldTargetAndReacquiresInNewBasis)
 {
   const auto path = write_temp_yaml(bridge_yaml() + "  tracking_frame: aim_world\n"
     "  enable_velocity_feedforward: false\n  enable_acceleration_feedforward: false\n" +
-    "serial:\n  protocol: absolute_inertial_v3\n  require_quaternion: true\n  v3_control_enable: false\n");
+    "serial:\n  protocol: absolute_inertial_v3_lite_v1\n  control_enable: false\n");
   const auto flat = sf2::tracking::config::create_flattened_config(path, "");
   auto_aim::Solver solver(flat);
   solver.set_R_gimbal2world(Eigen::Matrix3d::Identity());
@@ -165,6 +171,15 @@ TEST(BridgePoseLifecycle, EpochChangeDropsOldWorldTargetAndReacquiresInNewBasis)
   ASSERT_TRUE(result.absolute_reference) << result.aim_block_reason << " " << result.tracker_state;
   EXPECT_EQ(result.absolute_reference->pose_epoch, 8);
   EXPECT_NEAR(result.absolute_reference->yaw_rad, CV_PI / 2, 0.05);
+  // Explicit same-world continuity expiry must clear candidates as thoroughly
+  // as an epoch change, while preserving the real epoch for later observations.
+  bridge.reset_tracking();
+  bridge.set_gimbal_rotation(rotation);
+  bridge.set_absolute_reference_context(8, 350000, false, true);
+  result = bridge.process_frame(frame, {}, start + 250ms, 23.0);
+  EXPECT_TRUE(result.targets.empty());
+  EXPECT_FALSE(result.absolute_reference);
+  EXPECT_FALSE(result.preview_available);
   remove_if_exists(flat);
   remove_if_exists(path);
 }
@@ -183,6 +198,80 @@ auto_aim::Armor make_detection_armor(
   return armor;
 }
 }  // namespace
+
+// 短暂丢检出的窗口内应继续下发 EKF 预测瞄准（不许开火），超窗才真正丢目标。
+TEST(BridgePoseLifecycle, TempLostKeepsPredictedAimWithoutFireUntilBudgetExpires)
+{
+  const auto path = write_temp_yaml(
+    bridge_yaml() +
+    "  max_temp_lost_count: 4\n"
+    "  derivative_max_rate_rad_s: 100.0\n"
+    "  derivative_max_acceleration_rad_s2: 10000.0\n");
+  struct TempPath
+  {
+    std::string path;
+    ~TempPath() { remove_if_exists(path); }
+  } path_guard{path};
+  const auto flat = sf2::tracking::config::create_flattened_config(path, "");
+  struct TempFlat
+  {
+    std::string path;
+    ~TempFlat() { remove_if_exists(path); }
+  } flat_guard{flat};
+
+  auto_aim::Solver solver(flat);
+  solver.set_R_gimbal2world(Eigen::Matrix3d::Identity());
+  const auto detections = std::vector{armor_to_detection(
+    make_reprojected_armor(solver, {2.0, 0.0, 0.0}, 0.0))};
+  sf2::tracking::AutoAimBridge bridge(path);
+  const cv::Mat frame(640, 640, CV_8UC3);
+  const auto start = std::chrono::steady_clock::now();
+
+  const auto step = [&bridge, &frame](const std::vector<sf2::vision::Detection2D> & dets,
+                       std::chrono::steady_clock::time_point t) {
+    bridge.set_gimbal_rotation(Eigen::Matrix3d::Identity());
+    bridge.set_absolute_reference_context(7, 100000, true, true);
+    return bridge.process_frame(frame, dets, t, 23.0, false);
+  };
+
+  sf2::tracking::TrackResult result;
+  for (int i = 0; i < 12; ++i) {
+    result = step(detections, start + i * 10ms);
+  }
+  ASSERT_TRUE(result.absolute_reference) << result.aim_block_reason;
+  ASSERT_EQ(result.tracker_state, "tracking");
+  EXPECT_EQ(result.aim_source, "current");
+  ASSERT_TRUE(result.absolute_reference->fire_request)
+    << "observed aim with fire request context should carry fire through";
+
+  int predicted_frames = 0;
+  for (int i = 0; i < 4; ++i) {
+    result = step({}, start + (12 + i) * 10ms);
+    EXPECT_EQ(result.tracker_state, "temp_lost");
+    ASSERT_TRUE(result.absolute_reference)
+      << "temp_lost frame " << i << " lost the predicted aim: " << result.aim_block_reason;
+    EXPECT_EQ(result.aim_source, "predicted");
+    EXPECT_FALSE(result.absolute_reference->fire_request)
+      << "predicted (unobserved) aim must never carry fire";
+    ++predicted_frames;
+  }
+  EXPECT_EQ(predicted_frames, 4);
+
+  result = step({}, start + 170ms);
+  EXPECT_EQ(result.tracker_state, "lost") << "temp_lost budget (4) must bound the hold";
+  EXPECT_FALSE(result.absolute_reference);
+  EXPECT_TRUE(result.targets.empty());
+
+  for (int i = 18; i < 24; ++i) {
+    result = step(detections, start + i * 10ms);
+  }
+  ASSERT_TRUE(result.absolute_reference) << result.aim_block_reason;
+  EXPECT_EQ(result.tracker_state, "tracking");
+  EXPECT_EQ(result.aim_source, "current");
+  EXPECT_TRUE(result.absolute_reference->fire_request);
+  remove_if_exists(flat);
+  remove_if_exists(path);
+}
 
 // 瞄准伺服点必须检测优先:name+type 精确匹配 → 仅 name 匹配 → 任意最近检测,
 // 三级回退之后才允许落到 EKF 预测(红框)。否则预测滞后时指令会追幽灵点。

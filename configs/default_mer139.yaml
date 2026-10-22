@@ -1,8 +1,10 @@
 runtime:
   show_window: true
   window_name: "specific_fire_2_cpp_mer139"
+  window_scale: 2.0
   show_tx: true
   show_debug_text: true
+  profile_timing: false
   invert_yaw: true
   invert_pitch: false
 
@@ -13,43 +15,33 @@ camera:
   # Width=640 Height=640 OffsetX=320 OffsetY=192
   daheng_config_path: ../assets/MER-139-210U3C(KE0210010002).txt
   daheng_sn: ""
-  allow_opencv_fallback: true
+  allow_opencv_fallback: false
   opencv_id: 0
   image_width: 640
   image_height: 640
   frame_rate: 210
 
 serial:
-  port: /dev/ttyUSB0
+  protocol: absolute_inertial_v3_lite_v1
+  port: /dev/ttyTHS1
   baud: 115200
-  send_rate_hz: 210
-  angle_scale: 100.0
-  tx_invert_yaw: true
-  tx_invert_pitch: false
-  rx_invert_yaw: false
-  rx_invert_pitch: false
-  simulate_feedback: false
-  feedback_timeout_ms: 200
-  pose_time_offset_ms: 0.0
-  pose_history_ms: 1000
-  pose_timeout_ms: 200
-  pose_max_lookup_gap_ms: 12.0
-  pose_transport_delay_ms: 5.0
-  pose_clock_alpha: 0.1
-  pose_prefer_quaternion: true
+  command_rate_hz: 100
+  state_timeout_ms: 50
+  watchdog_timeout_ms: 150
+  control_enable: true
   fixed_bullet_speed: 23.0
 
 detector:
   backend: "tensorrt"
   model_path: ../assets/rm4pt_best.onnx
-  engine_path: ../assets/rm4pt_best.engine
+  engine_path: ../assets/rm4pt_best_nx_local.engine
   device: CPU
-  prefer_fp16_target: true
+  prefer_fp16_target: false
   enemy_color: "blue"
   input_size: 640
-  score_threshold: 0.25
+  score_threshold: 0.08
   nms_threshold: 0.45
-  min_confidence: 0.50
+  min_confidence: 0.12
   use_roi: false
   roi:
     x: 0
@@ -60,8 +52,6 @@ detector:
 pnp:
   profile: "mer_139_210u3c"
   # This intrinsic matrix matches the fixed 640x640 ROI above.
-  # If Width/Height/OffsetX/OffsetY changes in the Daheng .txt,
-  # this camera_matrix must be updated together.
   camera_matrix: [1268.96780, 0.0, 339.144101, 0.0, 1273.14367, 326.158114, 0.0, 0.0, 1.0]
   dist_coeffs: [-0.08101801, 0.14113087, 0.00065719, 0.00381671, -0.02366227]
   scale_intrinsics: false
@@ -85,9 +75,7 @@ fire:
   stable_frames: 3
   yaw_tolerance_deg: 1.0
   pitch_tolerance_deg: 1.0
-  max_command_step_yaw_deg: 1.5
-  max_command_step_pitch_deg: 1.0
-  max_pnp_error: 1.0
+  max_gimbal_rate_dps: 10.0
 
 trace:
   enabled: false
@@ -95,23 +83,32 @@ trace:
   flush_interval: 30
 
 latency_viz:
-  enabled: true          # draw target-vs-real yaw/pitch overlay curves
+  enabled: true
   window_seconds: 5.0
   csv_enabled: false
   csv_path: ../build/latency_viz.csv
 
 auto_aim:
   enabled: true
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
+  derivative_max_rate_rad_s: 0.0
+  derivative_max_acceleration_rad_s2: 0.0
+  derivative_filter_cutoff_hz: 0.0
+  ekf_process_noise_xy: 8.0
+  ekf_process_noise_yaw: 16.0
+  ekf_process_noise_z: 0.4
   enemy_color: "blue"
   min_detect_count: 2
   max_temp_lost_count: 8
   outpost_max_temp_lost_count: 12
   yaw_offset_deg: 0.0
-  pitch_offset_deg: 0.0
+  pitch_offset_deg: 0.3
   comming_angle_deg: 60.0
   leaving_angle_deg: 30.0
-  high_speed_delay_time: 0.10
-  low_speed_delay_time: 0.05
+  high_speed_delay_time: 0.02
+  low_speed_delay_time: 0.008
   ballistics:
     enable_air_resistance_compensation: false
     resistance_k: 0.022928514188
@@ -124,16 +121,3 @@ auto_aim:
   tracker_keep_last_distance_margin_m: 0.15
   target_switch_hold_margin_rad: 0.18
   target_switch_confirm_frames: 2
-  max_prediction_detection_delta_px: 140.0
-  min_prediction_detection_delta_px: 120.0
-  max_prediction_detection_cap_px: 220.0
-  prediction_detection_nominal_scale_px: 56.0
-  max_prediction_jump_delta_px: 120.0
-  preview_max_jump_delta_px: 220.0
-  aim_stickiness_bonus_px: 50.0
-  aim_reuse_timeout_s: 0.18
-  preview_reuse_timeout_s: 0.45
-  preview_dt_ms: 120.0
-  preview_observed_gate_px: 180.0
-  preview_smooth_guard_px: 80.0
-  preview_smooth_alpha: 0.35

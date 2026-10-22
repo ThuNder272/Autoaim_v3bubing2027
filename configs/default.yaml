@@ -20,8 +20,11 @@ camera:
   frame_rate: 210
 
 serial:
+  protocol: absolute_inertial_v3_lite_v1
   port: /dev/ttyUSB0
   baud: 115200
+  state_timeout_ms: 50
+  control_enable: false
   send_rate_hz: 210
   angle_scale: 100.0
   tx_invert_yaw: true
@@ -100,8 +103,18 @@ latency_viz:
   csv_enabled: false
   csv_path: ../build/latency_viz.csv
 
+# 每帧检测结果 UDP JSON 广播（发给自定义图传 UI 客户端，协议见 docs/udp_detection_protocol.md）
+udp_broadcast:
+  enabled: false
+  ip: "255.255.255.255"
+  port: 12000
+  max_targets: 12
+
 auto_aim:
   enabled: true
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
   enemy_color: "blue"
   min_detect_count: 2
   max_temp_lost_count: 8

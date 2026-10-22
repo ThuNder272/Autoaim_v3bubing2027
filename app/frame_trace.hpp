@@ -11,13 +11,12 @@
 #include <vector>
 
 #include "app/debug_frame_state.hpp"
-#include "protocol/armor_packet.hpp"
 #include "tracking/auto_aim_bridge.hpp"
 #include "vision/detection_types.hpp"
 
 namespace sf2
 {
-namespace io {struct GimbalV3LinkCounters;}
+namespace io {struct GimbalV3LiteRuntimeCounters;}
 namespace app
 {
 
@@ -148,13 +147,6 @@ struct FrameTrace
   // 这是 catch_up_horizon_s 想补偿的量,也是第 0 步量化的核心指标。
   double pipeline_latency_ms = -1.0;
 
-  bool packet_has_target = false;
-  bool packet_fire = false;
-  double packet_yaw_deg = 0.0;
-  double packet_pitch_deg = 0.0;
-  int packet_armor_x = 0;
-  int packet_armor_y = 0;
-
   bool v3_event_new = false;
   std::uint64_t v3_transaction_sequence = 0;
   std::uint64_t v3_dropped_events_total = 0;
@@ -228,7 +220,6 @@ struct FrameTrace
     const cv::Size & frame_size,
     std::chrono::steady_clock::time_point timestamp,
     const std::vector<vision::Detection2D> & detections,
-    const protocol::AimPacketCommand & packet_command,
     const tracking::TrackResult & track_result,
     const DebugFrameState & debug_state);
 
@@ -245,7 +236,8 @@ public:
   bool enabled() const;
   const std::string & output_path() const;
   void write(const FrameTrace & trace);
-  void write_completion_marker(const io::GimbalV3LinkCounters & final_counters);
+  void write_completion_marker(
+    const io::GimbalV3LiteRuntimeCounters & final_counters);
   void flush();
 
 private:

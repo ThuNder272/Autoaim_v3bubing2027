@@ -7,6 +7,8 @@
 #include <numbers>
 #include <utility>
 
+#include "protocol/gimbal_v3_lite.hpp"
+
 namespace sf2
 {
 namespace app
@@ -17,25 +19,38 @@ constexpr auto kTransactionSafetyMargin = std::chrono::milliseconds(20);
 
 std::vector<std::uint8_t> wire_identity(protocol::GimbalReference reference)
 {
-  // Reference time is refreshed from each camera sample. The remaining fixed
-  // frame bytes are the exact quantized setpoint and safety-intent identity.
-  reference.reference_time_ec_us = 0;
-  return protocol::encode_reference(reference, 0, 0);
+  protocol::AbsoluteAimCommand command;
+  command.control_enable = reference.control_enable;
+  command.target_valid = reference.target_valid;
+  command.fire_request = reference.fire_request;
+  command.reference_time_valid = true;
+  command.yaw_rad = reference.yaw_rad;
+  command.pitch_down_rad = reference.pitch_down_rad;
+  // The wire codec rejects epoch 0, so substitute a placeholder and append the
+  // real epoch: identities must stay distinct for references differing only
+  // in pose_epoch, and empty identities disable the fast refresh path.
+  command.pose_epoch = reference.pose_epoch == 0u ? 1u : reference.pose_epoch;
+  auto bytes = protocol::encode_command(command);
+  if (bytes.empty()) return {};
+  bytes.push_back(static_cast<std::uint8_t>(reference.pose_epoch));
+  return bytes;
 }
 }
 
 V3CommandPublisher::V3CommandPublisher(
-  io::GimbalV3Link & link, tracking::FireController & fire_controller,
+  io::GimbalV3LiteRuntimeLink & link, tracking::FireController & fire_controller,
   const bool control_enable, const std::chrono::milliseconds publish_interval,
   const bool autostart, const std::chrono::milliseconds state_timeout,
   const std::chrono::milliseconds snapshot_timeout,
-  std::function<void()> pre_send_hook, const std::size_t record_capacity)
+  std::function<void()> pre_send_hook, const std::size_t record_capacity,
+  const std::chrono::milliseconds aim_grace_timeout)
 : link_(link),
   fire_controller_(fire_controller),
   control_enable_(control_enable),
   publish_interval_(publish_interval),
   state_timeout_(state_timeout),
   snapshot_timeout_(snapshot_timeout),
+  aim_grace_timeout_(aim_grace_timeout),
   pre_send_hook_(std::move(pre_send_hook)),
   record_capacity_(std::max<std::size_t>(1, record_capacity))
 {
@@ -56,6 +71,7 @@ void V3CommandPublisher::update(const V3CommandSnapshot & snapshot)
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   const auto now = std::chrono::steady_clock::now();
   const auto clock_generation = snapshot.clock_generation.value_or(link_.clock_sync_generation());
+  hold_requested_ = false;
   if (snapshot_ && !identity.empty() &&
       snapshot_->clock_generation == clock_generation &&
       snapshot_->value.target_id == snapshot.target_id &&
@@ -76,6 +92,16 @@ void V3CommandPublisher::clear()
   std::lock_guard<std::mutex> lock(snapshot_mutex_);
   snapshot_generation_.fetch_add(1);
   snapshot_.reset();
+  hold_requested_ = false;
+  invalidate_fire_readiness();
+}
+
+void V3CommandPublisher::hold_last_aim()
+{
+  std::lock_guard<std::mutex> publish_lock(publish_mutex_);
+  std::lock_guard<std::mutex> lock(snapshot_mutex_);
+  if (!snapshot_) return;
+  hold_requested_ = true;
   invalidate_fire_readiness();
 }
 
@@ -113,9 +139,29 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   const auto started = std::chrono::steady_clock::now();
   const auto clock_generation = link_.clock_sync_generation();
   std::optional<StoredSnapshot> snapshot;
+  bool hold_requested = false;
   {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     snapshot = snapshot_;
+    hold_requested = hold_requested_;
+  }
+  if (hold_requested && snapshot &&
+      started - snapshot->updated_at > aim_grace_timeout_)
+  {
+    // The grace window is anchored to the last valid aim, so repeated hold
+    // requests cannot extend it. The first publish past the deadline drops
+    // the held aim unless a fresh update already replaced it.
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    if (hold_requested_ && snapshot_ &&
+        snapshot_->generation == snapshot->generation)
+    {
+      hold_requested_ = false;
+      snapshot_generation_.fetch_add(1);
+      snapshot_.reset();
+      invalidate_fire_readiness();
+    }
+    hold_requested = false;
+    snapshot.reset();
   }
 
   V3PublishRecord record;
@@ -131,6 +177,7 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     snapshot->updated_at + snapshot_timeout_ &&
     snapshot->generation == snapshot_generation_.load() &&
     snapshot->clock_generation == clock_generation;
+  const bool aim_hold_active = hold_requested && snapshot_current;
   protocol::GimbalReference reference;
   std::uint32_t reference_time_us = vision_now_us();
   int target_id = -1;
@@ -146,14 +193,17 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     reference.control_enable = false;
   }
 
-  if (!reference.target_valid && state_before.has_value()) {
+  const auto tracking_before = link_.latest_tracking_sample();
+  if (!reference.target_valid && tracking_before.has_value()) {
     const bool state_fresh =
-      started >= state_before->received_at &&
-      started - state_before->received_at <= state_timeout_;
-    if (state_fresh && state_before->state.attitude_valid) {
-      reference.pose_epoch = state_before->state.pose_epoch;
-      reference.yaw_rad = state_before->state.yaw_rad;
-      reference.pitch_down_rad = state_before->state.pitch_down_rad;
+      started >= tracking_before->received_at &&
+      started - tracking_before->received_at <= state_timeout_;
+    if (state_fresh && tracking_before->state.attitude_valid &&
+        tracking_before->state.pose_epoch != 0)
+    {
+      reference.pose_epoch = tracking_before->state.pose_epoch;
+      reference.yaw_rad = tracking_before->state.yaw_rad;
+      reference.pitch_down_rad = tracking_before->state.pitch_down_rad;
       reference.control_enable = control_enable_;
       reference_time_us = vision_now_us();
     }
@@ -179,8 +229,10 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
       acknowledged_before->wire_identity == snapshot->wire_identity;
   }
   reference.control_enable = control_enable_ && reference.control_enable;
+  const bool fire_inhibited = snapshot_current && snapshot->value.fire_inhibited;
   reference.fire_request =
-    !fail_safe && reference.control_enable && fire_request_next_ && fire_safe;
+    !fail_safe && !aim_hold_active && !fire_inhibited &&
+    reference.control_enable && fire_request_next_ && fire_safe;
 
   const auto generation = snapshot ? snapshot->generation : snapshot_generation_.load();
   const auto valid_until =
@@ -192,11 +244,14 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
              link_.clock_sync_generation() == clock_generation &&
              std::chrono::steady_clock::now() <= valid_until;
     };
-  if (pre_send_hook_) {
-    pre_send_hook_();
+  io::GimbalV3SendResult send_result{io::GimbalV3SendStatus::canceled, reference, 0};
+  if (reference.pose_epoch != 0) {
+    if (pre_send_hook_) {
+      pre_send_hook_();
+    }
+    send_result =
+      link_.send_checked(reference, reference_time_us, still_valid, enforce_rate_limit);
   }
-  const auto send_result =
-    link_.send_checked(reference, reference_time_us, still_valid, enforce_rate_limit);
   record.reference_sent = send_result.sent();
   record.send_status = send_result.status;
   if (send_result.sent()) {
@@ -259,6 +314,7 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   }
   record.fire_decision = fire_controller_.decide_v3(evidence, completed_at);
   fire_request_next_ =
+    !aim_hold_active && !fire_inhibited &&
     send_result.sent() && send_result.reference.time_sync_valid &&
     record.fire_decision.fire;
 
@@ -276,10 +332,7 @@ V3CommandPublisher::acknowledged_command(
     return std::nullopt;
   }
   for (auto iterator = sent_commands_.rbegin(); iterator != sent_commands_.rend(); ++iterator) {
-    if (iterator->sequence == state->state.last_command_sequence &&
-        iterator->reference.reference_time_ec_us ==
-        state->state.echo_reference_time_ec_us)
-    {
+    if (iterator->sequence == state->state.last_command_sequence) {
       return *iterator;
     }
   }

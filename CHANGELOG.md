@@ -16,6 +16,7 @@
 
 ### Added
 
+- 输出：每帧检测结果 UDP JSON 广播（自定义图传 UI 客户端用），配置 `udp_broadcast.enabled/ip/port/max_targets`，`live_mer139_v3` / `sentry_mer139` 默认开启；协议见 [docs/udp_detection_protocol.md](docs/udp_detection_protocol.md)，接收示例 `tools/receive_demo.py`
 - 弹道：新增 RK4 数值积分模型（线性阻力，`[p=dz/dx, u=vx]` 状态），配置 `auto_aim.ballistics.model: ideal|linear_drag|rk4`（缺省沿用旧布尔键 `enable_air_resistance_compensation`，行为不变）
 - 弹道：三弹种 k 值配置入口（`bullet_type` + `resistance_k_small/large/glowing_large`）；当前数值源自 RPS 二次阻力模型，线性阻力模型下仅作占位，量纲警示与标定方法见 [docs/ballistic_model_comparison.md](docs/ballistic_model_comparison.md)
 - 跟踪：EKF 新增 `compute_mahalanobis`（LDLT 求解）与创新量/S 查询接口
@@ -23,12 +24,15 @@
 - 跟踪：mahalanobis 模式下同帧多装甲板序贯更新（同槽位仅取 d² 最小的一块）
 - 可观测性：FrameTrace 新增 `assoc_d2` / `assoc_gate_pass` / `n_updated_armors` / `nis` 列；`compare_trace_metrics.py` 新增切板次数与 NIS p50/p95
 - 工具：`tools/benchmark_ballistic.py` 弹道三模型 A/B 基准（事件注入覆盖、不改现有配置文件）；`docs/ballistic_model_comparison.md` 对比文档骨架
+- 输出：短暂姿态异常宽限（默认 40 ms，配置 `serial.aim_grace_timeout_ms`）：帧姿态短暂不可用而 POSE 流仍新鲜时，继续下发上一份有效瞄准角（`TARGET_VALID=1`），期间 `FIRE=0`；宽限过期、POSE 流失效、epoch/时钟代数变化仍立即回退或硬清（新增 PTY 驱动的 `tests/test_v3_command_publisher.cpp`，ctest 目标 25→26）
+- 跟踪：tracker `temp_lost` 期间继续下发 EKF 预测瞄准（`aim_source="predicted"`，与 RPS26/同济 TEMP_LOST 行为对齐），消除短暂丢检出时瞄准指令在目标角与当前姿态间的方波；预测瞄准期间 `FIRE` 强制 0（快照级 `fire_inhibited` 门，发布器发送位与锁存双压），窗口由既有 `max_temp_lost_count`（默认 8 帧）限定，tracker 真 `lost` 行为不变
 - 测试：`test_ekf_nis`、`test_trajectory`、`test_ballistic_config`、`test_armor_association`、`test_sequential_update`（ctest 5→10）
 
 ### Fixed
 
 - EKF：NIS/NEES 卡方阈值由错误的 0.711 修正为 4 自由度 95% 分位 9.488，NIS 改用先验 innovation（修复前几乎所有正常帧被计为 fail，tracker 的 40% 失败率重置失真）
 - 弹道：弹种 k 表在 linear_drag 路径同样生效（原先仅 RK4 路径读取，存在静默忽略配置的隐患），守卫来源统一
+- 输出：修复 `V3CommandPublisher` 事务身份恒为空的问题——`wire_identity` 未填 `pose_epoch` 而线协议编码拒绝 epoch 0，导致每次 `update()` 都重置火控就绪（快速刷新路径为死代码，实机 FIRE 只能在帧更新间隙脉冲置位）；身份现含占位 epoch + 真实 epoch 字节，epoch 变化时身份仍可区分
 
 ## [v1.1.0]
 

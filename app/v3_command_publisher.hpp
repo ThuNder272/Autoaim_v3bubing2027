@@ -13,8 +13,8 @@
 #include <vector>
 
 #include "app/debug_frame_state.hpp"
-#include "io/gimbal_v3_link.hpp"
-#include "protocol/gimbal_v3.hpp"
+#include "io/gimbal_v3_lite_runtime_link.hpp"
+#include "protocol/aim_world_types.hpp"
 #include "tracking/fire_controller.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 
@@ -31,6 +31,9 @@ struct V3CommandSnapshot
   std::optional<auto_aim::AimPoint> aim_point;
   // Mapping used while computing this snapshot, captured with the source pose.
   std::optional<std::uint64_t> clock_generation;
+  // True when the aim came from prediction without a fresh observation (e.g.
+  // tracker temp_lost): the aim keeps flowing but FIRE must stay low.
+  bool fire_inhibited = false;
 };
 
 struct V3PublishRecord
@@ -66,11 +69,12 @@ class V3CommandPublisher
 {
 public:
   V3CommandPublisher(
-    io::GimbalV3Link & link, tracking::FireController & fire_controller,
+    io::GimbalV3LiteRuntimeLink & link, tracking::FireController & fire_controller,
     bool control_enable, std::chrono::milliseconds publish_interval,
     bool autostart = true, std::chrono::milliseconds state_timeout = std::chrono::milliseconds(50),
     std::chrono::milliseconds snapshot_timeout = std::chrono::milliseconds(100),
-    std::function<void()> pre_send_hook = {}, std::size_t record_capacity = 128);
+    std::function<void()> pre_send_hook = {}, std::size_t record_capacity = 128,
+    std::chrono::milliseconds aim_grace_timeout = std::chrono::milliseconds(40));
   ~V3CommandPublisher();
 
   V3CommandPublisher(const V3CommandPublisher &) = delete;
@@ -78,6 +82,10 @@ public:
 
   void update(const V3CommandSnapshot & snapshot);
   void clear();
+  // Brief pose anomaly: keep publishing the last valid aim angles (with the
+  // FIRE bit held low) for at most aim_grace_timeout after that aim was
+  // current. Does not drop the snapshot; a hard clear still can.
+  void hold_last_aim();
   void start();
   void stop();
   V3PublishRecord publish_once();
@@ -104,12 +112,13 @@ private:
     std::vector<std::uint8_t> wire_identity;
   };
 
-  io::GimbalV3Link & link_;
+  io::GimbalV3LiteRuntimeLink & link_;
   tracking::FireController & fire_controller_;
   bool control_enable_ = false;
   std::chrono::milliseconds publish_interval_;
   std::chrono::milliseconds state_timeout_;
   std::chrono::milliseconds snapshot_timeout_;
+  std::chrono::milliseconds aim_grace_timeout_;
   std::function<void()> pre_send_hook_;
   std::size_t record_capacity_ = 128;
   std::atomic<bool> stop_{true};
@@ -118,6 +127,8 @@ private:
   mutable std::mutex snapshot_mutex_;
   mutable std::mutex record_mutex_;
   std::optional<StoredSnapshot> snapshot_;
+  // True between hold_last_aim() and the next update()/clear()/grace expiry.
+  bool hold_requested_ = false;
   V3PublishRecord latest_record_;
   std::deque<V3PublishRecord> records_;
   std::deque<SentCommand> sent_commands_;

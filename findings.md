@@ -132,4 +132,36 @@ Autoaim_workv3/
 
 ## Visual/Browser Findings
 
+## 2026-09-27 NX Deployment Audit
+
+- Local `configs/live_mer139.yaml` selects relative yaw position control; `configs/live_mer139_v3.yaml` selects `absolute_inertial_v3` and `aim_world` with `v3_control_enable: false` and `fire.enabled: false`.
+- NX reachable at `10.153.167.151`, user `nvidia`; old `10.153.147.10` is unreachable.
+- NX currently has `/home/nvidia/AutoAim_work_v2`, whose live MER-139 config selects relative yaw. The V3 config is absent there, and no `sf2_main` process was observed.
+- NX v2 binary is ARM aarch64. The NX v2 working tree is dirty and must be left intact.
+- NX also already has `/home/nvidia/Autoaim_workv3` at commit `68b9fba`, with an ARM `build/sf2_main` built on 2026-09-27. Key runtime/publisher/wire/config SHA-256 hashes match the local V3 tree. Its config keeps V3 control and fire disabled.
+- The NX-local TensorRT engine existed only in the v2 asset directory; a symlink was created in the separate v3 directory, and `sf2_trt_probe` reported `ok` on one CUDA device.
+- The 2026-09-27 V3 trace has 830 sent reference records over 8.09 s, all `CONTROL_ENABLE=0`, `FIRE_REQUEST=0`, `TARGET_VALID=0`, and yaw/pitch references zero. It records zero V3 state and telemetry frames, invalid clock sync, and no clean-shutdown marker. Shadow analyzer returns `pass: false`.
+- Performance in that trace: median FPS 5.31; detector total 182.01 ms, preprocess 3.41 ms, forward 178.36 ms, postprocess 0.21 ms, tracking 0.04 ms. The missing V3 engine caused OpenCV CPU fallback. User requires V3 independence from V2; no V2 engine should be used.
+- A separate agent launched `/usr/src/tensorrt/bin/trtexec --onnx=assets/rm4pt_best.onnx --saveEngine=assets/rm4pt_best_nx_local.engine.build --workspace=2048 --fp16` in the V3 directory. The user stopped that agent; the builder process remained active and CPU busy, with ONNX parsing complete.
+- NX V3 CMake cache resolves TensorRT 8.6 and CUDA to ARM system paths (`/usr/include/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/local/cuda/lib64`), so no x86 TensorRT bundle is linked in the NX build.
+- TensorRT 8.6 `trtexec` has a default builder optimization level of 3. The V3 ONNX parse finished quickly; long CPU-bound engine tactic search continued for at least 12 minutes without new log lines.
+- V3 detector now fails closed if its TensorRT backend/engine is unavailable or inference throws. The old behavior was reproduced in a failing test: it fell back to OpenCV and attempted to read the ONNX model. The fixed test passes.
+- The default TensorRT optimization level 3 builder was interrupted after 25 minutes without an output. Optimization level 0 completed in 82.22 s and produced a 20,346,900-byte V3-local FP16 engine, SHA-256 `ad80df0549817270a11026aba8cdaa6df7ed6c08c38a8603dcdd26abf8dfe9c6`.
+- NX `sf2_trt_probe` passed with one `1x3x640x640` input and one `1x25200x49` output. `sf2_detector_bench` logged `backend=tensorrt` and measured 73.759 FPS on a synthetic frame (50 iterations), forward 10.2402 ms.
+- MER-139 camera plus TensorRT detection measured 70.1529 FPS over 100 frames, camera read 0.71106 ms, preprocess 3.04242 ms, forward 10.2867 ms, postprocess 0.206517 ms. This excludes tracking, display, and UART.
+- NX engine `readlink -f` resolves inside `/home/nvidia/Autoaim_workv3/assets` and `stat` reports a regular file. `ldd build/sf2_main` shows no V2 path or missing library. Config remains `absolute_inertial_v3`, `aim_world`, control/fire disabled.
+- A 300-frame full V3 runtime test used the real MER-139 camera and a PTY-only EC simulator (never opened `/dev/ttyTHS1`). Main exited 0 and wrote a complete trace; 475 simulator V3 state frames were received. After frame 50, effective camera timestamp rate was 68.54 FPS. The second and third 100-frame profiler windows reported 14.5832 and 14.5877 ms main-loop time, with ~13.54 ms detector time, ~0.038 ms tracking, and ~0.055 ms UART work. Display was disabled.
+- The 444-row simulated full-loop trace has `max_control_enable=0`, `max_fire_request=0`, `final_state_frames=475`, and terminal `v3_trace_complete=1`.
+
 - No browser or image evidence was used in this planning session.
+
+## 2026-09-28 NX Low-FPS Diagnosis and Approved Direction
+
+- Current SSH target from user: `nvidia@10.153.75.154`; old `.167.151` returned `No route to host`. NX lacks `rg`, so use available read-only fallback searches.
+- Latest ended trace: 8,715 unique images over 387.407 s, mean FPS 22.452, detector 14.630 ms (forward 11.290), tracking 2.977, draw 2.356, loop 44.068 ms. Missing-pose frames have average 34.484 ms unaccounted remainder including the 30 ms wait and uninstrumented camera/GUI work, not a direct wait measurement.
+- 2,286 images pose-blocked. Last 1,000 all detected two targets; 257 pose-blocked, 563 valid aim. Control-enable flags all zero. No live main process found when inspected.
+- Accepted state median spacing 20.239 ms, max 161.504 ms; epoch changed 63 times (10 to 73). CRC/quaternion-invalid counters zero; decode-invalid reached 1,419. Flashed firmware root cause remains unconfirmed.
+- Runtime synthetic epoch 0 on unavailable pose causes bridge tracker/aimer reset; recovery to real epoch resets again. Short same-epoch outages must not be treated as world changes.
+- User clarified the symptom is identification during vertical swing and does not have flashed EC source. Yellow detection, red aim and control permission are separate stages.
+- User approved cached nonblocking matching retaining safety checks, then requested NX synchronization. New written spec records local TDD, exact-file backups, ARM compilation, and no automatic real-robot restart/actuation.
+- No visual implementation or remote mutation performed in this follow-up yet.

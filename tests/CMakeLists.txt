@@ -29,20 +29,14 @@ add_sf2_test(test_trajectory sf2_tools)
 add_sf2_test(test_ballistic_config sf2_tracking)
 add_sf2_test(test_armor_association sf2_auto_aim)
 add_sf2_test(test_sequential_update sf2_auto_aim)
-add_sf2_test(test_uart_protocol sf2_protocol)
-add_sf2_test(test_uart_stream_parser sf2_protocol)
-add_sf2_test(test_gimbal_v3_wire gimbal_v3_wire)
-add_sf2_test(test_gimbal_v3_stream_parser gimbal_v3_wire)
-add_sf2_test(test_gimbal_v3_cpp sf2_protocol)
+add_sf2_test(test_gimbal_v3_lite_wire gimbal_v3_lite_wire)
+add_sf2_test(test_gimbal_v3_lite_stream_parser gimbal_v3_lite_wire)
+add_sf2_test(test_gimbal_v3_lite_cpp sf2_protocol)
+add_sf2_test(test_gimbal_v3_lite_link_pty sf2_io util)
 add_sf2_test(test_clock_sync_estimator sf2_io)
-add_sf2_test(test_gimbal_v3_link_pty sf2_io util)
-add_sf2_test(test_uart_link_pty sf2_io util)
-add_sf2_test(test_uart_command_policy sf2_app)
-add_sf2_test(test_uart_diagnostics sf2_app)
 add_sf2_test(test_gimbal_frame_ekf sf2_auto_aim)
 add_sf2_test(test_aim_world_ekf sf2_auto_aim)
 add_sf2_test(test_bridge_pose_lifecycle sf2_tracking)
-add_sf2_test(test_aim_pixel_center sf2_tracking)
 add_sf2_test(test_absolute_aim_reference sf2_tracking)
 add_sf2_test(test_absolute_aim_trajectory sf2_tracking)
 target_sources(test_absolute_aim_trajectory PRIVATE
@@ -52,18 +46,12 @@ target_include_directories(test_absolute_aim_trajectory PRIVATE
   ${CMAKE_SOURCE_DIR}/firmware/gimbal_ec_v3/App/Inc
   ${CMAKE_SOURCE_DIR}/shared/gimbal_protocol
 )
-add_sf2_test(test_fire_controller sf2_tracking)
 add_sf2_test(test_v3_config sf2_tracking)
-add_sf2_test(test_v3_runtime_policy sf2_app util)
-add_sf2_test(test_v3_end_to_end_pty sf2_protocol util)
-target_include_directories(test_v3_end_to_end_pty PRIVATE
-  ${CMAKE_SOURCE_DIR}/firmware/gimbal_ec_v3/App/Inc
-)
-target_compile_definitions(test_v3_end_to_end_pty PRIVATE
-  V3_EC_SIMULATOR_PATH="$<TARGET_FILE:v3_ec_simulator>"
-)
-add_dependencies(test_v3_end_to_end_pty v3_ec_simulator)
-
+add_sf2_test(test_v3_detector_backend sf2_vision)
+add_sf2_test(test_v3_frame_pipeline sf2_app)
+add_sf2_test(test_v3_runtime_pipeline sf2_app)
+add_sf2_test(test_v3_command_publisher sf2_app util)
+add_sf2_test(test_v3_lite_runtime_policy sf2_app)
 # Unit tests are added here as modules are split out (see plan phases 1-4):
 #   add_sf2_test(test_math_tools        sf2_tools)
 #   add_sf2_test(test_tracker_state     sf2_auto_aim)

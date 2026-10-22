@@ -1,11 +1,72 @@
-cd /home/nvidia/AutoAim_work_v2
+cd /home/nvidia/Autoaim_workv3
 
 sudo chmod a+rw /dev/ttyTHS1
 
 export LD_LIBRARY_PATH=/home/nvidia/daheng_sdk/runtime_unpack/Galaxy_camera/lib/armv8${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
+DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority \
+./build/sf2_main configs/live_mer139_v3_lite.yaml
+
+# Jetson NX：V3 绝对角影子模式
+
+当前 NX 的 V3 项目位于 `/home/nvidia/Autoaim_workv3`。绝对角配置是
+`configs/live_mer139_v3.yaml`，其 `serial.protocol` 为
+`absolute_inertial_v3`，`auto_aim.tracking_frame` 为 `aim_world`。
+`configs/live_mer139.yaml` 属于旧相对角协议，不要用它验证 V3。
+
+目前 V3 配置保持 `v3_control_enable: false` 和 `fire.enabled: false`。
+2026-09-27 的短时 NX 日志中视觉端发送了 V3 参考报文，但没有收到任何 V3
+状态或遥测；在确认电控已刷入 V3 固件并完成
+[`V3 影子模式检查`](docs/tuning/v3-shadow-checklist.md)中的物理安全条件前，
+不要把 V3 配置改为控制使能。
+
+完成上述检查后，在 NX 上启动影子模式：
+
+```bash
+cd /home/nvidia/Autoaim_workv3
+export LD_LIBRARY_PATH=/home/nvidia/daheng_sdk/runtime_unpack/Galaxy_camera/lib/armv8${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 DISPLAY=:0 XAUTHORITY=/home/nvidia/.Xauthority \
-./build/sf2_main configs/live_mer139.yaml
+  ./build/sf2_main configs/live_mer139_v3.yaml
+```
+
+引擎必须由本目录的 `assets/rm4pt_best.onnx` 在 NX 上构建，并保存到本目录的
+`assets/rm4pt_best_nx_local.engine`；不要引用 V2 的引擎文件或软链接。
+构建指令（先写临时文件，通过探针后再启用）：
+
+```bash
+/usr/src/tensorrt/bin/trtexec \
+  --onnx=assets/rm4pt_best.onnx \
+  --saveEngine=assets/rm4pt_best_nx_local.engine.build \
+  --workspace=2048 --fp16 --builderOptimizationLevel=0 --skipInference
+./build/sf2_trt_probe assets/rm4pt_best_nx_local.engine.build
+mv assets/rm4pt_best_nx_local.engine.build assets/rm4pt_best_nx_local.engine
+```
+
+启动前运行：
+
+```bash
+./build/sf2_trt_probe assets/rm4pt_best_nx_local.engine
+./build/sf2_detector_bench configs/live_mer139_v3.yaml 50
+LD_LIBRARY_PATH=/home/nvidia/daheng_sdk/runtime_unpack/Galaxy_camera/lib/armv8${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+  ./build/sf2_detector_bench configs/live_mer139_v3.yaml 100 --camera
+```
+
+第一条应输出 `[trt_probe] ok`，后两条应输出
+`[detector] loaded ... backend=tensorrt` 和检测器的 FPS、各阶段耗时。
+2026-09-27 在 Orin NX 上测得静态帧检测约 73.8 FPS，MER-139 相机加检测约
+70.2 FPS（100 帧、无串口）。使用 PTY 电控模拟器跑 300 帧完整 V3 主循环
+（相机、检测、跟踪、V3 串口处理和 CSV，关闭显示）测得约 68.5 FPS；这不是
+真实电控闭环或开火验收。
+V3 缺少或无法加载 TensorRT 引擎时会直接报错，不会退化到 CPU。
+影子运行后的完整日志用
+`python3 tools/analyze_v3_shadow.py --trace build/live_mer139_v3_trace.csv --output build/live_mer139_v3_shadow_report.json`
+分析。只有报告通过，才继续后续姿态校准和角度闭环验证。
+
+---
+
+# 以下为旧 V2 相对角操作记录
+
+下文保留供旧系统回溯，不适用于 V3 绝对角验收。
 
 # Jetson NX：139 哨兵启动步骤（带窗口、真实串口、暂不开火）
 

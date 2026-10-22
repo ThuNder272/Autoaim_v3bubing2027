@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <chrono>
 
-#include "protocol/gimbal_v3.hpp"
+#include "protocol/aim_world_types.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 
 namespace sf2

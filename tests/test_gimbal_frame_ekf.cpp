@@ -171,20 +171,6 @@ TEST(GimbalFrameEkf, PixelBelowCenterIncreasesEncoderPitch)
   std::filesystem::remove(config_path, ec);
 }
 
-TEST(GimbalFrameEkf, PixelBottomLeftSendsRelativeLookNotFeedback)
-{
-  const auto config_path = write_temp_yaml();
-  Solver solver(config_path);
-  const auto look = solver.pixel_to_look_rad(80.0, 560.0);
-  const auto command = look_to_relative_command_deg(look.first, look.second);
-  EXPECT_GT(command.first, 8.0);
-  EXPECT_GT(command.second, 8.0);
-  EXPECT_LT(command.first, 25.0);
-  EXPECT_LT(command.second, 25.0);
-  std::error_code ec;
-  std::filesystem::remove(config_path, ec);
-}
-
 std::string write_aimer_yaml()
 {
   const auto path = std::filesystem::temp_directory_path() /

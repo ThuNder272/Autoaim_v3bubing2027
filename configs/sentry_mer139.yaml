@@ -1,6 +1,7 @@
 runtime:
   show_window: true
   window_name: "specific_fire_2_cpp_sentry_mer139"
+  window_scale: 2.0
   show_tx: true
   show_debug_text: true
   invert_yaw: true
@@ -20,29 +21,19 @@ camera:
   frame_rate: 210
 
 serial:
-  port: /dev/ttyUSB0
+  protocol: absolute_inertial_v3_lite_v1
+  port: /dev/ttyTHS1
   baud: 115200
-  send_rate_hz: 210
-  angle_scale: 100.0
-  tx_invert_yaw: false
-  tx_invert_pitch: true
-  rx_invert_yaw: false
-  rx_invert_pitch: false
-  simulate_feedback: false
-  feedback_timeout_ms: 200
-  pose_time_offset_ms: 0.0
-  pose_history_ms: 1000
-  pose_timeout_ms: 200
-  pose_max_lookup_gap_ms: 12.0
-  pose_transport_delay_ms: 5.0
-  pose_clock_alpha: 0.1
-  pose_prefer_quaternion: true
+  command_rate_hz: 100
+  state_timeout_ms: 50
+  watchdog_timeout_ms: 150
+  control_enable: true
   fixed_bullet_speed: 23.0
 
 detector:
   backend: "tensorrt"
   model_path: ../assets/rm4pt_best.onnx
-  engine_path: ../assets/rm4pt_best.engine
+  engine_path: ../assets/rm4pt_best_nx_local.engine
   device: CPU
   prefer_fp16_target: true
   enemy_color: "blue"
@@ -77,17 +68,6 @@ pnp:
 
 aim:
   lost_threshold: 30
-  # 脉冲模式(2026-09-12 台架验证):3° 脉冲 > 俯仰静摩擦死区(~1.9°),
-  # 连续模式 0.55 增益压不过死区,pitch 小误差趴住 → 跟随不灵敏+瞄高
-  pulse_modulation_enable: true
-  pulse_cmd_on_yaw_deg: 3.0
-  pulse_cmd_on_pitch_up_deg: 3.3
-  pulse_cmd_on_pitch_down_deg: 2.4
-  pulse_rate_on_yaw_dps: 12.0
-  pulse_rate_on_pitch_dps: 20.0
-  # 静止带:带内不发脉冲、云台刹停;抖→调大,压靶不准→调小
-  pulse_settle_band_yaw_deg: 0.6
-  pulse_settle_band_pitch_deg: 0.6
   preview_tracker_bonus_px: 35.0
   aim_tracker_bonus_px: 60.0
   aim_preview_consensus_bonus_px: 45.0
@@ -116,9 +96,21 @@ latency_viz:
   csv_enabled: false
   csv_path: ../build/latency_viz.csv
 
+# 每帧检测结果 UDP JSON 广播（发给自定义图传 UI 客户端，协议见 docs/udp_detection_protocol.md）
+udp_broadcast:
+  enabled: true
+  ip: "255.255.255.255"
+  port: 12000
+  max_targets: 12
+
 auto_aim:
   enabled: true
-  # EKF 过程噪声:越大越信量测(红框贴黄框更紧);历史默认 4/8/0.4
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
+  derivative_max_rate_rad_s: 0.0
+  derivative_max_acceleration_rad_s2: 0.0
+  derivative_filter_cutoff_hz: 0.0
   ekf_process_noise_xy: 8.0
   ekf_process_noise_yaw: 16.0
   ekf_process_noise_z: 0.4

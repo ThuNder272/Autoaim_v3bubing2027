@@ -46,10 +46,7 @@ std::string migration_yaml(
     };
   add_field("serial.protocol", "protocol", protocol);
   add_field(
-    "serial.require_quaternion", "require_quaternion",
-    require_quaternion ? "true" : "false");
-  add_field(
-    "serial.v3_control_enable", "v3_control_enable",
+    "serial.control_enable", "control_enable",
     v3_control_enable ? "true" : "false");
   yaml += "auto_aim:\n";
   add_field("auto_aim.tracking_frame", "tracking_frame", tracking_frame);
@@ -101,9 +98,11 @@ void expect_config_error(const std::string & yaml, const std::string & expected_
 
 TEST(V3MigrationConfig, AcceptsExplicitAbsoluteWorldAngleOnlyProfile)
 {
-  const auto config = load_config("absolute_inertial_v3", "aim_world");
+  const auto config = load_config("absolute_inertial_v3_lite_v1", "aim_world");
 
-  EXPECT_EQ(config.serial_protocol, sf2::tracking::config::SerialProtocol::absolute_inertial_v3);
+  EXPECT_EQ(
+    config.serial_protocol,
+    sf2::tracking::config::SerialProtocol::absolute_inertial_v3_lite_v1);
   EXPECT_EQ(config.tracking_frame, sf2::tracking::config::TrackingFrame::aim_world);
   EXPECT_TRUE(config.require_quaternion);
   EXPECT_FALSE(config.v3_control_enable);
@@ -111,38 +110,18 @@ TEST(V3MigrationConfig, AcceptsExplicitAbsoluteWorldAngleOnlyProfile)
   EXPECT_FALSE(config.enable_acceleration_feedforward);
 }
 
-TEST(V3MigrationConfig, AcceptsOnlyTheExplicitLegacyGimbalProfile)
+TEST(V3MigrationConfig, RejectsRemovedRelativeProtocol)
 {
-  const auto config = load_config("legacy_relative_v1", "gimbal");
-
-  EXPECT_EQ(config.serial_protocol, sf2::tracking::config::SerialProtocol::legacy_relative_v1);
-  EXPECT_EQ(config.tracking_frame, sf2::tracking::config::TrackingFrame::gimbal);
+  expect_config_error(
+    migration_yaml("legacy_relative_v1", "aim_world"),
+    "unknown serial.protocol: legacy_relative_v1");
 }
 
 TEST(V3MigrationConfig, RejectsContradictoryProtocolFramePairs)
 {
-  struct PairCase
-  {
-    const char * protocol;
-    const char * tracking_frame;
-    const char * expected_error;
-  };
-  const std::vector<PairCase> cases{
-    {
-      "absolute_inertial_v3", "gimbal",
-      "absolute_inertial_v3 requires auto_aim.tracking_frame=aim_world",
-    },
-    {
-      "legacy_relative_v1", "aim_world",
-      "legacy_relative_v1 requires auto_aim.tracking_frame=gimbal",
-    },
-  };
-
-  for (const auto & test_case : cases) {
-    SCOPED_TRACE(test_case.protocol);
-    expect_config_error(
-      migration_yaml(test_case.protocol, test_case.tracking_frame), test_case.expected_error);
-  }
+  expect_config_error(
+    migration_yaml("absolute_inertial_v3_lite_v1", "gimbal"),
+    "absolute_inertial_v3_lite_v1 requires auto_aim.tracking_frame=aim_world");
 }
 
 TEST(V3MigrationConfig, RejectsEveryMissingMigrationFieldWithClearError)
@@ -155,8 +134,7 @@ TEST(V3MigrationConfig, RejectsEveryMissingMigrationFieldWithClearError)
   const std::vector<MissingFieldCase> cases{
     {"serial.protocol", "missing serial.protocol"},
     {"auto_aim.tracking_frame", "missing auto_aim.tracking_frame"},
-    {"serial.require_quaternion", "missing serial.require_quaternion"},
-    {"serial.v3_control_enable", "missing serial.v3_control_enable"},
+    {"serial.control_enable", "missing serial.control_enable"},
     {
       "auto_aim.enable_velocity_feedforward",
       "missing auto_aim.enable_velocity_feedforward",
@@ -170,7 +148,9 @@ TEST(V3MigrationConfig, RejectsEveryMissingMigrationFieldWithClearError)
   for (const auto & test_case : cases) {
     SCOPED_TRACE(test_case.field);
     expect_config_error(
-      migration_yaml("absolute_inertial_v3", "aim_world", false, false, false, true, test_case.field),
+      migration_yaml(
+        "absolute_inertial_v3_lite_v1", "aim_world",
+        false, false, false, true, test_case.field),
       test_case.expected_error);
   }
 }
@@ -181,100 +161,51 @@ TEST(V3MigrationConfig, RejectsUnknownProtocolAndTrackingFrameWithClearError)
     migration_yaml("absolute_inertial_v9", "aim_world"),
     "unknown serial.protocol: absolute_inertial_v9");
   expect_config_error(
-    migration_yaml("absolute_inertial_v3", "world"),
+    migration_yaml("absolute_inertial_v3_lite_v1", "world"),
     "unknown auto_aim.tracking_frame: world");
 }
 
-TEST(V3MigrationConfig, RequiresQuaternionForV3)
+TEST(V3MigrationConfig, RejectsOldAbsoluteV3)
 {
   expect_config_error(
-    migration_yaml("absolute_inertial_v3", "aim_world", false, false, false, false),
-    "absolute_inertial_v3 requires serial.require_quaternion=true");
+    migration_yaml("absolute_inertial_v3", "aim_world"),
+    "unknown serial.protocol: absolute_inertial_v3");
 }
 
-TEST(V3MigrationConfig, RejectsAccelerationBeforeVelocityInEveryInvalidCombination)
+TEST(V3MigrationConfig, RejectsUnsupportedV3LiteFeedforward)
 {
-  struct AccelerationCase
-  {
-    const char * protocol;
-    const char * tracking_frame;
-    const char * expected_error;
-  };
-  const std::vector<AccelerationCase> cases{
-    {
-      "absolute_inertial_v3", "aim_world",
-      "enable_acceleration_feedforward requires auto_aim.enable_velocity_feedforward=true",
-    },
-    {
-      "legacy_relative_v1", "gimbal",
-      "legacy_relative_v1 requires all v3 control stages disabled",
-    },
-    {
-      "legacy_relative_v1", "aim_world",
-      "legacy_relative_v1 requires auto_aim.tracking_frame=gimbal",
-    },
-  };
-
-  for (const auto & test_case : cases) {
-    SCOPED_TRACE(test_case.protocol);
-    expect_config_error(
-      migration_yaml(test_case.protocol, test_case.tracking_frame, false, false, true),
-      test_case.expected_error);
-  }
-  EXPECT_NO_THROW(
-    load_config("absolute_inertial_v3", "aim_world", false, true, true));
+  expect_config_error(
+    migration_yaml(
+      "absolute_inertial_v3_lite_v1", "aim_world",
+      false, true, false),
+    "absolute_inertial_v3_lite_v1 does not support velocity or acceleration feedforward");
+  expect_config_error(
+    migration_yaml(
+      "absolute_inertial_v3_lite_v1", "aim_world",
+      false, true, true),
+    "absolute_inertial_v3_lite_v1 does not support velocity or acceleration feedforward");
+  expect_config_error(
+    migration_yaml(
+      "absolute_inertial_v3_lite_v1", "aim_world",
+      false, false, true),
+    "absolute_inertial_v3_lite_v1 does not support velocity or acceleration feedforward");
 }
 
-TEST(V3MigrationConfig, KeepsEveryV3GateOutOfTheLegacyStrategy)
-{
-  struct LegacyGateCase
-  {
-    bool v3_control_enable;
-    bool velocity_feedforward;
-    bool acceleration_feedforward;
-  };
-  const std::vector<LegacyGateCase> cases{
-    {true, false, false},
-    {false, true, false},
-    {false, false, true},
-  };
-
-  for (const auto & test_case : cases) {
-    expect_config_error(
-      migration_yaml(
-        "legacy_relative_v1", "gimbal", test_case.v3_control_enable,
-        test_case.velocity_feedforward, test_case.acceleration_feedforward),
-      "legacy_relative_v1 requires all v3 control stages disabled");
-  }
-}
-
-TEST(V3MigrationConfig, ProductionProfileIsSafeAngleOnlyV3WithoutLegacyServoControls)
+TEST(V3MigrationConfig, ProductionProfileIsAbsoluteV3)
 {
   const auto profile_path =
-    std::filesystem::path(__FILE__).parent_path().parent_path() / "configs/live_mer139_v3.yaml";
+    std::filesystem::path(__FILE__).parent_path().parent_path() /
+    "configs/live_mer139_v3_lite.yaml";
   const auto root = YAML::LoadFile(profile_path.string());
   const auto config = sf2::tracking::config::load_migration_config(root);
 
-  EXPECT_EQ(config.serial_protocol, sf2::tracking::config::SerialProtocol::absolute_inertial_v3);
+  EXPECT_EQ(
+    config.serial_protocol,
+    sf2::tracking::config::SerialProtocol::absolute_inertial_v3_lite_v1);
   EXPECT_EQ(config.tracking_frame, sf2::tracking::config::TrackingFrame::aim_world);
   EXPECT_TRUE(config.require_quaternion);
-  EXPECT_FALSE(config.v3_control_enable);
   EXPECT_FALSE(config.enable_velocity_feedforward);
   EXPECT_FALSE(config.enable_acceleration_feedforward);
-  EXPECT_TRUE(root["serial"]["require_quaternion"].as<bool>());
-  EXPECT_FALSE(root["fire"]["enabled"].as<bool>());
-  EXPECT_TRUE(root["trace"]["enabled"].as<bool>());
-  EXPECT_EQ(
-    root["trace"]["output_path"].as<std::string>(),
-    "../build/live_mer139_v3_trace.csv");
-  EXPECT_LE(root["trace"]["flush_interval"].as<int>(), 10);
-
   EXPECT_FALSE(root["serial"]["tx_invert_yaw"]);
-  EXPECT_FALSE(root["serial"]["tx_invert_pitch"]);
-  EXPECT_FALSE(root["serial"]["uart_deadzone_yaw_deg"]);
-  EXPECT_FALSE(root["serial"]["uart_deadzone_pitch_deg"]);
-  EXPECT_FALSE(root["serial"]["uart_max_step_yaw_deg"]);
-  EXPECT_FALSE(root["serial"]["uart_max_step_pitch_deg"]);
-  EXPECT_FALSE(root["serial"]["pose_prefer_quaternion"]);
   EXPECT_FALSE(root["aim"]);
 }

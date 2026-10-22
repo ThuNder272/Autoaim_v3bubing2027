@@ -457,10 +457,4 @@ std::pair<double, double> assemble_absolute_aim_deg(
   return {yaw_rad * 180.0 / CV_PI, pitch_rad * 180.0 / CV_PI};
 }
 
-std::pair<double, double> look_to_relative_command_deg(
-  double look_yaw_rad, double look_pitch_rad)
-{
-  return {look_yaw_rad * 180.0 / CV_PI, -look_pitch_rad * 180.0 / CV_PI};
-}
-
 }  // namespace auto_aim

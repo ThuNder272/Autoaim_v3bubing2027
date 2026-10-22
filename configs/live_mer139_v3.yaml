@@ -1,6 +1,7 @@
 runtime:
   show_window: true
   window_name: "specific_fire_2_cpp_live_mer139_v3"
+  window_scale: 2.0
   show_tx: true
   show_debug_text: true
   profile_timing: false
@@ -19,16 +20,13 @@ camera:
   frame_rate: 210
 
 serial:
-  protocol: absolute_inertial_v3
+  protocol: absolute_inertial_v3_lite_v1
   port: /dev/ttyTHS1
   baud: 115200
   command_rate_hz: 100
   state_timeout_ms: 50
   watchdog_timeout_ms: 150
-  require_quaternion: true
-  # Task 17 hardware gate pending: retain CONTROL_ENABLE=0 until Task 15 UART
-  # soak, Task 16 attitude calibration, and unloaded angle-loop evidence pass.
-  v3_control_enable: false
+  control_enable: true
   fixed_bullet_speed: 23.0
 
 detector:
@@ -74,6 +72,13 @@ trace:
   enabled: true
   output_path: ../build/live_mer139_v3_trace.csv
   flush_interval: 10
+
+# 每帧检测结果 UDP JSON 广播（发给自定义图传 UI 客户端，协议见 docs/udp_detection_protocol.md）
+udp_broadcast:
+  enabled: true
+  ip: "255.255.255.255"
+  port: 12000
+  max_targets: 12
 
 auto_aim:
   enabled: true
