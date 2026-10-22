@@ -268,3 +268,13 @@
 - The NX rebooted twice during the window (21:10 and 22:57), which reset tty permissions and changed nothing about the silence.
 - Wiring was moved to `/dev/ttyTHS2` per user; changed `serial.port` in `configs/live_mer139_v3_lite.yaml` from `/dev/ttyTHS1` to `/dev/ttyTHS2` (local + NX synced; new SHA-256 `b7b88789e8f09f2c9850506ae13a6f7295b07178aed2a70ece0898965e78a731`, replacing `c1d85880…`). Config-only change, no rebuild. `ttyTHS2` is `root:dialout` and the nvidia user is in dialout, so the start sequence's chmod line is no longer needed.
 - Note: one failed run (21:45) predated a chmod redo, but chmod alone did not restore traffic — the physical-layer conclusion stands. Next action is on the robot side: confirm the EC is powered and its firmware runs, then probe the EC TX pin with a USB-TTL adapter or replace the cable.
+
+## Session: 2026-10-22 — NX 故障，转电脑直连 C 板测试 + 双版本备份
+
+- NX 故障送修，临时方案：C 板经 CH340 USB 串口线直连电脑，电脑（RTX 5060 Laptop）跑完整视觉程序。
+- 确认电脑侧环境就绪：CH340 识别为 `/dev/ttyUSB0`（ubuntu22 在 dialout 组，无需 chmod）；大恒 SDK 已装（`/lib/libgxiapi.so`）；`assets/rm4pt_best.engine` 经 `sf2_trt_probe` 验证可加载（RTX 5060 + `.local_tensorrt/lib`）。注意测试时 MER-139 相机需从 NX 拆下插到电脑 USB3 口。
+- 增量重建 `build-lite` 通过，ctest 全量 26/26。
+- 双版本备份落地：commit `5da31ce` = 最后同步到 NX 的 v3-lite 状态（2026-10-14 21:33 NX BuildID `e017c61e…`），打 tag `nx-synced-20261014`；其后的提交为电脑测试版。物理备份在 `/home/ubuntu22/Astra/Autoaim_workv3_backups/`（git bundle 全量历史 + NX 版源码 tar + 电脑版全量 tar）。
+- 已知单文件差异：`configs/live_mer139_v3_lite.yaml` 电脑仓库为 `/dev/ttyTHS1` 版（SHA `c1d858…`），NX 上 2026-10-14 深夜改过 `/dev/ttyTHS2`（SHA `b7b8878…`）；NX 回来同步时以 NX 实际接线为准，勿直接覆盖。
+- 新增 `configs/pc_live_mer139_v3_lite.yaml`（port=/dev/ttyUSB0、engine=rm4pt_best.engine、trace 落 build-lite）与 `docs/nx_sync_procedure.md`（NX 恢复后的同步手册）。
+- 电脑运行：`LD_LIBRARY_PATH=$PWD/.local_tensorrt/lib ./build-lite/sf2_main configs/pc_live_mer139_v3_lite.yaml`。前提：C 板固件为 V3-lite 协议；若 `/dev/ttyUSB0` 仍收不到 V3 状态，按 2026-10-14 结论优先查电控发送侧。
