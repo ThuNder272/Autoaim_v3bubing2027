@@ -51,11 +51,13 @@ void draw_overlay(
       cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 255), 1);
   }
 
-  for (const auto & polygon : track_result.tracked_polygons) {
-    draw_polygon(frame, polygon, cv::Scalar(0, 255, 0), 2);
-  }
-  if (!track_result.preview_polygon.empty()) {
-    draw_polygon(frame, track_result.preview_polygon, cv::Scalar(0, 165, 255), 2);
+  if (cfg.show_model_plates) {
+    for (const auto & polygon : track_result.tracked_polygons) {
+      draw_polygon(frame, polygon, cv::Scalar(0, 255, 0), 2);
+    }
+    if (!track_result.preview_polygon.empty()) {
+      draw_polygon(frame, track_result.preview_polygon, cv::Scalar(0, 165, 255), 2);
+    }
   }
   if (!track_result.aim_polygon.empty()) {
     draw_polygon(frame, track_result.aim_polygon, cv::Scalar(0, 0, 255), 3);
@@ -146,7 +148,8 @@ void draw_overlay(
     }
     {
       std::ostringstream oss;
-      oss << "fire_reason=" << debug_state.fire_block_reason
+      oss << "fire_req=" << (debug_state.v3_fire_request ? 1 : 0)
+          << " reason=" << debug_state.fire_block_reason
           << " stable=" << debug_state.fire_stable_count
           << " err=(" << std::fixed << std::setprecision(2) << debug_state.fire_yaw_error_deg
           << "," << debug_state.fire_pitch_error_deg << ")";
@@ -160,11 +163,11 @@ void draw_overlay(
       lines.push_back(oss.str());
     }
 
-    int y = 24;
+    int y = 18;
     for (const auto & line : lines) {
       cv::putText(
-        frame, line, {14, y}, cv::FONT_HERSHEY_SIMPLEX, 0.55, kDebugTextColor, 2);
-      y += 24;
+        frame, line, {10, y}, cv::FONT_HERSHEY_SIMPLEX, 0.40, kDebugTextColor, 1);
+      y += 17;
     }
   }
 

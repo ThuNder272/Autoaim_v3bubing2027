@@ -160,14 +160,15 @@ TEST(V3FramePipeline, FifthInsertionDropsOldestBeforeLookup)
   EXPECT_EQ(pipeline.pending_size(), 4u);
 }
 
-// Catches using a rounded/wrapped age, accepting future times, or an inclusive 50 ms limit.
-TEST(V3FramePipeline, SourceAgeUsesFullTimeAndStrictFiftyMillisecondBoundary)
+// Catches using a rounded/wrapped age, accepting future times, or an inclusive
+// 200 ms limit (the budget covers the frame_exposure_lag_ms rollback).
+TEST(V3FramePipeline, SourceAgeUsesFullTimeAndStrictBoundary)
 {
   struct Case { const char * name; std::int64_t now_us; bool ready; };
   const Case cases[] = {
-    {"just_inside", 1049999, true},
-    {"exactly_fifty", 1050000, false},
-    {"past_fifty", 1050001, false},
+    {"just_inside", 1399999, true},
+    {"exactly_limit", 1400000, false},
+    {"past_limit", 1400001, false},
     {"future_source", 999999, false},
   };
   for (const auto & test : cases) {
@@ -274,7 +275,7 @@ TEST(V3FramePipeline, UnavailableStateCannotRetainExpiredFrames)
 {
   V3FramePipeline pipeline;
   pipeline.enqueue(frame_at(10, 1000000));
-  auto context = context_at(1050000);
+  auto context = context_at(1400000);
   context.state.reset();
   EXPECT_FALSE(pipeline.take_latest_ready(
     context, [](const std::uint32_t) -> std::optional<GimbalV3Pose> {
@@ -450,7 +451,7 @@ TEST(V3FramePipeline, UnusablePoseCannotConsumeItsObservation)
     {"missing_receipt", [](auto & pose) { pose.received_at = Clock::time_point::min(); }},
     {"ancient_receipt", [](auto & pose) { pose.received_at = Clock::time_point::min() + 1ms; }},
     {"future_receipt", [](auto & pose) { pose.received_at = at_us(1015001); }},
-    {"stale_receipt", [](auto & pose) { pose.received_at = at_us(964999); }},
+    {"stale_receipt", [](auto & pose) { pose.received_at = at_us(564999); }},
   };
   for (const auto & test : cases) {
     SCOPED_TRACE(test.name);
@@ -631,8 +632,8 @@ TEST(V3FramePipeline, SourceExpiryAcrossQueryWrapStillUsesFullTimestamp)
   V3FramePipeline pipeline;
   pipeline.enqueue(frame_at(10, 4294950000LL));
   EXPECT_FALSE(pipeline.take_latest_ready(
-    context_at(4295010000LL), [](const std::uint32_t) -> std::optional<GimbalV3Pose> {
-      ADD_FAILURE() << "Source aged 60 ms queried across wrap";
+    context_at(4295350000LL), [](const std::uint32_t) -> std::optional<GimbalV3Pose> {
+      ADD_FAILURE() << "Source aged 400 ms queried across wrap";
       return std::nullopt;
     }));
   EXPECT_EQ(pipeline.pending_size(), 0u);

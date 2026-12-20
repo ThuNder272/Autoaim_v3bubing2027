@@ -3,6 +3,8 @@
 
 #include <Eigen/Dense>
 #include <chrono>
+#include <optional>
+#include <limits>
 #include <list>
 #include <string>
 #include <vector>
@@ -28,6 +30,11 @@ public:
     bool selected_observation_pnp_valid = false;
     double selected_observation_pnp_error = -1.0;
     bool selected_observation_used_bbox_fallback = false;
+    // 本次 EKF 更新消费的装甲板原始(未滤波)世界坐标,用于把观测层污染与
+    // 滤波/选择层问题分开定位;无更新帧为 NaN
+    double selected_observation_world_x = std::numeric_limits<double>::quiet_NaN();
+    double selected_observation_world_y = std::numeric_limits<double>::quiet_NaN();
+    double selected_observation_world_z = std::numeric_limits<double>::quiet_NaN();
     // 马氏关联调试信息(清单 6.2/6.3,score 模式下保持默认值 0/false)
     double assoc_d2 = 0.0;
     bool assoc_gate_pass = false;
@@ -69,6 +76,11 @@ private:
   double ekf_process_noise_xy_ = 4.0;
   double ekf_process_noise_yaw_ = 8.0;
   double ekf_process_noise_z_ = 0.4;
+  double distance_noise_k_ = 0.0125;
+  double pnp_noise_k_ = 2.0;
+  // 重建接力:上一滤波器收敛的高度与时间戳(set_target 时注入新滤波器)
+  std::optional<double> seeded_height_;
+  std::chrono::steady_clock::time_point seeded_height_time_{};
   // 发散确认帧数:半径状态单帧越界不立刻重置(猛推/急停时 PnP 摆动是正常瞬态,
   // 立即重置会把 EKF 速度清零,红框跳到检测框上再前冲)。连续 N 帧越界才判真发散。
   int divergence_confirm_frames_ = 3;

@@ -39,8 +39,10 @@ struct RuntimeConfig
   std::string window_name = "specific_fire_2_cpp";
   double window_scale = 2.0;
   int max_frames = 0;
+  int display_stride = 1;
   bool show_tx = true;
   bool show_debug_text = true;
+  bool show_model_plates = false;
   bool profile_timing = false;
   int profile_interval = 60;
   int lost_threshold = 5;
@@ -53,6 +55,10 @@ struct RuntimeConfig
   int serial_baud = 115200;
   std::uint16_t v3_state_timeout_ms = 50;
   std::uint16_t v3_aim_grace_timeout_ms = 40;
+  double v3_aim_slew_pitch_dps = 0.0;
+  double v3_aim_slew_yaw_dps = 0.0;
+  double v3_aim_pitch_min_deg = -16.0;
+  double v3_aim_pitch_max_deg = 19.0;
   double fixed_bullet_speed_m_s = 27.0;
   std::string enemy_color = "blue";
   LatencyPlotConfig latency_viz;

@@ -95,6 +95,12 @@ struct FrameTrace
   double pnp_reprojection_error = -1.0;
   bool pnp_valid = false;
   bool pnp_used_bbox_fallback = false;
+  // 原始(未滤波)装甲板世界坐标 + EKF z/vz(污染分层定位: 观测层 vs 滤波层)
+  double obs_world_x = 0.0;
+  double obs_world_y = 0.0;
+  double obs_world_z = 0.0;
+  double ekf_z = 0.0;
+  double ekf_vz = 0.0;
   std::string fire_state = "IDLE";
   std::string fire_block_reason = "disabled";
   bool fire_enabled = false;

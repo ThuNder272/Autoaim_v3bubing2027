@@ -22,6 +22,11 @@ camera:
   image_width: 640
   image_height: 640
   frame_rate: 210
+  # 帧时间戳回拨:read 打的是主机收帧时刻而非曝光时刻,云台转动时配帧
+  # 姿态超前 ω·lag,观测方位被拖向转动方向(静止目标"越追越跑")。
+  # 21:11 台架回归:回拨 100ms 后残留斜率 0.148°/dps,总滞后≈250ms。
+  # 标定方法:云台匀速转,静止目标 obs bearing 应不随转速变化,漂了就微调此值
+  frame_exposure_lag_ms: 250
 
 serial:
   protocol: absolute_inertial_v3_lite_v1
@@ -29,6 +34,14 @@ serial:
   baud: 115200
   command_rate_hz: 100
   state_timeout_ms: 50
+  # 瞄准闪断宽限:检测模糊期继续发上一份瞄准角(时间重戳),不降级为
+  # "保持当前姿态"——降级使参考以 ~10Hz 方波切换,云台拍动自持
+  # (2026-10-28 02:20: tv 翻转 11.6次/s → pitch 参考 std 3.5~8°)
+  aim_grace_timeout_ms: 200
+  # 瞄准指令 slew 限幅(deg/s):压制 z 噪声引起的低频摆动向云台的传递,
+  # 也柔和 TRACK_GRACE 恢复时的参考跳变(specific_fire 生产实践)
+  aim_slew_pitch_dps: 30
+  aim_slew_yaw_dps: 90
   watchdog_timeout_ms: 150
   control_enable: true
   fixed_bullet_speed: 23.0
@@ -93,7 +106,14 @@ auto_aim:
   derivative_filter_cutoff_hz: 0.0
   ekf_process_noise_xy: 8.0
   ekf_process_noise_yaw: 16.0
-  ekf_process_noise_z: 0.4
+  # z 单独压到 0.005(基线 0.4 放行 PnP 噪声→0.05 仍跟随→RPS 生产值 0.001 留 10 倍余量):
+  # 目标高度本身慢,重滤波;z 观测噪声由 observation_distance_noise_k 建模
+  ekf_process_noise_z: 0.001
+  # 观测距离噪声系数(RPS26: R_dist = k·d²·(偏角²+1)):远距/大偏角自动降权
+  observation_distance_noise_k: 0.0125
+  # 方位观测噪声按检测质量自适应(拐点 2px 重投影误差):干净帧紧信检测,
+  # 模糊帧自动降权(静止乱飞实测:干净观测 ±0.01m,模糊帧方位 p95 13°)
+  observation_pnp_noise_k: 2.0
   enemy_color: "blue"
   min_detect_count: 2
   max_temp_lost_count: 8
@@ -115,4 +135,4 @@ auto_aim:
   tracker_keep_last_score_margin_rad: 0.18
   tracker_keep_last_distance_margin_m: 0.15
   target_switch_hold_margin_rad: 0.18
-  target_switch_confirm_frames: 2
+  target_switch_confirm_frames: 4

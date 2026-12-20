@@ -4,6 +4,7 @@
 #include <opencv2/dnn.hpp>
 #include <opencv2/opencv.hpp>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,11 +21,27 @@ class TensorRtRunner;
 class YoloDetector
 {
 public:
+  struct AsyncTicket
+  {
+    bool valid = false;
+    int slot = -1;
+    cv::Mat raw_img;
+    double scale = 1.0;
+    int pad_x = 0;
+    int pad_y = 0;
+    cv::Mat detect_img;
+    double preprocess_ms = 0.0;
+    std::chrono::steady_clock::time_point submit_time {};
+  };
+
   explicit YoloDetector(
     const std::string & config_path, const std::string & enemy_color_override = "");
   ~YoloDetector();
 
   std::vector<Detection2D> detect(const cv::Mat & frame);
+  bool supports_async() const;
+  AsyncTicket submit_async(const cv::Mat & raw_img);
+  std::vector<Detection2D> wait_async(const AsyncTicket & ticket);
   double last_total_ms() const;
   double last_preprocess_ms() const;
   double last_forward_ms() const;
@@ -44,12 +61,14 @@ private:
     OpenCvOnnx,
     OpenVinoIr,
     TensorRt,
+    OpenVinoRt,
   };
 
   struct PreparedInput
   {
     cv::Mat detect_img;
     cv::Mat blob;
+    cv::Mat input_u8;
     double scale = 1.0;
     int pad_x = 0;
     int pad_y = 0;
@@ -62,6 +81,13 @@ private:
   std::string device_;
   cv::dnn::Net net_;
   std::unique_ptr<TensorRtRunner> tensorrt_runner_;
+#ifdef SF2_USE_OV_RUNTIME
+  struct OvRunner;
+  std::unique_ptr<OvRunner> ov_runner_;
+  cv::Mat ov_infer_u8(const cv::Mat & input_u8);
+#endif
+  int next_async_slot_ = 0;
+  bool async_enabled_ = false;
   bool model_is_ir_ = false;
   bool prefer_fp16_target_ = false;
   bool use_roi_ = false;
@@ -92,6 +118,7 @@ private:
 
   bool try_load_tensorrt();
   void load_fallback_backend();
+  bool try_load_openvino_runtime();
   void configure_opencv_backend();
   static bool probe_tensorrt_engine(const std::string & engine_path);
 

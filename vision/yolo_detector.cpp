@@ -3,14 +3,20 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
+
+#ifdef SF2_USE_OV_RUNTIME
+#include <openvino/openvino.hpp>
+#endif
 
 #ifdef __linux__
 #include <sys/wait.h>
@@ -76,6 +82,19 @@ bool env_flag_enabled(const char * name)
   return !(normalized.empty() || normalized == "0" || normalized == "false" || normalized == "off");
 }
 
+bool env_flag_disabled(const char * name)
+{
+  const auto * value = std::getenv(name);
+  if (value == nullptr) {
+    return false;
+  }
+  std::string normalized = value;
+  std::transform(
+    normalized.begin(), normalized.end(), normalized.begin(),
+    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return normalized == "0" || normalized == "false" || normalized == "off";
+}
+
 std::filesystem::path locate_tensorrt_probe()
 {
 #ifdef __linux__
@@ -116,7 +135,12 @@ YoloDetector::YoloDetector(
     yaml["serial"] && yaml["serial"]["protocol"] &&
     yaml["serial"]["protocol"].as<std::string>() == "absolute_inertial_v3_lite_v1";
   if (require_tensorrt_ && backend_preference_ != BackendPreference::TensorRt) {
+#ifdef SF2_USE_OV_RUNTIME
+    std::cout << "[detector] OpenVINO runtime enabled: allowing non-TensorRT backend for V3"
+              << std::endl;
+#else
     throw std::runtime_error("V3-lite requires TensorRT backend");
+#endif
   }
   enemy_color_ = normalize_enemy_color(
     !enemy_color_override.empty()
@@ -141,7 +165,11 @@ YoloDetector::YoloDetector(
 
   if (!try_load_tensorrt()) {
     if (require_tensorrt_) {
+#ifdef SF2_USE_OV_RUNTIME
+      std::cout << "[detector] TensorRT unavailable, falling back to OpenVINO/ONNX" << std::endl;
+#else
       throw std::runtime_error("V3 requires TensorRT engine: " + engine_path_);
+#endif
     }
     load_fallback_backend();
   }
@@ -172,6 +200,11 @@ std::vector<Detection2D> YoloDetector::detect(const cv::Mat & raw_img)
     if (active_backend_ == ActiveBackend::TensorRt) {
       output = tensorrt_runner_->infer(prepared.blob);
       parsed_as_ir = false;
+#ifdef SF2_USE_OV_RUNTIME
+    } else if (active_backend_ == ActiveBackend::OpenVinoRt) {
+      output = ov_infer_u8(prepared.input_u8);
+      parsed_as_ir = model_is_ir_;
+#endif
     } else {
       net_.setInput(prepared.blob);
       output = net_.forward();
@@ -236,7 +269,7 @@ YoloDetector::PreparedInput YoloDetector::prepare_input(const cv::Mat & raw_img)
   const auto w = static_cast<int>(prepared.detect_img.cols * prepared.scale);
 
   cv::Mat input;
-  if (active_backend_ == ActiveBackend::OpenVinoIr) {
+  if (model_is_ir_) {
     input = cv::Mat(input_size_, input_size_, CV_8UC3, cv::Scalar(0, 0, 0));
     cv::resize(prepared.detect_img, input(cv::Rect(0, 0, w, h)), cv::Size(w, h));
   } else {
@@ -247,8 +280,12 @@ YoloDetector::PreparedInput YoloDetector::prepare_input(const cv::Mat & raw_img)
     cv::resize(prepared.detect_img, resized, cv::Size(w, h));
     resized.copyTo(input(cv::Rect(prepared.pad_x, prepared.pad_y, w, h)));
   }
-  prepared.blob = cv::dnn::blobFromImage(
-    input, 1.0 / 255.0, cv::Size(input_size_, input_size_), cv::Scalar(), true, false);
+  if (active_backend_ == ActiveBackend::OpenVinoRt) {
+    prepared.input_u8 = input.isContinuous() ? input : input.clone();
+  } else {
+    prepared.blob = cv::dnn::blobFromImage(
+      input, 1.0 / 255.0, cv::Size(input_size_, input_size_), cv::Scalar(), true, false);
+  }
   return prepared;
 }
 
@@ -354,8 +391,212 @@ bool YoloDetector::probe_tensorrt_engine(const std::string & engine_path)
 #endif
 }
 
+#ifdef SF2_USE_OV_RUNTIME
+struct YoloDetector::OvRunner
+{
+  static constexpr int kAsyncSlots = 2;
+  struct Slot
+  {
+    ov::InferRequest request;
+    cv::Mat input_u8;
+  };
+
+  ov::Core core;
+  std::shared_ptr<ov::Model> model;
+  ov::CompiledModel compiled;
+  ov::InferRequest sync_request;
+  std::array<Slot, kAsyncSlots> slots;
+
+  OvRunner(const std::string & model_path, int input_size, const std::string & device, bool async_mode)
+  {
+    const std::string cache_path =
+      std::filesystem::exists("/ws") ? "/ws/.ov_cache" : "/tmp/sf2_ov_cache";
+    std::error_code ec;
+    std::filesystem::create_directories(cache_path, ec);
+    core.set_property(ov::cache_dir(cache_path));
+
+    model = core.read_model(model_path);
+    model->reshape(std::map<size_t, ov::PartialShape>{{0, ov::PartialShape{
+      1, 3, static_cast<ov::Dimension::value_type>(input_size),
+      static_cast<ov::Dimension::value_type>(input_size)}}});
+
+    ov::preprocess::PrePostProcessor ppp(model);
+    auto & in = ppp.input();
+    in.tensor()
+      .set_element_type(ov::element::u8)
+      .set_shape({1, static_cast<size_t>(input_size), static_cast<size_t>(input_size), 3})
+      .set_layout("NHWC")
+      .set_color_format(ov::preprocess::ColorFormat::BGR);
+    in.model().set_layout("NCHW");
+    in.preprocess()
+      .convert_element_type(ov::element::f32)
+      .convert_color(ov::preprocess::ColorFormat::RGB)
+      .scale(255.0f);
+    model = ppp.build();
+
+    ov::AnyMap props{
+      ov::hint::performance_mode(
+        async_mode ? ov::hint::PerformanceMode::THROUGHPUT : ov::hint::PerformanceMode::LATENCY)
+    };
+    if (device.rfind("GPU", 0) == 0) {
+      props.emplace(ov::hint::inference_precision(ov::element::f16));
+    }
+    compiled = core.compile_model(model, device, props);
+    sync_request = compiled.create_infer_request();
+    for (auto & slot : slots) {
+      slot.request = compiled.create_infer_request();
+    }
+  }
+};
+
+bool YoloDetector::try_load_openvino_runtime()
+{
+  if (backend_preference_ == BackendPreference::OpenCv) {
+    return false;
+  }
+  const char * env_dev = std::getenv("SF2_OV_DEVICE");
+  std::string device = env_dev ? std::string(env_dev) : device_;
+  if (device == "AUTO" || device.empty()) {
+    device = "GPU";
+  }
+  const bool async_mode = !env_flag_disabled("SF2_OV_ASYNC");
+  try {
+    ov_runner_ = std::make_unique<OvRunner>(model_path_, input_size_, device, async_mode);
+    active_backend_ = ActiveBackend::OpenVinoRt;
+    async_enabled_ = async_mode;
+    next_async_slot_ = 0;
+    std::cout << "[detector] loaded " << model_path_
+              << " backend=openvino-rt device=" << device
+              << " async=" << (async_enabled_ ? "on" : "off")
+              << std::endl;
+    return true;
+  } catch (const std::exception & e) {
+    std::cerr << "[detector] OpenVINO runtime init failed on " << device << ": " << e.what()
+              << ", trying other backends" << std::endl;
+    ov_runner_.reset();
+    async_enabled_ = false;
+    return false;
+  }
+}
+
+cv::Mat YoloDetector::ov_infer_u8(const cv::Mat & input_u8)
+{
+  const ov::Shape input_shape{
+    1, static_cast<size_t>(input_u8.rows), static_cast<size_t>(input_u8.cols), 3};
+  ov::Tensor input_tensor(ov::element::u8, input_shape, input_u8.data);
+  auto & request = ov_runner_->sync_request;
+  request.set_input_tensor(input_tensor);
+  request.infer();
+  const ov::Tensor output_tensor = request.get_output_tensor();
+  const ov::Shape out_shape = output_tensor.get_shape();
+  const auto * data = output_tensor.data<float>();
+  const int last = static_cast<int>(out_shape.back());
+  const int rows = static_cast<int>(ov::shape_size(out_shape) / out_shape.back());
+  return cv::Mat(rows, last, CV_32F, const_cast<float *>(data)).clone();
+}
+#else
+bool YoloDetector::try_load_openvino_runtime()
+{
+  return false;
+}
+#endif
+
+bool YoloDetector::supports_async() const
+{
+#ifdef SF2_USE_OV_RUNTIME
+  return active_backend_ == ActiveBackend::OpenVinoRt && ov_runner_ != nullptr && async_enabled_;
+#else
+  return false;
+#endif
+}
+
+YoloDetector::AsyncTicket YoloDetector::submit_async(const cv::Mat & raw_img)
+{
+  AsyncTicket ticket;
+#ifdef SF2_USE_OV_RUNTIME
+  if (!supports_async() || raw_img.empty()) {
+    return ticket;
+  }
+  const auto preprocess_start = std::chrono::steady_clock::now();
+  const auto prepared = prepare_input(raw_img);
+  if (prepared.input_u8.empty()) {
+    return ticket;
+  }
+  const int slot_idx = next_async_slot_;
+  next_async_slot_ = (next_async_slot_ + 1) % OvRunner::kAsyncSlots;
+  auto & slot = ov_runner_->slots[static_cast<size_t>(slot_idx)];
+  slot.input_u8 = prepared.input_u8;
+  const ov::Shape input_shape{
+    1, static_cast<size_t>(slot.input_u8.rows), static_cast<size_t>(slot.input_u8.cols), 3};
+  ov::Tensor input_tensor(ov::element::u8, input_shape, slot.input_u8.data);
+  slot.request.set_input_tensor(input_tensor);
+  const auto submit_time = std::chrono::steady_clock::now();
+  slot.request.start_async();
+
+  ticket.valid = true;
+  ticket.slot = slot_idx;
+  ticket.raw_img = raw_img;
+  ticket.scale = prepared.scale;
+  ticket.pad_x = prepared.pad_x;
+  ticket.pad_y = prepared.pad_y;
+  ticket.detect_img = prepared.detect_img;
+  ticket.preprocess_ms =
+    std::chrono::duration<double, std::milli>(submit_time - preprocess_start).count();
+  ticket.submit_time = submit_time;
+#else
+  (void)raw_img;
+#endif
+  return ticket;
+}
+
+std::vector<Detection2D> YoloDetector::wait_async(const AsyncTicket & ticket)
+{
+#ifdef SF2_USE_OV_RUNTIME
+  if (!ticket.valid || !supports_async() || ticket.slot < 0 ||
+      ticket.slot >= OvRunner::kAsyncSlots)
+  {
+    last_total_ms_ = 0.0;
+    last_preprocess_ms_ = 0.0;
+    last_forward_ms_ = 0.0;
+    last_postprocess_ms_ = 0.0;
+    return {};
+  }
+  auto & slot = ov_runner_->slots[static_cast<size_t>(ticket.slot)];
+  slot.request.wait();
+  const auto postprocess_start = std::chrono::steady_clock::now();
+  last_preprocess_ms_ = ticket.preprocess_ms;
+  last_forward_ms_ =
+    std::chrono::duration<double, std::milli>(postprocess_start - ticket.submit_time).count();
+
+  const ov::Tensor output_tensor = slot.request.get_output_tensor();
+  const ov::Shape out_shape = output_tensor.get_shape();
+  const auto * data = output_tensor.data<float>();
+  const int last = static_cast<int>(out_shape.back());
+  const int rows = static_cast<int>(ov::shape_size(out_shape) / out_shape.back());
+  const cv::Mat output = cv::Mat(rows, last, CV_32F, const_cast<float *>(data)).clone();
+
+  PreparedInput prepared;
+  prepared.detect_img = ticket.detect_img;
+  prepared.scale = ticket.scale;
+  prepared.pad_x = ticket.pad_x;
+  prepared.pad_y = ticket.pad_y;
+  const auto result = parse_output(output, ticket.raw_img, prepared, model_is_ir_);
+  const auto total_end = std::chrono::steady_clock::now();
+  last_postprocess_ms_ =
+    std::chrono::duration<double, std::milli>(total_end - postprocess_start).count();
+  last_total_ms_ = last_preprocess_ms_ + last_forward_ms_ + last_postprocess_ms_;
+  return result;
+#else
+  (void)ticket;
+  return {};
+#endif
+}
+
 void YoloDetector::load_fallback_backend()
 {
+  if (try_load_openvino_runtime()) {
+    return;
+  }
   if (backend_preference_ == BackendPreference::OpenVino || model_is_ir_) {
     net_ = cv::dnn::readNetFromModelOptimizer(model_path_, model_bin_path_);
     active_backend_ = ActiveBackend::OpenVinoIr;
@@ -660,6 +901,8 @@ std::string YoloDetector::backend_to_string(ActiveBackend backend)
       return "openvino";
     case ActiveBackend::TensorRt:
       return "tensorrt";
+    case ActiveBackend::OpenVinoRt:
+      return "openvino-rt";
   }
   return "unknown";
 }

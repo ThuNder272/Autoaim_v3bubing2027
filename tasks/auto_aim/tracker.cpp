@@ -97,6 +97,14 @@ Tracker::Tracker(
     yaml["ekf_process_noise_yaw"].IsDefined() ? yaml["ekf_process_noise_yaw"].as<double>() : 8.0;
   ekf_process_noise_z_ =
     yaml["ekf_process_noise_z"].IsDefined() ? yaml["ekf_process_noise_z"].as<double>() : 0.4;
+  distance_noise_k_ =
+    yaml["observation_distance_noise_k"].IsDefined()
+      ? yaml["observation_distance_noise_k"].as<double>()
+      : 0.0125;
+  pnp_noise_k_ =
+    yaml["observation_pnp_noise_k"].IsDefined()
+      ? yaml["observation_pnp_noise_k"].as<double>()
+      : 2.0;
   divergence_confirm_frames_ = yaml["tracker_divergence_confirm_frames"].IsDefined()
                                  ? std::max(1, yaml["tracker_divergence_confirm_frames"].as<int>())
                                  : 3;
@@ -254,6 +262,16 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
         armor, t, radius, armor_num, P0_dig, outpost_config_, target_switch_hold_margin_rad_,
         target_switch_confirm_frames_, ekf_process_noise_xy_, ekf_process_noise_yaw_,
         ekf_process_noise_z_, tracking_frame_);
+      target_.set_distance_noise_k(distance_noise_k_);
+      target_.set_pnp_noise_k(pnp_noise_k_);
+      // 重建接力:上一滤波器 0.5s 内收敛过的高度优先于首帧原始 PnP z
+      // 高度是缓变量:归中/扫描后重锁普遍超出任何短窗,种子过期后 z 只能
+      // 从单帧 PnP(±0.1m 噪声)收敛,q_z=0.001 下收敛要数秒,红框竖直爬行
+      // (22:16 台架 |dy| p90 40px)。60s 窗口等效"长期保留上次收敛高度"——
+      // 它永远优于单帧噪声;epoch/generation 变化时 tracker 重建自然会换世界系
+      if (seeded_height_ && t - seeded_height_time_ <= std::chrono::milliseconds(60000)) {
+        target_.seed_height(*seeded_height_);
+      }
       last_selection_info_.confirmed_armor_id = target_.last_id;
       last_selection_info_.area_ratio = 1.0;
       last_selection_info_.score = 0.0;
@@ -262,6 +280,9 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
       last_selection_info_.selected_observation_armor_id = target_.last_id;
       last_selection_info_.selected_observation_pnp_valid = armor.pnp_valid;
       last_selection_info_.selected_observation_pnp_error = armor.pnp_reprojection_error;
+      last_selection_info_.selected_observation_world_x = armor.xyz_in_world.x();
+      last_selection_info_.selected_observation_world_y = armor.xyz_in_world.y();
+      last_selection_info_.selected_observation_world_z = armor.xyz_in_world.z();
       last_selection_info_.selected_observation_used_bbox_fallback = armor.pnp_used_bbox_fallback;
       last_observation_box_ = armor.box;
       has_last_observation_box_ = true;
@@ -271,6 +292,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     if (!solver_.solve(armor)) {
       continue;
     }
+    const double solved_distance = armor.xyz_in_gimbal.norm();
+    if (!(solved_distance > 0.0 && solved_distance < 10.0)) {
+      continue;
+    }
 
     // 根据兵种优化初始化参数
     auto is_balance = (armor.type == ArmorType::big) &&
@@ -278,7 +303,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
                        armor.name == ArmorName::five);
 
     if (is_balance) {
-      Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 9, 1, 1, 1}};
+      Eigen::VectorXd P0_dig{{1, 4, 1, 4, 0.01, 4, 0.4, 4.0, 1, 1, 1}};
       assign_target(armor, 0.2, 2, P0_dig);
     }
 
@@ -293,7 +318,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     }
 
     else {
-      Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 9, 1, 1, 1}};
+      Eigen::VectorXd P0_dig{{1, 4, 1, 4, 0.01, 4, 0.4, 4.0, 1, 1, 1}};
       assign_target(armor, 0.2, 4, P0_dig);
     }
 
@@ -337,6 +362,10 @@ bool Tracker::update_target(
     if (!solver_.solve(armor)) {
       continue;
     }
+    const double solved_distance = armor.xyz_in_gimbal.norm();
+    if (!(solved_distance > 0.0 && solved_distance < 10.0)) {
+      continue;
+    }
 
     const auto area = static_cast<double>(std::max(0, armor.box.area()));
     Candidate candidate;
@@ -363,6 +392,9 @@ bool Tracker::update_target(
     last_selection_info_.selected_observation_armor_id = target_.last_id;
     last_selection_info_.selected_observation_pnp_valid = selected.armor->pnp_valid;
     last_selection_info_.selected_observation_pnp_error = selected.armor->pnp_reprojection_error;
+    last_selection_info_.selected_observation_world_x = selected.armor->xyz_in_world.x();
+    last_selection_info_.selected_observation_world_y = selected.armor->xyz_in_world.y();
+    last_selection_info_.selected_observation_world_z = selected.armor->xyz_in_world.z();
     last_selection_info_.selected_observation_used_bbox_fallback =
       selected.armor->pnp_used_bbox_fallback;
   };
@@ -412,7 +444,12 @@ bool Tracker::update_target(
       return false;
     }
 
-    // 按候选顺序序贯更新各槽位胜者;调试字段以第一块被消费的板为主观测
+    // 按候选顺序序贯更新各槽位胜者；主观测板稳定选用面积最大的板（并保留
+    // keep_last_id_area_ratio_ 迟滞），避免双板 45° 同框时 target_.last_id
+    // 被检测列表顺序每帧改写、导致非小陀螺观测门控互相拒收。
+    const int prev_last_id = target_.last_id;
+    const Candidate * largest_winner = nullptr;
+    const Candidate * prev_winner = nullptr;
     int n_updated = 0;
     for (const auto & candidate : candidates) {
       const auto winner = slot_winners.find(candidate.mahalanobis.best_id);
@@ -420,15 +457,34 @@ bool Tracker::update_target(
         continue;
       }
       target_.update(*candidate.armor, candidate.mahalanobis.best_id);
-      last_observation_box_ = candidate.armor->box;
-      has_last_observation_box_ = true;
-      if (n_updated == 0) {
-        fill_selection_info(candidate, false);
+      if (largest_winner == nullptr || candidate.area > largest_winner->area) {
+        largest_winner = &candidate;
+      }
+      if (candidate.mahalanobis.best_id == prev_last_id) {
+        prev_winner = &candidate;
       }
       n_updated++;
     }
+    const Candidate * primary_candidate = largest_winner;
+    bool kept_prev = false;
+    if (
+      prev_winner != nullptr && largest_winner != nullptr &&
+      prev_winner != largest_winner && largest_winner->area > 0.0 &&
+      prev_winner->area >= keep_last_id_area_ratio_ * largest_winner->area)
+    {
+      primary_candidate = prev_winner;
+      kept_prev = true;
+    }
+    if (primary_candidate != nullptr) {
+      target_.last_id = primary_candidate->mahalanobis.best_id;
+      last_observation_box_ = primary_candidate->armor->box;
+      has_last_observation_box_ = true;
+      fill_selection_info(*primary_candidate, kept_prev);
+    }
     last_selection_info_.n_updated_armors = n_updated;
     last_selection_info_.n_rejected_armors = static_cast<int>(candidates.size()) - n_updated;
+    seeded_height_ = target_.ekf_x()[4];
+    seeded_height_time_ = t;
     return true;
   }
 
@@ -490,6 +546,8 @@ bool Tracker::update_target(
   last_observation_box_ = selected->armor->box;
   has_last_observation_box_ = true;
   fill_selection_info(*selected, keep_last_id);
+  seeded_height_ = target_.ekf_x()[4];
+  seeded_height_time_ = t;
   return true;
 }
 

@@ -254,8 +254,14 @@ TrackResult AutoAimBridge::process_frame(
     result.selected_observation_pnp_error = tracker_info.selected_observation_pnp_error;
     result.selected_observation_used_bbox_fallback =
       tracker_info.selected_observation_used_bbox_fallback;
+    result.selected_observation_world_x = tracker_info.selected_observation_world_x;
+    result.selected_observation_world_y = tracker_info.selected_observation_world_y;
+    result.selected_observation_world_z = tracker_info.selected_observation_world_z;
+    result.ekf_z = target.ekf_x()[4];
+    result.ekf_vz = target.ekf_x()[5];
     result.pnp_source = tracker_info.selected_observation_available ? "selected_current" : "none";
     result.spin_mode = aimer_->debug_spin_mode;
+    result.fire_inhibited = aimer_->debug_fire_inhibited;
     result.target_angular_speed_rad_s = target.ekf_x()[7];
     result.assoc_d2 = tracker_info.assoc_d2;
     result.assoc_gate_pass = tracker_info.assoc_gate_pass;
@@ -263,6 +269,23 @@ TrackResult AutoAimBridge::process_frame(
     const auto nis_it = target.ekf().data.find("nis");
     result.last_update_nis = nis_it != target.ekf().data.end() ? nis_it->second : 0.0;
     const auto fallback_center = choose_target_center(result.armors, result.targets, frame.size());
+    const auto distance_to_nearest_observed = [&](const cv::Point & center) -> double {
+      double best = std::numeric_limits<double>::infinity();
+      for (const auto & armor : result.armors) {
+        if (armor.name == target.name && armor.type == target.armor_type) {
+          const double d = std::hypot(
+            static_cast<double>(center.x) - static_cast<double>(armor.center.x),
+            static_cast<double>(center.y) - static_cast<double>(armor.center.y));
+          best = std::min(best, d);
+        }
+      }
+      if (std::isfinite(best)) {
+        return best;
+      }
+      return cv::norm(cv::Point2f(
+        static_cast<float>(center.x - fallback_center.x),
+        static_cast<float>(center.y - fallback_center.y)));
+    };
     const auto observed_scale_px = choose_target_scale_px(result.armors, result.targets);
     const bool can_reuse_last =
       has_last_aim_ && tools::delta_time(timestamp, last_aim_timestamp_) <= aim_reuse_timeout_s_;
@@ -320,9 +343,7 @@ TrackResult AutoAimBridge::process_frame(
         }
 
         const auto center = polygon_center(polygon);
-        const auto delta_fallback = cv::norm(cv::Point2f(
-          static_cast<float>(center.x - fallback_center.x),
-          static_cast<float>(center.y - fallback_center.y)));
+        const auto delta_fallback = distance_to_nearest_observed(center);
         const auto delta_previous =
           can_reuse_preview
             ? cv::norm(cv::Point2f(
@@ -415,15 +436,22 @@ TrackResult AutoAimBridge::process_frame(
       }
 
       const auto center = polygon_center(polygon);
-      const auto delta_fallback = cv::norm(cv::Point2f(
-        static_cast<float>(center.x - fallback_center.x),
-        static_cast<float>(center.y - fallback_center.y)));
+      const auto delta_fallback = distance_to_nearest_observed(center);
       const auto delta_previous =
         can_reuse_last
           ? cv::norm(cv::Point2f(
               static_cast<float>(center.x - last_aim_center_.x),
               static_cast<float>(center.y - last_aim_center_.y)))
           : delta_fallback;
+      // 小陀螺模式下直接信任 Aimer 按命中时刻排序的首个合法候选板：
+      // 防回跳已由 Aimer 内部的 window_hysteresis + 150ms 冷却兜底，
+      // 桥接层不再叠加旧板/当前观测板像素粘滞偏置，避免抢回已转出窗口的旧板。
+      if (result.spin_mode) {
+        selected = CandidateSelection{
+          &candidate, std::move(polygon), center, distance, delta_fallback, delta_previous,
+          static_cast<double>(candidate_rank), false};
+        break;
+      }
       const bool same_control_armor =
         can_reuse_last && candidate.armor_id == last_aim_armor_id_;
       const bool same_tracker_armor = candidate.armor_id == tracker_confirmed_armor_id;
@@ -527,7 +555,7 @@ TrackResult AutoAimBridge::process_frame(
       result.preview_reuse_age_ms = tools::delta_time(timestamp, last_preview_timestamp_) * 1e3;
     }
 
-    if (selected.has_value()) {
+    if (selected.has_value() && !result.spin_mode) {
       const int selected_armor_id = selected->aim_point->armor_id;
       const bool switching_command_armor =
         can_reuse_last && selected_armor_id != last_aim_armor_id_;
@@ -554,7 +582,7 @@ TrackResult AutoAimBridge::process_frame(
       }
     }
 
-    if (selected.has_value()) {
+    if (selected.has_value() && !result.spin_mode) {
       const int selected_armor_id = selected->aim_point->armor_id;
       const bool switching_command_armor =
         can_reuse_last && selected_armor_id != last_aim_armor_id_;

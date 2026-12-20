@@ -141,6 +141,21 @@ Aimer::Aimer(const std::string & config_path)
   }
   spin_enter_speed_ = std::max(0.0, spin_enter_speed_);
   spin_exit_speed_ = std::clamp(spin_exit_speed_, 0.0, std::max(0.0, spin_enter_speed_ - 1e-3));
+  if (yaml["window_hysteresis"].IsDefined()) {
+    window_hysteresis_ = std::clamp(yaml["window_hysteresis"].as<double>(), 0.0, 0.5);
+  }
+  if (yaml["attack_preaim"].IsDefined()) {
+    attack_preaim_ = yaml["attack_preaim"].as<bool>();
+  }
+  if (yaml["preaim_window_deg"].IsDefined()) {
+    preaim_window_rad_ = std::clamp(yaml["preaim_window_deg"].as<double>(), 0.0, 60.0) / 57.3;
+  }
+  if (yaml["degraded_angle_speed"].IsDefined()) {
+    degraded_angle_speed_ = std::max(0.0, yaml["degraded_angle_speed"].as<double>());
+  }
+  if (yaml["fire_shoot_delay_s"].IsDefined()) {
+    fire_shoot_delay_s_ = std::clamp(yaml["fire_shoot_delay_s"].as<double>(), 0.0, 0.25);
+  }
   if (yaml["left_yaw_offset"].IsDefined() && yaml["right_yaw_offset"].IsDefined()) {
     left_yaw_offset_ = yaml["left_yaw_offset"].as<double>() / 57.3;    // degree to rad
     right_yaw_offset_ = yaml["right_yaw_offset"].as<double>() / 57.3;  // degree to rad
@@ -171,9 +186,12 @@ io::Command Aimer::aim(
   debug_preview_point = {};
   debug_candidate_points.clear();
   debug_candidate_trajectories.clear();
+  debug_fire_inhibited = false;
   if (targets.empty()) {
     spin_mode_ = false;
     debug_spin_mode = false;
+    lock_id_ = -1;
+    spin_prev_id_ = -1;
     return {false, false, 0, 0};
   }
   auto target = targets.front();
@@ -194,7 +212,34 @@ io::Command Aimer::aim(
     static_cast<std::int64_t>(std::llround((catch_up_s + delay_time) * 1e6)));
   target.predict(future);
 
-  const auto ranked_ids = rank_armor_ids(target);
+  // 用目标中心粗算一次初始飞行时间 fly_time0，将目标预测到弹丸命中时刻 (future + fly_time0)
+  // 再调用 rank_armor_ids() 选板，使 leaving_angle / coming_angle 与 solve_aim_point() 的命中时刻对齐。
+  auto impact_target = target;
+  auto impact_time = future;
+  const Eigen::VectorXd future_ekf_x = target.ekf_x();
+  const double coarse_d = std::hypot(future_ekf_x[0], future_ekf_x[2]);
+  const tools::Trajectory coarse_traj(
+    bullet_speed, coarse_d, future_ekf_x[4], trajectory_config_);
+  if (
+    !coarse_traj.unsolvable && std::isfinite(coarse_traj.fly_time) &&
+    coarse_traj.fly_time > 0.0)
+  {
+    impact_time = future + std::chrono::microseconds(
+      static_cast<std::int64_t>(std::llround(coarse_traj.fly_time * 1e6)));
+    impact_target.predict(impact_time);
+  }
+
+  const auto ranked_ids = rank_armor_ids(impact_target, timestamp);
+  // 非小陀螺且估计角速度处于静止靶 PnP 噪声死区（< 0.8 rad/s）时，
+  // 仅在瞄准预测副本上清零自转角速度，避免乘以 fly_time 放大成静止靶 ±0.5° 假提前量晃动；
+  // EKF 内部状态保持不变，不影响小陀螺收敛。
+  constexpr double kNonSpinOmegaDeadbandRadS = 0.8;
+  if (
+    !debug_spin_mode && target.name != ArmorName::outpost &&
+    std::abs(target.ekf_x()[7]) < kNonSpinOmegaDeadbandRadS)
+  {
+    target.zero_angular_velocity_for_prediction();
+  }
   debug_preview_point = build_preview_point(target, ranked_ids);
   debug_aim_point = debug_preview_point;
   for (const auto armor_id : ranked_ids) {
@@ -222,6 +267,96 @@ io::Command Aimer::aim(
   }
 
   debug_aim_point = debug_candidate_points.front();
+
+  // 小陀螺控火门控（入窗开启与出窗关断解耦）：
+  // 1) 入窗开火判定基于前板精确命中时刻 (future + debug_aim_point.fly_time)，
+  //    禁止把防刹不住关火用的 fire_shoot_delay_s_ 提前到入窗边界，否则板未转入
+  //    preaim 窗、云台仍在边界等待时就会提前开火；
+  // 2) 出窗关火判定再往前预测 fire_shoot_delay_s_，留出拨弹盘刹车惰行提前关断余量。
+  if (debug_spin_mode && target.name != ArmorName::outpost) {
+    auto open_target = impact_target;
+    auto exact_impact_time = impact_time;
+    if (std::isfinite(debug_aim_point.fly_time) && debug_aim_point.fly_time > 0.0) {
+      open_target = target;
+      exact_impact_time = future + std::chrono::microseconds(
+        static_cast<std::int64_t>(std::llround(debug_aim_point.fly_time * 1e6)));
+      open_target.predict(exact_impact_time);
+    }
+
+    auto close_target = open_target;
+    if (fire_shoot_delay_s_ > 1e-4) {
+      close_target.predict(exact_impact_time + std::chrono::microseconds(
+        static_cast<std::int64_t>(std::llround(fire_shoot_delay_s_ * 1e6))));
+    }
+
+    const Eigen::VectorXd open_ekf_x = open_target.ekf_x();
+    const double open_omega = open_ekf_x[7];
+    const double open_center_yaw = std::atan2(open_ekf_x[2], open_ekf_x[0]);
+    const auto open_xyza_list = open_target.armor_xyza_list();
+
+    const Eigen::VectorXd close_ekf_x = close_target.ekf_x();
+    const double close_center_yaw = std::atan2(close_ekf_x[2], close_ekf_x[0]);
+    const auto close_xyza_list = close_target.armor_xyza_list();
+
+    const bool degrade_center =
+      degraded_angle_speed_ > 0.0 && std::abs(open_omega) >= degraded_angle_speed_;
+    if (degrade_center) {
+      bool any_on_ray = false;
+      const std::size_t n = std::min(open_xyza_list.size(), close_xyza_list.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        const double d_open = tools::limit_rad(open_xyza_list[i][3] - open_center_yaw);
+        const double d_close = tools::limit_rad(close_xyza_list[i][3] - close_center_yaw);
+        if (open_omega > 1e-3) {
+          if (d_open >= -leaving_angle_ && d_open <= leaving_angle_ && d_close <= leaving_angle_) {
+            any_on_ray = true;
+            break;
+          }
+        } else if (open_omega < -1e-3) {
+          if (d_open <= leaving_angle_ && d_open >= -leaving_angle_ && d_close >= -leaving_angle_) {
+            any_on_ray = true;
+            break;
+          }
+        } else if (std::abs(d_open) <= leaving_angle_) {
+          any_on_ray = true;
+          break;
+        }
+      }
+      debug_fire_inhibited = !any_on_ray;
+    } else if (
+      debug_aim_point.armor_id >= 0 &&
+      debug_aim_point.armor_id < static_cast<int>(open_xyza_list.size()) &&
+      debug_aim_point.armor_id < static_cast<int>(close_xyza_list.size()))
+    {
+      const double delta_open =
+        tools::limit_rad(open_xyza_list[debug_aim_point.armor_id][3] - open_center_yaw);
+      const double delta_close =
+        tools::limit_rad(close_xyza_list[debug_aim_point.armor_id][3] - close_center_yaw);
+      if (attack_preaim_) {
+        if (open_omega > 1e-3) {
+          debug_fire_inhibited =
+            (delta_open < -preaim_window_rad_ || delta_open > leaving_angle_ ||
+             delta_close > leaving_angle_);
+        } else if (open_omega < -1e-3) {
+          debug_fire_inhibited =
+            (delta_open > preaim_window_rad_ || delta_open < -leaving_angle_ ||
+             delta_close < -leaving_angle_);
+        }
+      } else {
+        if (open_omega > 1e-3) {
+          debug_fire_inhibited =
+            (delta_open < -leaving_angle_ || delta_open > leaving_angle_ ||
+             delta_close > leaving_angle_);
+        } else if (open_omega < -1e-3) {
+          debug_fire_inhibited =
+            (delta_open > leaving_angle_ || delta_open < -leaving_angle_ ||
+             delta_close < -leaving_angle_);
+        } else {
+          debug_fire_inhibited = std::abs(delta_open) > leaving_angle_;
+        }
+      }
+    }
+  }
+
   return {true, false, debug_aim_point.yaw, debug_aim_point.pitch};
 }
 
@@ -254,7 +389,8 @@ io::Command Aimer::aim(
   return command;
 }
 
-std::vector<int> Aimer::rank_armor_ids(const Target & target)
+std::vector<int> Aimer::rank_armor_ids(
+  const Target & target, std::chrono::steady_clock::time_point timestamp)
 {
   Eigen::VectorXd ekf_x = target.ekf_x();
   std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
@@ -266,6 +402,7 @@ std::vector<int> Aimer::rank_armor_ids(const Target & target)
     spin_mode_ = false;
     debug_spin_mode = false;
     lock_id_ = -1;
+    spin_prev_id_ = -1;
     return {0};
   }
 
@@ -281,6 +418,7 @@ std::vector<int> Aimer::rank_armor_ids(const Target & target)
   const bool use_spin_logic = spin_mode_ || target.name == ArmorName::outpost;
   if (use_spin_logic != previous_use_spin_logic) {
     lock_id_ = -1;
+    spin_prev_id_ = -1;
   }
   debug_spin_mode = use_spin_logic;
 
@@ -334,12 +472,16 @@ std::vector<int> Aimer::rank_armor_ids(const Target & target)
     leaving_angle = leaving_angle_;
   }
 
-  // 在小陀螺时，一侧的装甲板不断出现，另一侧的装甲板不断消失，显然前者被打中的概率更高
+  // 在小陀螺时，一侧的装甲板不断出现，另一侧的装甲板不断消失，显然前者被打中的概率更高。
+  // 引入施密特滞回(window_hysteresis):当前锁定板在 leaving_angle 处放手，已退出的板必须
+  // 回到 leaving_angle * (1 - h) 以内才允许重新入选，避免边界来回切板抖动。
+  const double leaving_reenter = leaving_angle * (1.0 - window_hysteresis_);
   std::vector<int> id_list;
   for (int i = 0; i < armor_num; i++) {
     if (std::abs(delta_angle_list[i]) > coming_angle) continue;
-    if (ekf_x[7] > 0 && delta_angle_list[i] < leaving_angle) id_list.push_back(i);
-    if (ekf_x[7] < 0 && delta_angle_list[i] > -leaving_angle) id_list.push_back(i);
+    const double leaving_limit = (i == lock_id_) ? leaving_angle : leaving_reenter;
+    if (ekf_x[7] > 0 && delta_angle_list[i] < leaving_limit) id_list.push_back(i);
+    if (ekf_x[7] < 0 && delta_angle_list[i] > -leaving_limit) id_list.push_back(i);
     if (std::abs(ekf_x[7]) < 1e-3) id_list.push_back(i);
   }
 
@@ -347,8 +489,77 @@ std::vector<int> Aimer::rank_armor_ids(const Target & target)
     return std::abs(delta_angle_list[lhs]) < std::abs(delta_angle_list[rhs]);
   });
   id_list.erase(std::unique(id_list.begin(), id_list.end()), id_list.end());
-  lock_id_ = -1;
+
+  // 小陀螺防回跳滞回:切到新板后 150ms 内禁止因为 ω 波动/边界抖动跳回刚放掉的旧板,
+  // 避免单次切板变成 "旧->新->旧->新" 让云台左右抖两下;正向切向下一块新板不受限。
+  constexpr auto kSpinSwitchCooldown = std::chrono::milliseconds(150);
+  if (id_list.empty()) {
+    lock_id_ = -1;
+    spin_prev_id_ = -1;
+    return id_list;
+  }
+
+  if (
+    lock_id_ >= 0 && spin_prev_id_ >= 0 && id_list.front() == spin_prev_id_ &&
+    timestamp - spin_switch_time_ < kSpinSwitchCooldown &&
+    std::find(id_list.begin(), id_list.end(), lock_id_) != id_list.end())
+  {
+    id_list.erase(std::remove(id_list.begin(), id_list.end(), lock_id_), id_list.end());
+    id_list.insert(id_list.begin(), lock_id_);
+  } else if (id_list.front() != lock_id_) {
+    spin_prev_id_ = lock_id_;
+    lock_id_ = id_list.front();
+    spin_switch_time_ = timestamp;
+  }
   return id_list;
+}
+
+Eigen::Vector4d Aimer::apply_spin_aim_constraint(
+  const Target & target, const Eigen::Vector4d & raw_xyza) const
+{
+  const bool use_spin_logic = spin_mode_ || target.name == ArmorName::outpost;
+  if (!use_spin_logic || target.name == ArmorName::outpost) {
+    return raw_xyza;
+  }
+
+  const Eigen::VectorXd ekf_x = target.ekf_x();
+  const double angular_speed = std::abs(ekf_x[7]);
+  const bool degrade_center =
+    degraded_angle_speed_ > 0.0 && angular_speed >= degraded_angle_speed_;
+  if (!degrade_center && !attack_preaim_) {
+    return raw_xyza;
+  }
+
+  const double center_x = ekf_x[0];
+  const double center_y = ekf_x[2];
+  const double radius = std::hypot(center_x - raw_xyza[0], center_y - raw_xyza[1]);
+  if (!(radius > 1e-4 && std::isfinite(radius))) {
+    return raw_xyza;
+  }
+
+  const double center_yaw = std::atan2(center_y, center_x);
+  const double delta = tools::limit_rad(raw_xyza[3] - center_yaw);
+  double clamped_delta = delta;
+  if (degrade_center) {
+    clamped_delta = 0.0;
+  } else if (ekf_x[7] > 1e-3) {
+    // 仅对即将进入中心窗的新板（入窗侧）做边界等待预瞄，不钳制退出侧
+    clamped_delta = std::max(delta, -preaim_window_rad_);
+  } else if (ekf_x[7] < -1e-3) {
+    clamped_delta = std::min(delta, preaim_window_rad_);
+  } else {
+    clamped_delta = std::clamp(delta, -preaim_window_rad_, preaim_window_rad_);
+  }
+  if (std::abs(clamped_delta - delta) <= 1e-9) {
+    return raw_xyza;
+  }
+
+  const double clamped_angle = tools::limit_rad(center_yaw + clamped_delta);
+  return {
+    center_x - radius * std::cos(clamped_angle),
+    center_y - radius * std::sin(clamped_angle),
+    raw_xyza[2],
+    clamped_angle};
 }
 
 AimPoint Aimer::build_preview_point(
@@ -368,7 +579,7 @@ AimPoint Aimer::build_preview_point(
 
   preview.valid = !ranked_ids.empty();
   preview.armor_id = armor_id;
-  preview.xyza = armor_xyza_list[armor_id];
+  preview.xyza = apply_spin_aim_constraint(predicted_target, armor_xyza_list[armor_id]);
   preview.yaw = std::atan2(preview.xyza.y(), preview.xyza.x()) + yaw_offset_;
 
   const auto planar_distance =
@@ -392,7 +603,7 @@ AimPoint Aimer::solve_aim_point(
     return invalid;
   }
 
-  auto final_xyza = armor_xyza_list[armor_id];
+  auto final_xyza = apply_spin_aim_constraint(future_target, armor_xyza_list[armor_id]);
   // 弹道解算:先用几何位置求初始飞行时间,再迭代"预测到命中时刻 → 重解弹道"至收敛。
   // 不补偿时弹丸在飞行时间内下坠,固定靶会系统性偏低。
   auto d0 = std::sqrt(final_xyza.x() * final_xyza.x() + final_xyza.y() * final_xyza.y());
@@ -415,7 +626,7 @@ AimPoint Aimer::solve_aim_point(
       return invalid;
     }
 
-    final_xyza = iteration_xyza_list[armor_id];
+    final_xyza = apply_spin_aim_constraint(iteration_target, iteration_xyza_list[armor_id]);
     const auto d = std::sqrt(final_xyza.x() * final_xyza.x() + final_xyza.y() * final_xyza.y());
     current_traj = tools::Trajectory(bullet_speed, d, final_xyza.z(), trajectory_config_);
     if (current_traj.unsolvable) {

@@ -62,6 +62,7 @@ Target::Target(
   };
 
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
+  aim_z_anchor_ = x0[4];
 }
 
 Target::Target(double x, double vyaw, double radius, double h)
@@ -181,6 +182,14 @@ void Target::predict(double dt, double gimbal_dpsi_rad, const Eigen::Matrix3d & 
     v1 = 10;   // 前哨站加速度方差
     v2 = 0.1;  // 前哨站角加速度方差
     v1_z = v1;
+  } else if (jumped && std::abs(ekf_.x[7]) >= 1.5) {
+    // 确认小陀螺后将平移噪声压至 <=0.3（对标 RMCS v2 noise_vx=0.2）、旋转噪声 <=12.0：
+    // 在 R_yaw=1e-3 下，v1=4.0 仍会在 300ms 单板观测期把自转吸成 +0.35m/s 假平移速度 vy，
+    // 造成预瞄等待点漂移 +2.19°、新板露头时猛烈反拉 -1.92° 把云台拽出滞后；
+    // v1<=0.3 彻底消除假 vy 漂移，同时保持非旋转态 Q_xy=16/Q_yaw=30 快速起转与急刹响应。
+    v1 = std::min(process_noise_xy_, 0.3);
+    v2 = std::min(process_noise_yaw_, 4.0);
+    v1_z = process_noise_z_;
   } else {
     v1 = process_noise_xy_;
     v2 = process_noise_yaw_;
@@ -234,11 +243,26 @@ void Target::predict(double dt, double gimbal_dpsi_rad, const Eigen::Matrix3d & 
 
 void Target::update(const Armor & armor, std::optional<int> association_id)
 {
+  // z 一致性门(RPS26 生产实践,|z_obs|>1.2 丢弃的同族思想):高度是缓变量,
+  // 成熟滤波器对 |obs_z - z| > 0.6m 的观测拒收——大偏差必是斜视角/运动
+  // 模糊下 PnP 的多模态错误解,放行会把 z/vz 拉飞(23:00 台架:ekf_z ±0.9m
+  // 每帧跳 0.3~0.5m,vz 撞满 ±0.5 钳幅翻转,pitch 参考 ±9° 摆动)
+  if (update_count_ > 10 && std::abs(armor_xyz(armor)[2] - ekf_.x[4]) > 0.6) {
+    return;
+  }
+  // 瞄准 z 锚:首帧初始化,之后每帧最多移动 1.5cm(τ≈7 帧/0.1m)。z 疯摆
+  // ±0.5m 时锚点波动被压到 ±0.8cm(5m 处 pitch 0.09°);真高变化 0.5m
+  // 约 0.35s 跟平
+  if (update_count_ == 0) {
+    aim_z_anchor_ = ekf_.x[4];
+  } else {
+    aim_z_anchor_ += std::clamp(ekf_.x[4] - aim_z_anchor_, -0.015, 0.015);
+  }
   const auto match = preview_match(armor);
   // 马氏关联路径由 Tracker 传入指派槽位;缺省(score 路径)沿用打分槽位
   const auto best_id = association_id.has_value() ? *association_id : match.best_id;
   auto id = best_id;
-  if (update_count_ > 0 && best_id != last_id && match.has_last_candidate) {
+  if (!association_id.has_value() && update_count_ > 0 && best_id != last_id && match.has_last_candidate) {
     if (match.last_id_score <= match.best_score + switch_hold_margin_) {
       if (pending_id_ == best_id) {
         pending_switch_count_++;
@@ -350,9 +374,23 @@ Eigen::MatrixXd Target::observation_R(const Armor & armor) const
   const auto & ypd = armor_ypd(armor);
   auto center_yaw = std::atan2(xyz[1], xyz[0]);
   auto delta_angle = tools::limit_rad(ypr[0] - center_yaw);
+  // 距离噪声随距离平方与偏角平方增长(RPS26 公式):4m 处 σ≈0.5m 起,
+  // 旧 log 公式同条件 σ≈0.31m 过于信任 PnP,z/高度观测被单帧噪声拽走
+  const double distance_variance =
+    distance_noise_k_ * ypd[2] * ypd[2] * (delta_angle * delta_angle + 1.0);
+  // 按检测质量自适应:重投影误差大(模糊帧)的观测整体降权。静止干净帧
+  // 实测 ±0.01m,模糊帧方位噪声 p95 达 13°——固定小 R 会把垃圾当真理
+  double quality = 1.0;
+  if (armor.pnp_reprojection_error > 0.0 && pnp_noise_k_ > 0.0) {
+    quality = 1.0 + (armor.pnp_reprojection_error / pnp_noise_k_) *
+                        (armor.pnp_reprojection_error / pnp_noise_k_);
+    quality = std::min(quality, 100.0);
+  }
+  // 方位/俯仰观测方差由 4e-3 (σ=3.62°) 收紧到 1e-3 (σ=1.81°)：干净帧实测噪声 <0.05°，
+  // 过松的 R 会让平移急刹/变向收敛慢至 ~1.2s；模糊帧仍由 quality 因子自动降权。
   Eigen::VectorXd R_dig{
-    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1,
-     log(std::abs(ypd[2]) + 1) / 200 + 9e-2}};
+    {1e-3 * quality, 1e-3 * quality, distance_variance * quality,
+     (log(std::abs(ypd[2]) + 1) / 200 + 9e-2) * quality}};
   return R_dig.asDiagonal();
 }
 
@@ -424,6 +462,14 @@ void Target::update_ypda(const Armor & armor, int id)
   ekf_.update(z, H, R, h, [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) {
     return subtract_ypda(a, b);
   });
+
+  // vz 物理钳幅 ±0.5m/s:目标垂直速度本身慢(上下坡/台阶级),PnP 高度噪声
+  // 学出的 ±4.7m/s 假垂直速度经 0.3s 提前时域放大成 pitch 参考大幅摆动
+  ekf_.x[5] = std::clamp(ekf_.x[5], -0.5, 0.5);
+  // vx/vy 物理钳幅 ±4m/s(RM 场地极限):速度估计是提前量的放大器,
+  // 观测噪声学出的假速度从根上限制(2026-10-28 静止目标乱飞:瞄准 12↔23°)
+  ekf_.x[1] = std::clamp(ekf_.x[1], -4.0, 4.0);
+  ekf_.x[3] = std::clamp(ekf_.x[3], -4.0, 4.0);
 }
 
 OutpostDirection Target::outpost_direction() const { return outpost_estimator_.direction(); }
@@ -439,6 +485,8 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
   for (int i = 0; i < armor_num_; i++) {
     auto angle = tools::limit_rad(ekf_.x[6] + i * 2 * CV_PI / armor_num_);
     Eigen::Vector3d xyz = h_armor_xyz(ekf_.x, i);
+    // 瞄准消费面换锚定 z,保留板间高度差结构(h_armor_xyz 的 z-x[4] 偏移)
+    xyz[2] = aim_z_anchor_ + (xyz[2] - ekf_.x[4]);
     _armor_xyza_list.push_back({xyz[0], xyz[1], xyz[2], angle});
   }
   return _armor_xyza_list;

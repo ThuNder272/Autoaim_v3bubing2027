@@ -19,6 +19,7 @@ struct DisplayConfig
 {
   bool show_debug_text = true;
   bool show_tx = true;
+  bool show_model_plates = false;  // HUD 是否绘制模型板(全部装甲板投影+预测板)
   std::string window_name = "specific_fire_2_cpp";
 };
 

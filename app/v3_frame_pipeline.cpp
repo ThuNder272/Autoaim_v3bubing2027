@@ -11,7 +11,12 @@ namespace
 {
 
 constexpr std::size_t kPendingCapacity = 4;
-constexpr auto kMaximumSourceAge = std::chrono::milliseconds(50);
+// Frame timestamps are rolled back by camera.frame_exposure_lag_ms (~100ms
+// bench) toward the exposure instant, so a fresh frame legitimately appears
+// that old on arrival; this budget must exceed the rollback plus processing
+// or every frame is dropped as expired (03:58 bench: 9449 frames all lost
+// while 2787 carried detections).
+constexpr auto kMaximumSourceAge = std::chrono::milliseconds(400);
 // Match the V3-lite link's accepted raw quaternion norm; never repair a bad pose here.
 constexpr double kQuaternionNormTolerance = 0.001;
 
@@ -23,21 +28,24 @@ bool unit_attitude(const Eigen::Quaterniond & attitude)
 
 bool fresh_receipt(
   const std::chrono::steady_clock::time_point received_at,
-  const V3FrameContext & context)
+  const V3FrameContext & context, const std::chrono::milliseconds max_age)
 {
   if (received_at == std::chrono::steady_clock::time_point::min() ||
-      context.state_timeout < std::chrono::milliseconds::zero() || context.now < received_at)
+      max_age < std::chrono::milliseconds::zero() || context.now < received_at)
   {
     return false;
   }
   // Compare against the age cutoff: subtracting a very old receipt can overflow.
-  return context.now < std::chrono::steady_clock::time_point::min() + context.state_timeout ||
-         received_at >= context.now - context.state_timeout;
+  return context.now < std::chrono::steady_clock::time_point::min() + max_age ||
+         received_at >= context.now - max_age;
 }
 
 bool usable_state(const V3FrameContext & context)
 {
-  if (!context.state || !fresh_receipt(context.state->received_at, context)) return false;
+  if (!context.state || !fresh_receipt(context.state->received_at, context, context.state_timeout))
+  {
+    return false;
+  }
   const auto & state = context.state->state;
   return state.attitude_valid && unit_attitude(state.attitude) &&
          std::isfinite(state.raw_attitude_norm) &&
@@ -52,7 +60,13 @@ bool usable_pose(
 {
   return pose.vision_time_us == query && pose.pose_epoch == *frame.pose_epoch &&
          pose.clock_generation == context.clock_generation &&
-         unit_attitude(pose.attitude) && fresh_receipt(pose.received_at, context) &&
+         // 配帧姿态接收时刻天然老于回拨量(frame_exposure_lag_ms):查询时刻在
+         // 100ms 前,插值取的 after 样本 received_at 距 now ≈ lag。时效窗必须
+         // 覆盖回拨+插值跨度,否则回拨后配帧永远失败(20:58 台架:POSE_GRACE
+         // 11741 帧,串口/检测全正常)。最新 STATE 的新鲜度仍用 state_timeout。
+         unit_attitude(pose.attitude) &&
+         fresh_receipt(
+           pose.received_at, context, context.state_timeout + kMaximumSourceAge) &&
          std::isfinite(pose.yaw_rad) && std::isfinite(pose.pitch_down_rad) &&
          std::isfinite(pose.yaw_rate_rad_s) && std::isfinite(pose.pitch_down_rate_rad_s);
 }

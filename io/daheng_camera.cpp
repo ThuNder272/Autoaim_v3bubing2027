@@ -1,5 +1,6 @@
 #include "io/daheng_camera.hpp"
 
+#include <algorithm>
 #include <yaml-cpp/yaml.h>
 
 #ifdef SF2_HAVE_GALAXY
@@ -7,6 +8,10 @@
 #include "GXDef.h"
 #include "GxIAPI.h"
 #include "GxIAPILegacy.h"
+#endif
+
+#ifdef SF2_HAVE_HIKROBOT
+#include "MvCameraControl.h"
 #endif
 
 #include <filesystem>
@@ -19,6 +24,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sf2
@@ -174,6 +180,11 @@ public:
   std::vector<unsigned char> raw8_buffer;
   std::vector<unsigned char> rgb_buffer;
 #endif
+#ifdef SF2_HAVE_HIKROBOT
+  void * hik_device = nullptr;
+  bool hik_stream_on = false;
+  std::vector<unsigned char> hik_bgr_buffer;
+#endif
 };
 
 DahengCamera::DahengCamera(const std::string & config_path) : config_path_(config_path)
@@ -194,12 +205,36 @@ DahengCamera::DahengCamera(const std::string & config_path) : config_path_(confi
   image_width_ = yaml["camera"]["image_width"] ? yaml["camera"]["image_width"].as<int>() : 640;
   image_height_ = yaml["camera"]["image_height"] ? yaml["camera"]["image_height"].as<int>() : 640;
   frame_rate_ = yaml["camera"]["frame_rate"] ? yaml["camera"]["frame_rate"].as<int>() : 0;
+  if (yaml["camera"]["exposure_us"]) {
+    exposure_us_ = yaml["camera"]["exposure_us"].as<double>();
+  } else if (yaml["camera"]["exposure_ms"]) {
+    exposure_us_ = yaml["camera"]["exposure_ms"].as<double>() * 1000.0;
+  }
+  gain_ = yaml["camera"]["gain"] ? yaml["camera"]["gain"].as<double>() : 10.0;
+  offset_x_ = yaml["camera"]["offset_x"] ? yaml["camera"]["offset_x"].as<int>() : -1;
+  offset_y_ = yaml["camera"]["offset_y"] ? yaml["camera"]["offset_y"].as<int>() : -1;
+  frame_exposure_lag_ms_ = std::clamp(
+    yaml["camera"]["frame_exposure_lag_ms"] ? yaml["camera"]["frame_exposure_lag_ms"].as<int>() : 0,
+    0, 500);
+  file_realtime_pace_ =
+    yaml["camera"]["file_realtime_pace"] ? yaml["camera"]["file_realtime_pace"].as<bool>() : true;
 
   impl_ = std::make_unique<Impl>();
 
   if (!source_path_.empty() && !daheng_config_path_.empty()) {
     std::cout << "[camera] source file is set; Daheng config will be ignored: "
               << daheng_config_path_ << std::endl;
+  }
+
+  const bool prefer_hik = (driver_ == "hik" || driver_ == "hikrobot") && source_path_.empty();
+  if (prefer_hik) {
+    if (open_hikrobot_capture()) {
+      using_fallback_ = false;
+      return;
+    }
+    if (!allow_opencv_fallback_) {
+      throw std::runtime_error("failed to open Hikrobot camera and OpenCV fallback is disabled");
+    }
   }
 
   const bool prefer_daheng = driver_ == "daheng" && source_path_.empty();
@@ -231,6 +266,17 @@ DahengCamera::~DahengCamera()
   }
   GXCloseLib();
 #endif
+#ifdef SF2_HAVE_HIKROBOT
+  if (impl_ && impl_->hik_stream_on && impl_->hik_device != nullptr) {
+    MV_CC_StopGrabbing(impl_->hik_device);
+    impl_->hik_stream_on = false;
+  }
+  if (impl_ && impl_->hik_device != nullptr) {
+    MV_CC_CloseDevice(impl_->hik_device);
+    MV_CC_DestroyHandle(impl_->hik_device);
+    impl_->hik_device = nullptr;
+  }
+#endif
   if (capture_.isOpened()) {
     capture_.release();
   }
@@ -244,6 +290,16 @@ bool DahengCamera::read(cv::Mat & image, std::chrono::steady_clock::time_point &
     auto status = GXDQBuf(impl_->device, &frame, 1000);
     if (status != GX_STATUS_SUCCESS || frame == nullptr) {
       return false;
+    }
+    PGX_FRAME_BUFFER newer = nullptr;
+    while (GXDQBuf(impl_->device, &newer, 0) == GX_STATUS_SUCCESS && newer != nullptr) {
+      if (newer->nStatus == GX_FRAME_STATUS_SUCCESS) {
+        GXQBuf(impl_->device, frame);
+        frame = newer;
+      } else {
+        GXQBuf(impl_->device, newer);
+      }
+      newer = nullptr;
     }
     if (frame->nStatus != GX_FRAME_STATUS_SUCCESS) {
       GXQBuf(impl_->device, frame);
@@ -291,8 +347,63 @@ bool DahengCamera::read(cv::Mat & image, std::chrono::steady_clock::time_point &
       return false;
     }
     // Host receipt/conversion completion time, NOT the sensor exposure time.
-    // An exposure-clock mapping remains a separate physical calibration gate.
-    timestamp = std::chrono::steady_clock::now();
+    // Roll back by the calibrated exposure lag so pose matching interpolates
+    // the attitude at exposure; without it the used attitude leads the image
+    // by ω·lag and world-frame observations drift with gimbal motion
+    // (03:48 bench: stationary target bearing tracked pose_yaw 1:1, gimbal
+    // pursuit loop 14°→40° until target left the frame).
+    timestamp = std::chrono::steady_clock::now() -
+                std::chrono::milliseconds(frame_exposure_lag_ms_);
+    return true;
+  }
+#endif
+
+#ifdef SF2_HAVE_HIKROBOT
+  if (!using_fallback_ && impl_ && impl_->hik_device != nullptr && impl_->hik_stream_on) {
+    MV_FRAME_OUT frame{};
+    auto ret = MV_CC_GetImageBuffer(impl_->hik_device, &frame, 1000);
+    if (ret != MV_OK || frame.pBufAddr == nullptr) {
+      return false;
+    }
+    MV_FRAME_OUT newer{};
+    while (MV_CC_GetImageBuffer(impl_->hik_device, &newer, 0) == MV_OK && newer.pBufAddr != nullptr) {
+      MV_CC_FreeImageBuffer(impl_->hik_device, &frame);
+      frame = newer;
+      std::memset(&newer, 0, sizeof(newer));
+    }
+
+    const int width = static_cast<int>(frame.stFrameInfo.nWidth);
+    const int height = static_cast<int>(frame.stFrameInfo.nHeight);
+    bool converted = false;
+    if (width > 0 && height > 0) {
+      if (frame.stFrameInfo.enPixelType == PixelType_Gvsp_BGR8_Packed) {
+        image = cv::Mat(height, width, CV_8UC3, frame.pBufAddr).clone();
+        converted = !image.empty();
+      } else {
+        const size_t dst_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+        impl_->hik_bgr_buffer.resize(dst_size);
+        MV_CC_PIXEL_CONVERT_PARAM cvt_param{};
+        cvt_param.nWidth = frame.stFrameInfo.nWidth;
+        cvt_param.nHeight = frame.stFrameInfo.nHeight;
+        cvt_param.pSrcData = frame.pBufAddr;
+        cvt_param.nSrcDataLen = frame.stFrameInfo.nFrameLen;
+        cvt_param.enSrcPixelType = frame.stFrameInfo.enPixelType;
+        cvt_param.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
+        cvt_param.pDstBuffer = impl_->hik_bgr_buffer.data();
+        cvt_param.nDstBufferSize = static_cast<unsigned int>(dst_size);
+        if (MV_CC_ConvertPixelType(impl_->hik_device, &cvt_param) == MV_OK) {
+          image = cv::Mat(height, width, CV_8UC3, impl_->hik_bgr_buffer.data()).clone();
+          converted = !image.empty();
+        }
+      }
+    }
+
+    MV_CC_FreeImageBuffer(impl_->hik_device, &frame);
+    if (!converted || image.empty()) {
+      return false;
+    }
+    timestamp = std::chrono::steady_clock::now() -
+                std::chrono::milliseconds(frame_exposure_lag_ms_);
     return true;
   }
 #endif
@@ -301,7 +412,14 @@ bool DahengCamera::read(cv::Mat & image, std::chrono::steady_clock::time_point &
     return false;
   }
   if (capture_.read(image) && !image.empty()) {
-    timestamp = opened_from_file_ ? compute_file_timestamp() : std::chrono::steady_clock::now();
+    if (opened_from_file_) {
+      reset_file_time_origin_if_needed();
+      timestamp = compute_file_timestamp();
+      pace_file_replay(timestamp);
+    } else {
+      timestamp = std::chrono::steady_clock::now() -
+                  std::chrono::milliseconds(frame_exposure_lag_ms_);
+    }
     return true;
   }
   if (opened_from_file_ && !source_path_.empty()) {
@@ -309,7 +427,9 @@ bool DahengCamera::read(cv::Mat & image, std::chrono::steady_clock::time_point &
     last_file_media_time_s_ = 0.0;
     capture_.release();
     if (open_opencv_capture() && capture_.read(image) && !image.empty()) {
+      reset_file_time_origin_if_needed();
       timestamp = compute_file_timestamp();
+      pace_file_replay(timestamp);
       return true;
     }
   }
@@ -330,6 +450,7 @@ bool DahengCamera::open_opencv_capture()
     opened_from_file_ = false;
     capture_.open(opencv_camera_id_);
   }
+
   if (!capture_.isOpened()) {
     return false;
   }
@@ -344,11 +465,9 @@ bool DahengCamera::open_opencv_capture()
       capture_.set(cv::CAP_PROP_FPS, frame_rate_);
     }
   } else {
-    if (file_time_origin_ == std::chrono::steady_clock::time_point::min()) {
-      file_time_origin_ = std::chrono::steady_clock::now();
-      file_time_offset_s_ = 0.0;
-      last_file_media_time_s_ = 0.0;
-    }
+    // 时间原点推迟到首帧读取(reset_file_time_origin_if_needed):capture
+    // 打开与首帧之间隔着引擎加载等一次性开销(实测 ~0.9s),若以打开时刻
+    // 为原点,离线帧一出生就超出 v3 流水线 200ms 新鲜度门槛而全部丢弃
     const auto capture_fps = capture_.get(cv::CAP_PROP_FPS);
     const auto effective_fps = capture_fps > 1.0 ? capture_fps : static_cast<double>(frame_rate_);
     if (effective_fps > 1.0) {
@@ -381,6 +500,32 @@ std::chrono::steady_clock::time_point DahengCamera::compute_file_timestamp()
   const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
     std::chrono::duration<double>(file_time_offset_s_ + media_time_s));
   return file_time_origin_ + offset;
+}
+
+void DahengCamera::reset_file_time_origin_if_needed()
+{
+  if (file_time_origin_ == std::chrono::steady_clock::time_point::min()) {
+    file_time_origin_ = std::chrono::steady_clock::now();
+    file_time_offset_s_ = 0.0;
+    last_file_media_time_s_ = 0.0;
+  }
+}
+
+void DahengCamera::pace_file_replay(
+  const std::chrono::steady_clock::time_point & media_timestamp)
+{
+  if (!file_realtime_pace_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (media_timestamp > now) {
+    std::this_thread::sleep_until(media_timestamp);
+    return;
+  }
+  // 处理跟不上媒体节奏(如推理慢于视频帧率)时,帧龄会单调累积并超出
+  // v3 流水线的新鲜度门槛;重锚时间线把欠账压回阈值内,回放节奏不破坏
+  const auto behind = now - media_timestamp;
+  if (behind > std::chrono::milliseconds(20)) {
+    file_time_origin_ += behind;
+  }
 }
 
 bool DahengCamera::open_daheng_capture()
@@ -444,6 +589,95 @@ bool DahengCamera::open_daheng_capture()
   }
   impl_->stream_on = true;
   std::cout << "[camera] Daheng camera opened" << std::endl;
+  return true;
+#endif
+}
+
+bool DahengCamera::open_hikrobot_capture()
+{
+#ifndef SF2_HAVE_HIKROBOT
+  std::cerr << "[camera] Hikrobot MVS SDK not available, using OpenCV fallback" << std::endl;
+  return false;
+#else
+  MV_CC_DEVICE_INFO_LIST device_list{};
+  auto ret = MV_CC_EnumDevices(MV_USB_DEVICE, &device_list);
+  if (ret != MV_OK || device_list.nDeviceNum == 0) {
+    std::cerr << "[camera] no Hikrobot USB device found (ret=" << std::hex << ret << std::dec << ")" << std::endl;
+    return false;
+  }
+
+  unsigned int selected_idx = 0;
+  for (unsigned int i = 0; i < device_list.nDeviceNum; ++i) {
+    const auto * info = device_list.pDeviceInfo[i];
+    if (info != nullptr && info->nTLayerType == MV_USB_DEVICE) {
+      const char * model = reinterpret_cast<const char *>(info->SpecialInfo.stUsb3VInfo.chModelName);
+      const char * sn = reinterpret_cast<const char *>(info->SpecialInfo.stUsb3VInfo.chSerialNumber);
+      std::cout << "[camera] enumerated Hikrobot[" << i << "] model=" << model << " sn=" << sn << std::endl;
+      if (!daheng_sn_.empty() && std::string(sn).find(daheng_sn_) != std::string::npos) {
+        selected_idx = i;
+      }
+    }
+  }
+
+  ret = MV_CC_CreateHandle(&impl_->hik_device, device_list.pDeviceInfo[selected_idx]);
+  if (ret != MV_OK || impl_->hik_device == nullptr) {
+    std::cerr << "[camera] MV_CC_CreateHandle failed: 0x" << std::hex << ret << std::dec << std::endl;
+    return false;
+  }
+
+  ret = MV_CC_OpenDevice(impl_->hik_device);
+  if (ret != MV_OK) {
+    std::cerr << "[camera] MV_CC_OpenDevice failed: 0x" << std::hex << ret << std::dec << std::endl;
+    MV_CC_DestroyHandle(impl_->hik_device);
+    impl_->hik_device = nullptr;
+    return false;
+  }
+
+  // Reset offsets before setting ROI dimensions
+  MV_CC_SetIntValue(impl_->hik_device, "OffsetX", 0);
+  MV_CC_SetIntValue(impl_->hik_device, "OffsetY", 0);
+  if (image_width_ > 0 && image_height_ > 0) {
+    MVCC_INTVALUE w_info{}, h_info{};
+    if (MV_CC_GetIntValue(impl_->hik_device, "Width", &w_info) == MV_OK &&
+        MV_CC_GetIntValue(impl_->hik_device, "Height", &h_info) == MV_OK) {
+      const unsigned int target_w = std::min<unsigned int>(static_cast<unsigned int>(image_width_), w_info.nMax);
+      const unsigned int target_h = std::min<unsigned int>(static_cast<unsigned int>(image_height_), h_info.nMax);
+      MV_CC_SetIntValue(impl_->hik_device, "Width", target_w);
+      MV_CC_SetIntValue(impl_->hik_device, "Height", target_h);
+      const unsigned int ox = offset_x_ >= 0
+        ? static_cast<unsigned int>(offset_x_)
+        : ((w_info.nMax - target_w) / 2u) & ~3u;
+      const unsigned int oy = offset_y_ >= 0
+        ? static_cast<unsigned int>(offset_y_)
+        : ((h_info.nMax - target_h) / 2u) & ~3u;
+      MV_CC_SetIntValue(impl_->hik_device, "OffsetX", ox);
+      MV_CC_SetIntValue(impl_->hik_device, "OffsetY", oy);
+      std::cout << "[camera] Hikrobot ROI: " << target_w << "x" << target_h
+                << " offset=(" << ox << "," << oy << ")" << std::endl;
+    }
+  }
+
+  MV_CC_SetEnumValue(impl_->hik_device, "BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_ONCE);
+  MV_CC_SetEnumValue(impl_->hik_device, "ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
+  MV_CC_SetEnumValue(impl_->hik_device, "GainAuto", MV_GAIN_MODE_OFF);
+  MV_CC_SetFloatValue(impl_->hik_device, "ExposureTime", static_cast<float>(exposure_us_));
+  MV_CC_SetFloatValue(impl_->hik_device, "Gain", static_cast<float>(gain_));
+  if (frame_rate_ > 0) {
+    MV_CC_SetBoolValue(impl_->hik_device, "AcquisitionFrameRateEnable", true);
+    MV_CC_SetFloatValue(impl_->hik_device, "AcquisitionFrameRate", static_cast<float>(frame_rate_));
+  }
+
+  ret = MV_CC_StartGrabbing(impl_->hik_device);
+  if (ret != MV_OK) {
+    std::cerr << "[camera] MV_CC_StartGrabbing failed: 0x" << std::hex << ret << std::dec << std::endl;
+    MV_CC_CloseDevice(impl_->hik_device);
+    MV_CC_DestroyHandle(impl_->hik_device);
+    impl_->hik_device = nullptr;
+    return false;
+  }
+  impl_->hik_stream_on = true;
+  std::cout << "[camera] Hikrobot camera opened (exposure_us=" << exposure_us_
+            << ", gain=" << gain_ << ")" << std::endl;
   return true;
 #endif
 }

@@ -71,7 +71,8 @@ def main():
     per_img = []
     for i in range(len(objpoints)):
         proj, _ = cv2.projectPoints(objpoints[i], rvecs[i], tvecs[i], K, dist)
-        per_img.append(cv2.norm(imgpoints[i], proj, cv2.NORM_L2) /
+        per_img.append(cv2.norm(imgpoints[i].reshape(-1, 2),
+                                proj.reshape(-1, 2), cv2.NORM_L2) /
                        len(proj))
     print(f"\n有效图像: {len(used)}/{len(files)}  总体 RMS: {rms:.3f}px  "
           f"单图重投影误差: mean={np.mean(per_img):.2f}px max={np.max(per_img):.2f}px")

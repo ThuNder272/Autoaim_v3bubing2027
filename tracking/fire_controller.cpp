@@ -51,6 +51,10 @@ FireController::FireController(const std::string & config_path)
     std::max(0.0, read_fire_double(yaml, "max_gimbal_rate_dps", 10.0));
   yaw_tolerance_rad_ =
     std::max(0.0, read_fire_double(yaml, "yaw_tolerance_deg", 1.0)) * kRadPerDeg;
+  yaw_tolerance_m_ =
+    std::max(0.0, read_fire_double(yaml, "yaw_tolerance_m", 0.0));
+  tolerance_max_distance_m_ =
+    std::max(0.5, read_fire_double(yaml, "tolerance_max_distance_m", 5.0));
   pitch_tolerance_rad_ =
     std::max(0.0, read_fire_double(yaml, "pitch_tolerance_deg", 1.0)) * kRadPerDeg;
   max_gimbal_rate_rad_s_ = max_gimbal_rate_dps * kRadPerDeg;
@@ -66,6 +70,20 @@ constexpr std::uint16_t kV3UnsafeFlags =
   GIMBAL_V3_LITE_STATUS_WATCHDOG_HOLD |
   GIMBAL_V3_LITE_STATUS_MECHANICAL_LIMIT |
   GIMBAL_V3_LITE_STATUS_REFERENCE_TIME_FAULT;
+}
+
+double FireController::effective_yaw_tolerance_rad(
+  const std::optional<double> target_distance_m) const
+{
+  if (
+    yaw_tolerance_m_ > 0.0 && target_distance_m.has_value() &&
+    std::isfinite(*target_distance_m) && *target_distance_m > 0.05)
+  {
+    const double clamped_distance_m =
+      std::clamp(*target_distance_m, 0.5, tolerance_max_distance_m_);
+    return std::atan2(yaw_tolerance_m_, clamped_distance_m);
+  }
+  return yaw_tolerance_rad_;
 }
 
 bool FireController::v3_fire_safe(
@@ -99,7 +117,7 @@ bool FireController::v3_fire_safe(
          state.command_age_ms <= v3_state_timeout_ms_ &&
          state.control_mode == GIMBAL_V3_LITE_MODE_TRACK &&
          (state.status_flags & kV3UnsafeFlags) == 0u &&
-         std::abs(yaw_error) <= yaw_tolerance_rad_ &&
+         std::abs(yaw_error) <= effective_yaw_tolerance_rad(input.target_distance_m) &&
          std::abs(pitch_error) <= pitch_tolerance_rad_ &&
          std::abs(state.yaw_rate_rad_s) <= max_gimbal_rate_rad_s_ &&
          std::abs(state.pitch_down_rate_rad_s) <= max_gimbal_rate_rad_s_;
@@ -170,7 +188,7 @@ FireDecision FireController::decide_v3(
   } else if ((input.state->status_flags & kV3UnsafeFlags) != 0u) {
     reset("ec_fault");
   } else if (
-    std::abs(decision.yaw_error_rad) > yaw_tolerance_rad_ ||
+    std::abs(decision.yaw_error_rad) > effective_yaw_tolerance_rad(input.target_distance_m) ||
     std::abs(decision.pitch_error_rad) > pitch_tolerance_rad_)
   {
     reset("position_error");

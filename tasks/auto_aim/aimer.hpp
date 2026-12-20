@@ -59,6 +59,7 @@ public:
   std::vector<AimPoint> debug_candidate_points;
   std::vector<AimTrajectory> debug_candidate_trajectories;
   bool debug_spin_mode = false;
+  bool debug_fire_inhibited = false;
   explicit Aimer(const std::string & config_path);
   static double catch_up_horizon_s(
     std::chrono::steady_clock::time_point frame_timestamp,
@@ -80,15 +81,25 @@ private:
   double comming_angle_;
   double leaving_angle_;
   int lock_id_ = -1;
+  int spin_prev_id_ = -1;
+  std::chrono::steady_clock::time_point spin_switch_time_{};
   double high_speed_delay_time_;
   double low_speed_delay_time_;
   double decision_speed_;
   double spin_enter_speed_ = 2.0;
   double spin_exit_speed_ = 1.5;
+  double window_hysteresis_ = 0.0;
+  bool attack_preaim_ = false;
+  double preaim_window_rad_ = 25.0 / 57.3;
+  double degraded_angle_speed_ = 0.0;
+  double fire_shoot_delay_s_ = 0.0;
   bool spin_mode_ = false;
   tools::TrajectoryConfig trajectory_config_ {};
 
-  std::vector<int> rank_armor_ids(const Target & target);
+  std::vector<int> rank_armor_ids(
+    const Target & target, std::chrono::steady_clock::time_point timestamp);
+  Eigen::Vector4d apply_spin_aim_constraint(
+    const Target & target, const Eigen::Vector4d & raw_xyza) const;
   AimPoint build_preview_point(
     const Target & predicted_target, const std::vector<int> & ranked_ids) const;
   AimPoint solve_aim_point(

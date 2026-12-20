@@ -101,6 +101,11 @@ struct DebugFrameState
   bool selected_observation_pnp_valid = false;
   double selected_observation_pnp_error = -1.0;
   bool selected_observation_used_bbox_fallback = false;
+  double selected_observation_world_x = 0.0;
+  double selected_observation_world_y = 0.0;
+  double selected_observation_world_z = 0.0;
+  double ekf_z = 0.0;
+  double ekf_vz = 0.0;
   double aim_distance_m = 0.0;
   double aim_pitch_drop_rad = 0.0;
   double transport_latency_ms = -1.0;

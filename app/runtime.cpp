@@ -45,6 +45,10 @@ Runtime::Runtime(const std::string & config_path, const std::string & enemy_colo
       std::chrono::milliseconds(config_.v3_state_timeout_ms),
       std::chrono::milliseconds(100), std::function<void()>{}, 128,
       std::chrono::milliseconds(config_.v3_aim_grace_timeout_ms));
+    v3_publisher_->set_aim_slew_limits(
+      config_.v3_aim_slew_pitch_dps, config_.v3_aim_slew_yaw_dps);
+    v3_publisher_->set_aim_pitch_limits(
+      config_.v3_aim_pitch_min_deg, config_.v3_aim_pitch_max_deg);
   }
 }
 
@@ -73,6 +77,21 @@ RuntimeConfig Runtime::load_config(const std::string & config_path) const
     cfg.v3_aim_grace_timeout_ms = static_cast<std::uint16_t>(
       std::clamp(yaml["serial"]["aim_grace_timeout_ms"].as<int>(), 0, 65535));
   }
+  if (yaml["serial"]["aim_slew_pitch_dps"]) {
+    cfg.v3_aim_slew_pitch_dps = std::max(0.0, yaml["serial"]["aim_slew_pitch_dps"].as<double>());
+  }
+  if (yaml["serial"]["aim_slew_yaw_dps"]) {
+    cfg.v3_aim_slew_yaw_dps = std::max(0.0, yaml["serial"]["aim_slew_yaw_dps"].as<double>());
+  }
+  if (yaml["serial"]["aim_pitch_min_deg"]) {
+    cfg.v3_aim_pitch_min_deg = yaml["serial"]["aim_pitch_min_deg"].as<double>();
+  }
+  if (yaml["serial"]["aim_pitch_max_deg"]) {
+    cfg.v3_aim_pitch_max_deg = yaml["serial"]["aim_pitch_max_deg"].as<double>();
+  }
+  if (!(cfg.v3_aim_pitch_min_deg < cfg.v3_aim_pitch_max_deg)) {
+    throw std::runtime_error("serial.aim_pitch_min_deg must be < serial.aim_pitch_max_deg");
+  }
   if (yaml["serial"]["fixed_bullet_speed"]) {
     cfg.fixed_bullet_speed_m_s = yaml["serial"]["fixed_bullet_speed"].as<double>();
   }
@@ -98,8 +117,13 @@ RuntimeConfig Runtime::load_config(const std::string & config_path) const
     cfg.window_scale = 4.0;
   }
   cfg.max_frames = yaml["runtime"]["max_frames"] ? yaml["runtime"]["max_frames"].as<int>() : 0;
+  cfg.display_stride = yaml["runtime"]["display_stride"] ? yaml["runtime"]["display_stride"].as<int>() : 1;
+  if (cfg.display_stride < 1) {
+    cfg.display_stride = 1;
+  }
   cfg.show_tx = yaml["runtime"]["show_tx"] ? yaml["runtime"]["show_tx"].as<bool>() : true;
   cfg.show_debug_text = yaml["runtime"]["show_debug_text"] ? yaml["runtime"]["show_debug_text"].as<bool>() : true;
+  cfg.show_model_plates = yaml["runtime"]["show_model_plates"] ? yaml["runtime"]["show_model_plates"].as<bool>() : false;
   cfg.profile_timing = yaml["runtime"]["profile_timing"] ? yaml["runtime"]["profile_timing"].as<bool>() : false;
   cfg.profile_interval = yaml["runtime"]["profile_interval"] ? yaml["runtime"]["profile_interval"].as<int>() : 60;
   cfg.lost_threshold =
@@ -147,6 +171,17 @@ int Runtime::run()
     return context;
   };
 
+  struct PendingAsyncFrame
+  {
+    cv::Mat frame;
+    std::chrono::steady_clock::time_point timestamp {};
+    std::uint64_t frame_id = 0;
+    V3FrameContext capture_context {};
+    vision::YoloDetector::AsyncTicket ticket {};
+  };
+  std::optional<PendingAsyncFrame> pending_async;
+  const bool use_async_detector = detector_.supports_async();
+
   while (true) {
     if (config_.max_frames > 0 && frame_index_ >= static_cast<std::uint64_t>(config_.max_frames)) {
       break;
@@ -155,7 +190,7 @@ int Runtime::run()
     const auto loop_start = std::chrono::steady_clock::now();
     // Capture generation/epoch before acquisition; inference cannot relabel an
     // image collected under an older clock mapping as a new observation.
-    const auto capture_context = read_v3_context();
+    auto capture_context = read_v3_context();
     cv::Mat frame;
     std::chrono::steady_clock::time_point timestamp;
     if (!camera_.read(frame, timestamp)) {
@@ -164,8 +199,35 @@ int Runtime::run()
     profiler_.tick_fps();
     ++frame_index_;
     session_recorder_.write_frame(frame_index_, timestamp, frame);
-    const auto capture_frame_id = frame_index_;
-    const auto capture_timestamp = timestamp;
+    auto capture_frame_id = frame_index_;
+    auto capture_timestamp = timestamp;
+    std::vector<vision::Detection2D> detections;
+    if (use_async_detector) {
+      auto ticket = detector_.submit_async(frame);
+      if (pending_async.has_value()) {
+        PendingAsyncFrame current = std::move(*pending_async);
+        pending_async = PendingAsyncFrame{
+          frame, timestamp, capture_frame_id, capture_context, std::move(ticket)};
+        frame = std::move(current.frame);
+        timestamp = current.timestamp;
+        capture_frame_id = current.frame_id;
+        capture_timestamp = current.timestamp;
+        capture_context = current.capture_context;
+        detections = detector_.wait_async(current.ticket);
+      } else if (
+        config_.max_frames <= 0 ||
+        frame_index_ < static_cast<std::uint64_t>(config_.max_frames))
+      {
+        pending_async = PendingAsyncFrame{
+          frame, timestamp, capture_frame_id, capture_context, std::move(ticket)};
+        continue;
+      } else {
+        detections = detector_.wait_async(ticket);
+      }
+    } else {
+      detections = detector_.detect(frame);
+    }
+
     auto source_frame_id = capture_frame_id;
     std::optional<io::GimbalV3Pose> v3_pose;
     std::optional<io::GimbalV3StateSample> v3_state_sample;
@@ -177,7 +239,6 @@ int Runtime::run()
       std::chrono::duration_cast<std::chrono::microseconds>(timestamp.time_since_epoch()).count());
     double bullet_speed_m_s = config_.fixed_bullet_speed_m_s;
 
-    auto detections = detector_.detect(frame);
     auto detector_total_ms = detector_.last_total_ms();
     auto detector_pre_ms = detector_.last_preprocess_ms();
     auto detector_forward_ms = detector_.last_forward_ms();
@@ -271,6 +332,11 @@ int Runtime::run()
     debug_state.selected_observation_pnp_error = track_result.selected_observation_pnp_error;
     debug_state.selected_observation_used_bbox_fallback =
       track_result.selected_observation_used_bbox_fallback;
+    debug_state.selected_observation_world_x = track_result.selected_observation_world_x;
+    debug_state.selected_observation_world_y = track_result.selected_observation_world_y;
+    debug_state.selected_observation_world_z = track_result.selected_observation_world_z;
+    debug_state.ekf_z = track_result.ekf_z;
+    debug_state.ekf_vz = track_result.ekf_vz;
     debug_state.aim_distance_m = track_result.aim_distance_m;
     debug_state.aim_pitch_drop_rad = track_result.aim_pitch_drop_rad;
     debug_state.uart_open = true;
@@ -343,8 +409,12 @@ int Runtime::run()
         v3_state->attitude_valid)
       {
         if (v3_pose_usable) {
-          desired_reference = v3_policy_.make_state_hold(*v3_state);
-          debug_state.status = "HOLD";
+          // 跟踪器闪断(检测模糊)但姿态流健康:grace 窗内保持上一份瞄准参考,
+          // 不降级为"当前姿态保持"。降级会让参考在瞄准角与当前姿态间以
+          // ~10Hz 方波切换(2026-10-28 02:20 实测 tv 翻转 11.6次/s,pitch
+          // 参考 std 3.5~8°,电控忠实执行→云台拍动→模糊→更多闪断,自持)。
+          pose_grace_hold = true;
+          debug_state.status = "TRACK_GRACE";
         } else {
           // Pose stream healthy, frame pose not: hold the last aim for the
           // grace window (FIRE stays low) rather than yanking the reference
@@ -364,11 +434,13 @@ int Runtime::run()
             desired_reference->target_valid ? track_result.aim_command_armor_id : -1,
             desired_reference->target_valid ? track_result.absolute_aim_point : std::nullopt,
             v3_context.clock_generation,
-            desired_reference->target_valid && track_result.aim_source == "predicted"});
+            desired_reference->target_valid &&
+              (track_result.aim_source == "predicted" || track_result.fire_inhibited)});
         debug_state.has_target = desired_reference->target_valid;
         debug_state.yaw_deg = desired_reference->yaw_rad * 180.0 / std::numbers::pi;
-        debug_state.pitch_deg =
-          -desired_reference->pitch_down_rad * 180.0 / std::numbers::pi;
+        debug_state.pitch_deg = std::clamp(
+          -desired_reference->pitch_down_rad * 180.0 / std::numbers::pi,
+          config_.v3_aim_pitch_min_deg, config_.v3_aim_pitch_max_deg);
       } else if (pose_grace_hold) {
         v3_publisher_->hold_last_aim();
       } else {
@@ -425,11 +497,15 @@ int Runtime::run()
       debug_state.transport_latency_ms);
 
     double draw_ms = 0.0;
-    if (config_.show_window) {
+    const bool render_this_frame =
+      config_.display_stride <= 1 ||
+      ((source_frame_id - 1) % static_cast<std::uint64_t>(config_.display_stride) == 0);
+    if (config_.show_window && render_this_frame) {
       const auto draw_start = std::chrono::steady_clock::now();
       const DisplayConfig disp_cfg{
         config_.show_debug_text,
         config_.show_tx,
+        config_.show_model_plates,
         config_.window_name
       };
       display::draw_overlay(frame, detections, track_result, debug_state, disp_cfg, profiler_.fps_value());
@@ -483,6 +559,11 @@ int Runtime::run()
     };
     profiler_.accumulate(timings);
     profiler_.report_if_needed(config_.profile_timing, config_.profile_interval);
+  }
+
+  if (pending_async.has_value()) {
+    (void)detector_.wait_async(pending_async->ticket);
+    pending_async.reset();
   }
 
   if (v3_publisher_) {

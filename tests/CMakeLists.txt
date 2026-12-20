@@ -52,6 +52,10 @@ add_sf2_test(test_v3_frame_pipeline sf2_app)
 add_sf2_test(test_v3_runtime_pipeline sf2_app)
 add_sf2_test(test_v3_command_publisher sf2_app util)
 add_sf2_test(test_v3_lite_runtime_policy sf2_app)
+add_sf2_test(test_infantry_hik_config_sim sf2_tracking sf2_auto_aim)
+target_compile_definitions(test_infantry_hik_config_sim PRIVATE
+  SF2_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
 # Unit tests are added here as modules are split out (see plan phases 1-4):
 #   add_sf2_test(test_math_tools        sf2_tools)
 #   add_sf2_test(test_tracker_state     sf2_auto_aim)

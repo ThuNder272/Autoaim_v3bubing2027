@@ -12,6 +12,45 @@
 
 ## [Unreleased]
 
+### Added
+
+- 离线回放：`run_offline_video.sh` + `configs/offline_test_videos.yaml` + `tools/v3_pose_sim.py`——用录像离线跑整条 v3-lite 流水线（无相机、无 C 板）。v3 链路要求真实 tty 且姿态流+时钟同步齐备（否则跟踪全程 `v3_pose_pending`、无预测框），模拟器在自建 PTY 上应答 SYNC_REQUEST 并 200Hz 下发静止姿态 POSE；帧编码与 `comm_latency_lab` 探针逐字节对齐
+- 离线回放：`camera.file_realtime_pace`(缺省 true)——文件回放按媒体时间实时配速，处理跟不上媒体节奏时重锚时间线（欠账 >20ms 即回收）；时间原点从 capture 打开推迟到首帧读取。此前离线帧一出生就带 ~0.9s 引擎加载龄且随处理漂移增大，全部超出 200ms 新鲜度门槛被丢弃（60 帧验证：修复前 0 帧可瞄，修复后 95/107 帧 tracking、延迟中位 30ms）
+
+- 可观测性：FrameTrace 新增 `obs_world_x/y/z`(每次 EKF 更新消费的装甲板原始未滤波世界坐标)与 `ekf_z`/`ekf_vz` 列——把观测层污染与滤波/选择层问题分开定位(2026-10-28 台架:基线数据显示 PnP 距离/高度观测噪声 ±0.3m,基线滤波器原样放行,vz 学出 ±4.7m/s 假垂直速度经提前时域放大成 pitch 参考 ±5~10° 摆动)
+
+### Changed
+- 跟踪：瞄准层 z 锚定(`aim_z_anchor_`)——瞄准消费面(armor_xyza_list)的 z 与滤波 z 解耦,锚点每帧最多移动 1.5cm。运动模糊/斜视角下 PnP 的 z 多模态翻转(±0.9m)会以 0.3~0.5m/帧爬行穿透一切 EKF 防护(z 门只挡跳变挡不住爬行),锚定后 z 疯摆 ±0.5m 时瞄准 z 波动 ±0.8cm(5m 处 pitch 0.09°),真高变化 0.5m 约 0.35s 跟平
+
+- 跟踪：z 一致性门——成熟滤波器对 |obs_z-z|>0.6m 的观测整帧拒收(RPS26 生产实践同族);无种子重锁 P0_z 0.09→0.01(与种子路径一致,首帧增益 0.47→0.09)。23:00 台架:云台摆动→斜视角/模糊→PnP z 多模态 ±0.9m 翻转→ekf_z 每帧跳 0.3~0.5m、vz 撞满钳幅、pitch 参考 ±9°(slew 限幅满负荷仍压不住幅度)——毒源直接拒收
+
+- 串口：瞄准参考 slew 限幅(`serial.aim_slew_pitch_dps/yaw_dps`,台架 30/90,0=禁用)——z 噪声→pitch 指令低频摆→云台摆→运动模糊→检测闪断→TRACK_GRACE 冻结/恢复跳变的自持循环,从指令出口限速压制(specific_fire 生产实践 max_pitch_rate 同款);yaw 差按最短弧处理避免 ±π 缝隙拖行,仅 control_enable 时生效
+
+- 跟踪：z 接力窗口 0.5→60s(等效长期保留上次收敛高度)——归中/扫描后重锁普遍超窗,种子过期后 z 从单帧 PnP(±0.1m 噪声)收敛,q_z=0.001 下要数秒,红框竖直爬行(22:02/22:16 台架:|dy| p90 28→40px);高度是缓变量,上次收敛值永远优于单帧噪声,epoch 变化自然换世界系
+- 跟踪：ekf_process_noise_z 0.005→0.001(RPS 生产值)——静态跟踪段 ekf_z std 4.8cm 经距离折算成 pitch 指令 ±0.55° 低频摆动,云台 1:1 忠实执行成上下抖(22:02 台架:cmd std 0.46° vs 云台 std 0.49°);q_z 收紧后 z 对 ±0.1m 观测噪声的穿透减半
+
+- 串口：COMMAND 的 reference_time 从帧时刻改为发送时刻——帧时间戳回拨 ~250ms 后,沿帧时刻的参考时间比电控收到时刻老一个回拨量,电控 ±50ms 参考时间窗判 REFERENCE_TIME_FAULT,target_active 恒 0,云台永远进不了 TRACK 卡在 SCAN 扫描(21:40 台架:mode 全程 SCAN/MANUAL_IDLE,TRACK 零次)
+
+- 跟踪：z 接力先验 P_z 2.5e-3→0.01——防毒版收敛过慢,红框竖直爬行(21:40 台架:aim-bbox |dy| med 14px p90 36px,水平 |dx| 1px);0.01 首帧增益 ~0.1,毒 1.35m 首帧偏 13cm,百毫秒级收敛
+
+
+- 视觉时基：新增 `camera.frame_exposure_lag_ms`(台架 100)——`DahengCamera::read` 的帧时间戳是主机收帧时刻而非曝光时刻,配帧姿态系统性超前图像 ω·lag:云台转动时静止目标的世界方位观测被拖向转动方向,目标"越追越跑"(03:48 台架:云台 150dps 追击,bearing 14°→40° 一路上涨,目标被甩出画面;回归斜率 0.10°/dps → lag≈100ms)。这解释并包含此前全部"假速度/过冲/pitch 波动"症状——云台静止时一切正常(±0.01°),一动就失真
+- 视觉时基：`frame_exposure_lag_ms` 100→250——21:11 台架首轮干净标定(11088 样本,brg std 1.1°):回拨 100ms 后残留斜率 0.148°/dps,总滞后≈250ms(凌晨 03:48 的 100ms 估计出自 R²=0.28 的污染样本,作废);两道年龄预算同步:帧管线 200→400ms、跟踪会话 250→450ms
+- 帧管线：源帧陈旧上限 50→200ms(`kMaximumSourceAge`)——时间戳回拨 100ms 后新帧到达时"看起来"已有 100ms 岁,50ms 上限把全部帧当过期丢弃(03:58 标定台架:9449 帧全 lost 而 2787 帧带检测,观测全空)
+- 帧管线：配帧姿态的接收时效窗从 50ms(state_timeout)放宽到 state_timeout+200ms——查询时刻回拨 100ms 后,插值取的 after 样本 received_at 距 now ≈ 回拨量,50ms 窗让配帧永远失败(20:58 台架:串口/检测全正常,POSE_GRACE 11741 帧,预测框消失);最新 STATE 的新鲜度判定不变
+- 跟踪会话：配帧结果的年龄窗 50→250ms(`kMatchedAgeBudget`,V3TrackingSession::current 对帧时间戳与姿态接收时刻)——同一回拨连锁:配帧成功的帧到达时天然已带回拨年龄,50ms 窗永远拒绝(21:02 台架:同步/STATE/检测/发送全部正常仍 POSE_GRACE 全程);电控活性的 state_timeout 判定不变
+- 跟踪：EKF 角过程噪声随转速缩放——`v2_eff = v2·clamp(|ω|/2 rad/s, 0.05, 1)`。CYR 模型本意 a 的变化率=ω;常数大 Q(v2=16)下单板观测(a 本不可观)让 a/ω 随机游走出假转速 0.25~0.58 rad/s,板位预测(中心±r)漂移、关联槽位翻转(confirmed_armor_id 切换 202 次/63s),瞄准点跳 2r=90px——03:37 居中台架:检测框稳定 ±1px 而 aim_center 偏 90px 持续数百 ms,yaw 参考随之 4.7↔8.7° 摆
+- 跟踪：重锁 ω 先验收紧 P0_ω 9→0.25(普通/平衡兵种)——03:43 台架 18 次 |ω|>1 rad/s 爆发全部起于重锁后 6~15 帧:σ=3 rad/s 的先验让首个噪声朝向观测把 ω 冲高,高 ω 区角噪声缩放失效进入自持,板位漂移→跳变→丢锁;收紧后 ω 从重锁的 0 缓慢学出,真小陀螺重锁需几百 ms 学回转速
+- 跟踪：装甲板切换确认帧数 2→4(`target_switch_confirm_frames`)——槽位切换需要连续 4 帧证据,配合角噪声缩放压制单板场景的关联抖动
+- 恢复：TRACK/POSE grace 保持机制(runtime 路由、publisher `hold_last_aim()`/grace 窗口、配置 `serial.aim_grace_timeout_ms: 200`)——曾短暂移除以暴露电控丢失行为;电控侧已按协议把 target_valid=0 的响应从 MANUAL_IDLE 归中改为 HOLD 后,闪断期 target_valid 方波仍会带动云台停走切换,恢复 200ms 宽限让闪断期参考稳定在上一份瞄准角
+- 观测：距离噪声改用 RPS26 形式 `R_dist = k·d²·(偏角²+1)`(配置 `auto_aim.observation_distance_noise_k`,缺省 0.0125)——旧 log 公式在 4m 处 σ≈0.31m 过于信任 PnP
+- 跟踪：EKF vz 物理钳幅 ±0.5 m/s,台架配置 `ekf_process_noise_z: 0.4→0.05`——目标高度变化慢,重滤波(对照 RPS 生产配置 q_z=0.001;02:17 台架数据后收紧到 0.005:自动挡下 PnP 模糊噪声 ±0.4m 有时间相关性,q_z=0.05 时 ekf_z 仍逐帧跟随酿成 pitch 自持拍动)
+- 观测：方位/距离观测噪声按 PnP 重投影误差自适应(配置 `auto_aim.observation_pnp_noise_k`,缺省 2px,factor=1+(err/k)²,上限100)——静止干净帧紧信检测(实测 ±0.01m),模糊帧自动降权(同场方位噪声 p95 13°)
+- 跟踪：tracker 重建 z 接力——新滤波器高度继承上一滤波器 0.5s 内收敛值(`seed_height`),普通/平衡兵种 z 初始方差 1→0.09;不再吞首帧原始 PnP z,重建瞬间 z 不再整米级跳变(02:25 台架:检测崩溃期跟踪器反复重建,ekf_z 波动 0.72 反超 obs 0.57)
+- 跟踪：EKF vx/vy 物理钳幅 ±4 m/s——速度估计是提前量放大器,观测噪声学出的假速度从根上限住(2026-10-28 02:01 台架:单静止目标瞄准角 12↔23° 每秒多次跳变)
+- 跟踪：z 接力生效时同步收紧 z/vz 先验(`seed_height` 同时置 P_z=0.0025、P_vz=0.25)——03:00 台架 trace 显示 95s 内重锁 291 次(tracking 中位仅 99ms),40% 重锁首帧带 ±1~3m 毒 z;z 经 pitch+distance 间接观测(等效 σ≈0.3m),旧 P0_z=0.09 首帧增益 0.3-0.5 立刻洗掉接力值、P0_vz=4 让两帧差分把 vz 冲满 ±0.5 钳幅,毒 z 1.35m 折算 pitch 参考 16° 跳变→云台甩 300-500dps→模糊→再丢的自持循环;收紧后首帧增益 0.028,同毒观测首帧偏移仅 4cm
+
+
 待发布内容（对应 main 分支当前状态，计划版本号 `v1.2.0`，打 tag 时机由发布决策确定）。来源：三校开源对比（RPS / 奇点QD / 深大RP-26）后的升级计划，见 [docs/plans/upgrade-ballistic-tracking.md](docs/plans/upgrade-ballistic-tracking.md)。
 
 ### Added

@@ -1,0 +1,145 @@
+# 步兵 MER-131 PC 直连测试配置：C 板经 CH340 USB 串口线接电脑（/dev/ttyUSB0），
+# 引擎用本机 x86 TensorRT 构建的 assets/rm4pt_best.engine。
+# 协议与参数与哨兵 V3-lite 保持一致，仅切换为 MER-131 相机配置与内参。
+runtime:
+  show_window: true
+  window_name: "specific_fire_2_pc_live_mer131_v3_lite"
+  window_scale: 2.0
+  show_tx: true
+  show_debug_text: true
+  profile_timing: false
+  invert_yaw: false
+  invert_pitch: false
+
+camera:
+  driver: "daheng"
+  source: ""
+  daheng_config_path: ../assets/MER-131-210U3C(KE0220070351).txt
+  daheng_sn: ""
+  allow_opencv_fallback: false
+  opencv_id: 0
+  image_width: 640
+  image_height: 640
+  frame_rate: 100
+  # 大恒驱动已实时排空旧帧缓存，lag=0ms 可避免云台转动时产生 2.5Hz 延迟振荡
+  frame_exposure_lag_ms: 0
+
+serial:
+  protocol: absolute_inertial_v3_lite_v1
+  port: /dev/ttyUSB0
+  baud: 115200
+  command_rate_hz: 100
+  state_timeout_ms: 50
+  # 瞄准闪断宽限:检测模糊期继续发上一份瞄准角(时间重戳),不降级为
+  # "保持当前姿态"——降级使参考以 ~10Hz 方波切换,云台拍动自持
+  aim_grace_timeout_ms: 200
+  # 瞄准指令 slew 限幅(deg/s)
+  aim_slew_pitch_dps: 90
+  aim_slew_yaw_dps: 180
+  # 俯仰机械限位(deg, 抬头为正/低头为负, 与串口和HUD一致)
+  aim_pitch_min_deg: -16.0
+  aim_pitch_max_deg: 19.0
+  watchdog_timeout_ms: 150
+  control_enable: true
+  # 真实弹速：60mm 摩擦轮 @ 5166 rpm（线速度 16.23 m/s，考虑打滑实测约 15.5 m/s）
+  fixed_bullet_speed: 15.5
+
+detector:
+  backend: "tensorrt"
+  model_path: ../assets/rm4pt_best.onnx
+  engine_path: ../assets/rm4pt_best.engine
+  device: CPU
+  prefer_fp16_target: false
+  enemy_color: "blue"
+  input_size: 640
+  score_threshold: 0.25
+  nms_threshold: 0.45
+  min_confidence: 0.35
+  use_roi: false
+  roi:
+    x: 0
+    y: 0
+    width: -1
+    height: -1
+
+pnp:
+  profile: "mer_131_6mm"
+  camera_matrix: [1308.27854, 0.0, 303.15080, 0.0, 1308.39604, 333.71525, 0.0, 0.0, 1.0]
+  dist_coeffs: [-0.088388, 0.266700, -0.002290, -0.003554, 0.000000]
+  scale_intrinsics: false
+  auto_target_type: true
+  target_type: "armor_small"
+  use_detector_corners: true
+  use_corners: false
+  bbox_shrink: 0.85
+  max_pnp_error: 5.0
+
+# 相机相对炮口/云台旋转中心外参 (m, 云台系: +X前, +Y左, +Z上)
+# 相机与炮口平行，光心在炮口右边 7cm (y = -0.07)
+t_camera2gimbal: [0.0, -0.07, 0.0]
+
+fire:
+  # 电控已就绪 AIM_SOFTWARE_FIRE_ENABLED：开启视觉门控拨盘（shoot_delay_ms=55ms 提前关火兜底拨盘刹车惰行）
+  enabled: true
+  require_fresh_feedback: true
+  stable_frames: 1
+  shoot_delay_ms: 55.0
+  yaw_tolerance_deg: 1.4
+  yaw_tolerance_m: 0.07
+  tolerance_max_distance_m: 5.0
+  pitch_tolerance_deg: 1.2
+  max_gimbal_rate_dps: 80.0
+
+trace:
+  enabled: true
+  output_path: ../build-lite/pc_live_mer131_v3_lite_trace.csv
+  flush_interval: 10
+
+udp_broadcast:
+  enabled: true
+  ip: "255.255.255.255"
+  port: 12000
+  max_targets: 12
+
+auto_aim:
+  enabled: true
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
+  derivative_max_rate_rad_s: 0.0
+  derivative_max_acceleration_rad_s2: 0.0
+  derivative_filter_cutoff_hz: 0.0
+  ekf_process_noise_xy: 28.0
+  ekf_process_noise_yaw: 30.0
+  ekf_process_noise_z: 0.05
+  observation_distance_noise_k: 0.0125
+  observation_pnp_noise_k: 2.0
+  enemy_color: "blue"
+  min_detect_count: 2
+  max_temp_lost_count: 8
+  outpost_max_temp_lost_count: 12
+  yaw_offset_deg: 0.5
+  pitch_offset_deg: 0.95
+  comming_angle_deg: 80.0
+  leaving_angle_deg: 26.0
+  high_speed_delay_time: 0.050
+  low_speed_delay_time: 0.015
+  ballistics:
+    enable_air_resistance_compensation: false
+    resistance_k: 0.022928514188
+    gravity_mps2: 9.7833
+  decision_speed: 2.0
+  spin_enter_speed: 2.0
+  spin_exit_speed: 0.9
+  window_hysteresis: 0.2
+  attack_preaim: true
+  preaim_window_deg: 24.0
+  degraded_angle_speed: 5.0
+  tracker_keep_last_id_area_ratio: 0.90
+  tracker_keep_last_score_margin_rad: 0.18
+  tracker_keep_last_distance_margin_m: 0.15
+  target_switch_hold_margin_rad: 0.18
+  target_switch_confirm_frames: 1
+  tracker:
+    association_mode: "mahalanobis"
+    assoc_gate_chi2: 18.5

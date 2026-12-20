@@ -200,7 +200,7 @@ TEST_F(V3RuntimePipeline, AlreadyProcessedResultIsRejectedWhenWorldChangesBefore
   changed.state->state.pose_epoch = 0;
   EXPECT_FALSE(session->current(*result.source, changed));
   changed = context;
-  changed.now += 50ms;
+  changed.now += 450ms;
   EXPECT_FALSE(session->current(*result.source, changed));
   changed = context;
   changed.clock_sync_valid = false;

@@ -1,0 +1,146 @@
+# 步兵海康 MV-CS050-10UC PC 直连测试配置：C 板经 CH340 USB 串口线接电脑（/dev/ttyUSB0），
+# 引擎用本机 x86 TensorRT 构建的 assets/rm4pt_best.engine。
+runtime:
+  show_window: true
+  window_name: "specific_fire_2_pc_live_hik_v3_lite"
+  window_scale: 2.0
+  show_tx: true
+  show_debug_text: true
+  profile_timing: false
+  invert_yaw: false
+  invert_pitch: false
+
+camera:
+  driver: "hik"
+  source: ""
+  daheng_config_path: ""
+  daheng_sn: ""
+  allow_opencv_fallback: false
+  opencv_id: 0
+  image_width: 640
+  image_height: 640
+  # 3500us 曝光 + gain 13.0 在 100fps 稳帧的同时大幅减轻甩枪运动模糊
+  frame_rate: 100
+  exposure_us: 3500
+  gain: 13.0
+  # 海康驱动已实时排空旧帧缓存，实测 lag=0ms 时世界系方位抖动从 4.63° 降至 0.27°
+  frame_exposure_lag_ms: 0
+
+serial:
+  protocol: absolute_inertial_v3_lite_v1
+  port: /dev/ttyUSB0
+  baud: 115200
+  command_rate_hz: 100
+  state_timeout_ms: 50
+  aim_grace_timeout_ms: 200
+  aim_slew_pitch_dps: 90
+  aim_slew_yaw_dps: 240
+  watchdog_timeout_ms: 150
+  control_enable: true
+  # 60mm 摩擦轮 @ 5100rpm 线速度约 16.02m/s，计入滑动暂按 15.5m/s 估算
+  fixed_bullet_speed: 15.5
+
+detector:
+  backend: "tensorrt"
+  model_path: ../assets/rm4pt_best.onnx
+  engine_path: ../assets/rm4pt_best.engine
+  device: CPU
+  prefer_fp16_target: false
+  enemy_color: "blue"
+  input_size: 640
+  score_threshold: 0.25
+  nms_threshold: 0.45
+  min_confidence: 0.35
+  use_roi: false
+  roi:
+    x: 0
+    y: 0
+    width: -1
+    height: -1
+
+pnp:
+  profile: "hik_mv_cs050_10uc"
+  camera_matrix: [1782.44602, 0.0, 255.38237, 0.0, 1789.70653, 382.37701, 0.0, 0.0, 1.0]
+  dist_coeffs: [-0.127631, 0.919549, 0.003370, -0.006747, 0.000000]
+  scale_intrinsics: false
+  auto_target_type: true
+  target_type: "armor_small"
+  use_detector_corners: true
+  use_corners: false
+  bbox_shrink: 0.85
+  max_pnp_error: 5.0
+
+fire:
+  # 软件开火门保持关闭；control_enable 仍会驱动云台，测试前先架空。
+  enabled: false
+  require_fresh_feedback: true
+  stable_frames: 3
+  yaw_tolerance_deg: 1.0
+  pitch_tolerance_deg: 1.0
+  max_gimbal_rate_dps: 10.0
+
+trace:
+  enabled: true
+  output_path: ../build-lite/pc_live_hik_v3_lite_trace.csv
+  flush_interval: 10
+
+udp_broadcast:
+  enabled: true
+  ip: "255.255.255.255"
+  port: 12000
+  max_targets: 12
+
+auto_aim:
+  enabled: true
+  tracking_frame: aim_world
+  enable_velocity_feedforward: false
+  enable_acceleration_feedforward: false
+  derivative_max_rate_rad_s: 0.0
+  derivative_max_acceleration_rad_s2: 0.0
+  derivative_filter_cutoff_hz: 0.0
+  ekf_process_noise_xy: 12.0
+  ekf_process_noise_yaw: 80.0
+  ekf_process_noise_z: 0.05
+  observation_distance_noise_k: 0.0125
+  observation_pnp_noise_k: 2.0
+  enemy_color: "blue"
+  min_detect_count: 2
+  max_temp_lost_count: 8
+  outpost_max_temp_lost_count: 12
+  yaw_offset_deg: 1.0
+  pitch_offset_deg: 0.3
+  comming_angle_deg: 72.0
+  leaving_angle_deg: 18.0
+  high_speed_delay_time: 0.15
+  low_speed_delay_time: 0.03
+  ballistics:
+    enable_air_resistance_compensation: false
+    resistance_k: 0.022928514188
+    gravity_mps2: 9.7833
+  decision_speed: 2.0
+  spin_enter_speed: 2.0
+  spin_exit_speed: 0.9
+  window_hysteresis: 0.2
+  attack_preaim: true
+  preaim_window_deg: 18.0
+  degraded_angle_speed: 5.0
+  tracker_keep_last_id_area_ratio: 0.90
+  tracker_keep_last_score_margin_rad: 0.18
+  tracker_keep_last_distance_margin_m: 0.15
+  target_switch_hold_margin_rad: 0.18
+  target_switch_confirm_frames: 1
+  tracker:
+    association_mode: "mahalanobis"
+    assoc_gate_chi2: 18.5
+  # 按海康焦距 (fx=1782, 约大恒 1.4x) 放宽切板跳变与预测门限，避免小陀螺提前切板被 jump_gate 卡住 180ms
+  max_prediction_detection_delta_px: 260.0
+  min_prediction_detection_delta_px: 200.0
+  max_prediction_detection_cap_px: 360.0
+  max_prediction_jump_delta_px: 280.0
+  preview_max_jump_delta_px: 320.0
+  aim_stickiness_bonus_px: 35.0
+
+# 补偿 C 板 IMU 与相机间约 7.4° 的固定 Roll 偏置，使水平装甲板重投影红框保持水平
+R_camera2gimbal: [0.0, 0.0, 1.0,
+                  -0.991671, 0.128796, 0.0,
+                  -0.128796, -0.991671, 0.0]

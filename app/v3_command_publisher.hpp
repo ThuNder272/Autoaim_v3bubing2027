@@ -86,6 +86,12 @@ public:
   // FIRE bit held low) for at most aim_grace_timeout after that aim was
   // current. Does not drop the snapshot; a hard clear still can.
   void hold_last_aim();
+  // 瞄准参考 slew 限幅(deg/s,0=禁用):z 噪声→pitch 指令低频摆→云台摆→
+  // 运动模糊→检测闪断→TRACK_GRACE 冻结/恢复跳变的自持循环,从指令出口
+  // 限速压制(specific_fire 生产实践 max_pitch_rate 同款)
+  void set_aim_slew_limits(double pitch_dps, double yaw_dps);
+  // 俯仰机械硬限位(deg, 抬头为正/低头为负, 与串口 aim_pitch_cdeg 及 HUD 一致)
+  void set_aim_pitch_limits(double min_pitch_up_deg, double max_pitch_up_deg);
   void start();
   void stop();
   V3PublishRecord publish_once();
@@ -110,6 +116,7 @@ private:
     protocol::GimbalReference reference;
     int target_id = -1;
     std::vector<std::uint8_t> wire_identity;
+    std::optional<double> target_distance_m;
   };
 
   io::GimbalV3LiteRuntimeLink & link_;
@@ -119,6 +126,14 @@ private:
   std::chrono::milliseconds state_timeout_;
   std::chrono::milliseconds snapshot_timeout_;
   std::chrono::milliseconds aim_grace_timeout_;
+  double slew_pitch_dps_ = 0.0;
+  double slew_yaw_dps_ = 0.0;
+  std::optional<double> pitch_min_up_rad_;
+  std::optional<double> pitch_max_up_rad_;
+  bool has_last_sent_ = false;
+  double last_sent_pitch_rad_ = 0.0;
+  double last_sent_yaw_rad_ = 0.0;
+  std::chrono::steady_clock::time_point last_sent_at_{};
   std::function<void()> pre_send_hook_;
   std::size_t record_capacity_ = 128;
   std::atomic<bool> stop_{true};

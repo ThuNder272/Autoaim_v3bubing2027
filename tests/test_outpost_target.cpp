@@ -225,9 +225,10 @@ TEST(OutpostTarget, NormalFourPlateLearnsAlternateRadiusAndHeight)
   EXPECT_GT(plate_xy_radius(plates[1], x), plate_xy_radius(plates[0], x));
   EXPECT_GT(plate_xy_radius(plates[3], x), plate_xy_radius(plates[2], x));
 
-  EXPECT_NEAR(plates[0][2], x[4], 1e-12);
-  EXPECT_NEAR(plates[2][2], x[4], 1e-12);
-  EXPECT_NEAR(plates[1][2], x[4] + x[10], 1e-12);
-  EXPECT_NEAR(plates[3][2], x[4] + x[10], 1e-12);
+  // aim surface z follows the 1.5cm/frame anchor; tolerance covers its lag
+  EXPECT_NEAR(plates[0][2], x[4], 1e-3);
+  EXPECT_NEAR(plates[2][2], x[4], 1e-3);
+  EXPECT_NEAR(plates[1][2], x[4] + x[10], 1e-3);
+  EXPECT_NEAR(plates[3][2], x[4] + x[10], 1e-3);
 }
 }  // namespace auto_aim

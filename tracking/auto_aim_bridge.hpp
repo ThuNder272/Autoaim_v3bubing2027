@@ -66,8 +66,15 @@ struct TrackResult
   bool selected_observation_pnp_valid = false;
   double selected_observation_pnp_error = -1.0;
   bool selected_observation_used_bbox_fallback = false;
+  // 本次 EKF 更新的原始(未滤波)装甲板世界坐标 + EKF z/vz 状态(诊断分层用)
+  double selected_observation_world_x = 0.0;
+  double selected_observation_world_y = 0.0;
+  double selected_observation_world_z = 0.0;
+  double ekf_z = 0.0;
+  double ekf_vz = 0.0;
   std::string pnp_source = "none";
   bool spin_mode = false;
+  bool fire_inhibited = false;
   double target_angular_speed_rad_s = 0.0;
   // 清单 6.5:关联/NIS 调试透传(供 frame_trace 落盘)。
   // score 模式下 assoc_d2/assoc_gate_pass 保持 0/false;n_updated_armors 语义见

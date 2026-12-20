@@ -89,9 +89,6 @@ MigrationConfig load_migration_config(const YAML::Node & root)
     throw std::runtime_error(
             "absolute_inertial_v3_lite_v1 requires auto_aim.tracking_frame=aim_world");
   }
-  if (root["fire"] && root["fire"]["enabled"] && root["fire"]["enabled"].as<bool>()) {
-    throw std::runtime_error("absolute_inertial_v3_lite_v1 requires fire.enabled=false");
-  }
   if (config.enable_velocity_feedforward || config.enable_acceleration_feedforward) {
     throw std::runtime_error(
             "absolute_inertial_v3_lite_v1 does not support velocity or acceleration feedforward");
@@ -145,6 +142,15 @@ std::string read_nested_string(
 {
   if (root[section] && root[section][key]) {
     return root[section][key].as<std::string>();
+  }
+  return fallback;
+}
+
+bool read_nested_bool(
+  const YAML::Node & root, const std::string & section, const std::string & key, bool fallback)
+{
+  if (root[section] && root[section][key]) {
+    return root[section][key].as<bool>();
   }
   return fallback;
 }
@@ -305,6 +311,12 @@ std::string create_flattened_config(
       << read_nested_double(root, "auto_aim", "ekf_process_noise_yaw", 8.0);
   out << YAML::Key << "ekf_process_noise_z" << YAML::Value
       << read_nested_double(root, "auto_aim", "ekf_process_noise_z", 0.4);
+  // 观测距离噪声系数(RPS26: R_dist = k·d²·(偏角²+1))
+  out << YAML::Key << "observation_distance_noise_k" << YAML::Value
+      << read_nested_double(root, "auto_aim", "observation_distance_noise_k", 0.0125);
+  // 方位/距离观测噪声按 PnP 重投影误差自适应的拐点(px)
+  out << YAML::Key << "observation_pnp_noise_k" << YAML::Value
+      << read_nested_double(root, "auto_aim", "observation_pnp_noise_k", 2.0);
   out << YAML::Key << "enable_air_resistance_compensation" << YAML::Value
       << read_deep_nested_bool(root, "auto_aim", "ballistics", "enable_air_resistance_compensation", false);
   out << YAML::Key << "air_resistance_k" << YAML::Value
@@ -335,6 +347,16 @@ std::string create_flattened_config(
       << read_nested_double(root, "auto_aim", "spin_enter_speed", 2.0);
   out << YAML::Key << "spin_exit_speed" << YAML::Value
       << read_nested_double(root, "auto_aim", "spin_exit_speed", 1.5);
+  out << YAML::Key << "window_hysteresis" << YAML::Value
+      << read_nested_double(root, "auto_aim", "window_hysteresis", 0.0);
+  out << YAML::Key << "attack_preaim" << YAML::Value
+      << read_nested_bool(root, "auto_aim", "attack_preaim", false);
+  out << YAML::Key << "preaim_window_deg" << YAML::Value
+      << read_nested_double(root, "auto_aim", "preaim_window_deg", 25.0);
+  out << YAML::Key << "degraded_angle_speed" << YAML::Value
+      << read_nested_double(root, "auto_aim", "degraded_angle_speed", 0.0);
+  out << YAML::Key << "fire_shoot_delay_s" << YAML::Value
+      << std::max(0.0, read_nested_double(root, "fire", "shoot_delay_ms", 0.0) / 1000.0);
   out << YAML::Key << "tracker_keep_last_id_area_ratio" << YAML::Value
       << read_nested_double(root, "auto_aim", "tracker_keep_last_id_area_ratio", 0.90);
   out << YAML::Key << "tracker_keep_last_score_margin_rad" << YAML::Value

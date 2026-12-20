@@ -5,6 +5,7 @@
 #include <iterator>
 #include <limits>
 #include <numbers>
+#include <stdexcept>
 #include <utility>
 
 #include "protocol/gimbal_v3_lite.hpp"
@@ -17,23 +18,18 @@ namespace
 {
 constexpr auto kTransactionSafetyMargin = std::chrono::milliseconds(20);
 
-std::vector<std::uint8_t> wire_identity(protocol::GimbalReference reference)
+std::vector<std::uint8_t> wire_identity(const protocol::GimbalReference & reference)
 {
-  protocol::AbsoluteAimCommand command;
-  command.control_enable = reference.control_enable;
-  command.target_valid = reference.target_valid;
-  command.fire_request = reference.fire_request;
-  command.reference_time_valid = true;
-  command.yaw_rad = reference.yaw_rad;
-  command.pitch_down_rad = reference.pitch_down_rad;
-  // The wire codec rejects epoch 0, so substitute a placeholder and append the
-  // real epoch: identities must stay distinct for references differing only
-  // in pose_epoch, and empty identities disable the fast refresh path.
-  command.pose_epoch = reference.pose_epoch == 0u ? 1u : reference.pose_epoch;
-  auto bytes = protocol::encode_command(command);
-  if (bytes.empty()) return {};
-  bytes.push_back(static_cast<std::uint8_t>(reference.pose_epoch));
-  return bytes;
+  // 仅编码控制会话连续性字段(control_enable/target_valid/pose_epoch):
+  // 运动目标或小陀螺每帧 yaw/pitch 都会变化 >0.01°,若把角度编进 identity,
+  // update() 会每帧触发 invalidate_fire_readiness() 清空 sent_commands_,
+  // 导致旋转目标 95% 帧报 command_unacknowledged、永远拉不高 FIRE_REQUEST。
+  // 切板/换目标由 target_id 变化触发重置,实时角度误差由 FireController 逐帧校验。
+  return {
+    static_cast<std::uint8_t>(reference.control_enable ? 1u : 0u),
+    static_cast<std::uint8_t>(reference.target_valid ? 1u : 0u),
+    static_cast<std::uint8_t>(reference.pose_epoch & 0xffu),
+    static_cast<std::uint8_t>((reference.pose_epoch >> 8u) & 0xffu)};
 }
 }
 
@@ -103,6 +99,28 @@ void V3CommandPublisher::hold_last_aim()
   if (!snapshot_) return;
   hold_requested_ = true;
   invalidate_fire_readiness();
+}
+
+void V3CommandPublisher::set_aim_slew_limits(const double pitch_dps, const double yaw_dps)
+{
+  std::lock_guard<std::mutex> lock(publish_mutex_);
+  slew_pitch_dps_ = std::max(0.0, pitch_dps);
+  slew_yaw_dps_ = std::max(0.0, yaw_dps);
+  has_last_sent_ = false;
+}
+
+void V3CommandPublisher::set_aim_pitch_limits(
+  const double min_pitch_up_deg, const double max_pitch_up_deg)
+{
+  if (!std::isfinite(min_pitch_up_deg) || !std::isfinite(max_pitch_up_deg) ||
+      min_pitch_up_deg >= max_pitch_up_deg)
+  {
+    throw std::invalid_argument("aim_pitch_min_deg must be finite and < aim_pitch_max_deg");
+  }
+  std::lock_guard<std::mutex> lock(publish_mutex_);
+  constexpr double kRadPerDeg = std::numbers::pi / 180.0;
+  pitch_min_up_rad_ = min_pitch_up_deg * kRadPerDeg;
+  pitch_max_up_rad_ = max_pitch_up_deg * kRadPerDeg;
 }
 
 void V3CommandPublisher::start()
@@ -184,7 +202,11 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
   bool fail_safe = !snapshot_current;
   if (snapshot_current) {
     reference = snapshot->value.reference;
-    reference_time_us = snapshot->value.vision_time_us;
+    // 参考时间打发送时刻而非帧时刻:帧时间戳按 frame_exposure_lag_ms(台架
+    // ~250ms)回拨到曝光时刻,沿用它会让 reference_time 比电控收到时刻老
+    // 一个回拨量,电控参考时间窗(±50ms)判 REFERENCE_TIME_FAULT,
+    // target_active 恒 0,永远进不了 TRACK(21:40 台架:mode 全程 SCAN/0)
+    reference_time_us = vision_now_us();
     target_id = snapshot->value.target_id;
   } else {
     invalidate_fire_readiness();
@@ -209,11 +231,41 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     }
   }
 
+  const auto clamp_pitch_down = [&](const double pitch_down_rad) {
+    if (!pitch_min_up_rad_ || !pitch_max_up_rad_) {
+      return pitch_down_rad;
+    }
+    const double pitch_up_rad =
+      std::clamp(-pitch_down_rad, *pitch_min_up_rad_, *pitch_max_up_rad_);
+    return -pitch_up_rad;
+  };
+  const double clamped_pitch_down = clamp_pitch_down(reference.pitch_down_rad);
+  const bool pitch_limit_clamped = std::abs(clamped_pitch_down - reference.pitch_down_rad) > 1e-6;
+  reference.pitch_down_rad = clamped_pitch_down;
+
+  std::optional<double> snapshot_distance_m;
+  if (snapshot_current && snapshot->value.aim_point.has_value()) {
+    const double d = std::hypot(
+      snapshot->value.aim_point->xyza.x(),
+      snapshot->value.aim_point->xyza.y());
+    if (std::isfinite(d) && d > 0.05) {
+      snapshot_distance_m = d;
+    }
+  }
+
   const auto acknowledged_before = acknowledged_command(state_before);
   bool fire_safe = false;
   if (acknowledged_before && state_before) {
     tracking::V3FireInput safety_input;
+    // 用 EC 已确认的那条指令与 state_before 做时间对齐的位置误差检查，
+    // 与 decide_v3() 保持一致，避免快速移动+小陀螺时用“尚未发出的新参考”
+    // 去比对“1~2 帧前的旧姿态”而凭空多出 0.3~0.6° 假误差误杀开火位。
     safety_input.reference = acknowledged_before->reference;
+    // 大恒 0ms 曝光延迟下 ~65% 帧走 held_pose 回退导致 snapshot.reference.time_sync_valid=false，
+    // 但本发布器发送时统一用 live clock_sync_ 现算 reference_time_ec_us，
+    // 因此发火安全检查沿用已确认指令与当前链路时钟同步态，避免误杀 65% 有效开火帧。
+    safety_input.reference->time_sync_valid =
+      acknowledged_before->reference.time_sync_valid && link_.clock_sync_valid();
     safety_input.state = state_before->state;
     safety_input.state_sequence = state_before->sequence;
     safety_input.command_sequence = acknowledged_before->sequence;
@@ -221,7 +273,21 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     safety_input.clock_sync_valid = link_.clock_sync_valid();
     safety_input.reference_sent = true;
     safety_input.target_id = acknowledged_before->target_id;
+    safety_input.target_distance_m =
+      acknowledged_before->target_distance_m.has_value()
+        ? acknowledged_before->target_distance_m
+        : snapshot_distance_m;
+    const double ref_step_yaw_rad = std::abs(std::remainder(
+      reference.yaw_rad - acknowledged_before->reference.yaw_rad,
+      2.0 * std::numbers::pi));
+    const double ref_step_pitch_rad = std::abs(
+      reference.pitch_down_rad - acknowledged_before->reference.pitch_down_rad);
+    constexpr double kMaxContinuousRefStepRad = 2.5 * std::numbers::pi / 180.0;
+    const bool ref_continuous =
+      ref_step_yaw_rad <= kMaxContinuousRefStepRad &&
+      ref_step_pitch_rad <= kMaxContinuousRefStepRad;
     fire_safe =
+      reference.target_valid && ref_continuous &&
       fire_controller_.v3_fire_safe(
         safety_input, started + kTransactionSafetyMargin) &&
       acknowledged_before->target_id == target_id &&
@@ -229,9 +295,33 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
       acknowledged_before->wire_identity == snapshot->wire_identity;
   }
   reference.control_enable = control_enable_ && reference.control_enable;
+  if ((slew_pitch_dps_ > 0.0 || slew_yaw_dps_ > 0.0) && has_last_sent_) {
+    const auto dt_s =
+      std::chrono::duration<double>(started - last_sent_at_).count();
+    if (dt_s > 1e-4 && reference.control_enable) {
+      auto slew = [](const double target, const double last, const double dps,
+                     const double dt) {
+        const auto step = dps / 180.0 * std::numbers::pi * dt;
+        return last + std::clamp(target - last, -step, step);
+      };
+      if (slew_pitch_dps_ > 0.0) {
+        reference.pitch_down_rad =
+          slew(reference.pitch_down_rad, last_sent_pitch_rad_, slew_pitch_dps_, dt_s);
+      }
+      if (slew_yaw_dps_ > 0.0) {
+        // yaw 是惯性系绝对角:差值按最短弧处理,避免 ±π 缝隙处被限速拖行
+        auto d = reference.yaw_rad - last_sent_yaw_rad_;
+        while (d > std::numbers::pi) d -= 2 * std::numbers::pi;
+        while (d < -std::numbers::pi) d += 2 * std::numbers::pi;
+        const auto step = slew_yaw_dps_ / 180.0 * std::numbers::pi * dt_s;
+        reference.yaw_rad = last_sent_yaw_rad_ + std::clamp(d, -step, step);
+      }
+    }
+  }
+  reference.pitch_down_rad = clamp_pitch_down(reference.pitch_down_rad);
   const bool fire_inhibited = snapshot_current && snapshot->value.fire_inhibited;
   reference.fire_request =
-    !fail_safe && !aim_hold_active && !fire_inhibited &&
+    !fail_safe && !aim_hold_active && !fire_inhibited && !pitch_limit_clamped &&
     reference.control_enable && fire_request_next_ && fire_safe;
 
   const auto generation = snapshot ? snapshot->generation : snapshot_generation_.load();
@@ -253,6 +343,12 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
       link_.send_checked(reference, reference_time_us, still_valid, enforce_rate_limit);
   }
   record.reference_sent = send_result.sent();
+  if (send_result.sent()) {
+    last_sent_pitch_rad_ = send_result.reference.pitch_down_rad;
+    last_sent_yaw_rad_ = send_result.reference.yaw_rad;
+    last_sent_at_ = started;
+    has_last_sent_ = true;
+  }
   record.send_status = send_result.status;
   if (send_result.sent()) {
     record.sent_reference = send_result.reference;
@@ -264,7 +360,8 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     record.clock_rtt_us = send_result.clock_rtt_us;
     sent_commands_.push_back(
       {send_result.sequence, send_result.reference, target_id,
-        snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{}});
+        snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{},
+        snapshot_distance_m});
     if (sent_commands_.size() > 256) {
       sent_commands_.pop_front();
     }
@@ -304,13 +401,16 @@ V3PublishRecord V3CommandPublisher::publish_once_impl(const bool enforce_rate_li
     const auto command =
       acknowledged_after.value_or(SentCommand{
           send_result.sequence, send_result.reference, target_id,
-          snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{}});
+          snapshot_current ? snapshot->wire_identity : std::vector<std::uint8_t>{},
+          snapshot_distance_m});
     evidence.reference = command.reference;
     evidence.command_sequence = command.sequence;
     evidence.target_id = command.target_id;
+    evidence.target_distance_m = command.target_distance_m;
   } else {
     evidence.reference = send_result.reference;
     evidence.target_id = target_id;
+    evidence.target_distance_m = snapshot_distance_m;
   }
   record.fire_decision = fire_controller_.decide_v3(evidence, completed_at);
   fire_request_next_ =

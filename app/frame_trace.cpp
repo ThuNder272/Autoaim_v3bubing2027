@@ -172,6 +172,11 @@ void FrameTraceWriter::write(const FrameTrace & trace)
     << trace.pnp_reprojection_error << ','
     << trace.pnp_valid << ','
     << trace.pnp_used_bbox_fallback << ','
+    << std::setprecision(6) << trace.obs_world_x << ','
+    << std::setprecision(6) << trace.obs_world_y << ','
+    << std::setprecision(6) << trace.obs_world_z << ','
+    << std::setprecision(6) << trace.ekf_z << ','
+    << std::setprecision(6) << trace.ekf_vz << ','
     << csv_escape(trace.fire_state) << ','
     << csv_escape(trace.fire_block_reason) << ','
     << trace.fire_enabled << ','
@@ -340,6 +345,7 @@ void FrameTraceWriter::write_header()
     << "has_corners,corner0_x,corner0_y,corner1_x,corner1_y,corner2_x,corner2_y,corner3_x,corner3_y,"
     << "status,source,tracker_state,tracked_target_count,tracker_confirmed_armor_id,tracker_selected_area_ratio,tracker_selected_score,tracker_keep_last_id,spin_mode,target_angular_speed_rad_s,aim_valid,aim_source,aim_block_reason,aim_selected_armor_id,aim_command_armor_id,aim_center_delta_px,aim_center_x,aim_center_y,preview_available,preview_source,preview_selected_armor_id,preview_center_delta_px,preview_reuse_age_ms,preview_dt_ms,preview_center_x,preview_center_y,pose_source,pose_lookup_mode,pose_query_age_ms,pose_feedback_age_ms,pose_query_time_offset_ms,pose_has_quaternion,pose_yaw_deg,pose_pitch_deg,target_type,distance_m,"
     << "pnp_source,pnp_reprojection_error,pnp_valid,pnp_used_bbox_fallback,"
+    << "obs_world_x,obs_world_y,obs_world_z,ekf_z,ekf_vz,"
     << "fire_state,fire_block_reason,fire_enabled,fire_yaw_error_deg,fire_pitch_error_deg,fire_stable_count,"
     << "ec_feedback_fresh,feedback_valid,feedback_mode,feedback_shoot,feedback_yaw_deg,"
     << "feedback_pitch_deg,feedback_yaw_rate_dps,feedback_pitch_rate_dps,";
@@ -586,7 +592,12 @@ FrameTrace FrameTrace::build(
     trace.pnp_reprojection_error = debug_state.selected_observation_pnp_error;
     trace.pnp_valid = debug_state.selected_observation_pnp_valid;
     trace.pnp_used_bbox_fallback = debug_state.selected_observation_used_bbox_fallback;
+    trace.obs_world_x = debug_state.selected_observation_world_x;
+    trace.obs_world_y = debug_state.selected_observation_world_y;
+    trace.obs_world_z = debug_state.selected_observation_world_z;
   }
+  trace.ekf_z = debug_state.ekf_z;
+  trace.ekf_vz = debug_state.ekf_vz;
   return trace;
 }
 

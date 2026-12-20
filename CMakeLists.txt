@@ -7,8 +7,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 option(SF2_BUILD_TESTS "Build unit tests" OFF)
+option(SF2_USE_OV_RUNTIME "Use OpenVINO C++ runtime for detector inference" OFF)
 
 find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui videoio calib3d dnn)
+if(SF2_USE_OV_RUNTIME)
+  find_package(OpenVINO REQUIRED)
+endif()
 find_package(yaml-cpp REQUIRED)
 find_package(Eigen3 QUIET NO_MODULE)
 find_package(GalaxySDK QUIET)
